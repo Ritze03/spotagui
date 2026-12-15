@@ -146,8 +146,8 @@ impl Default for State {
 }
 
 impl State {
-  /// The sort and "Folders first" the page shows its cards in (the left column's Playlists tab
-  /// follows them).
+  /// The sort and "Folders first" the page shows its cards in. The left column's Playlists tab reads
+  /// only whether the sort is Custom: otherwise it orders by last listened to (`now/rail.rs:level_order`).
   pub fn order(&self) -> Order {
     Order {
       sort: self.sort,

@@ -130,8 +130,8 @@ pub fn show(
 pub use head::cover;
 
 /// The Playlists | Queue | History switch and the list under it, filling the room the `ui` has
-/// left. `playlists` is the library page's order for the Playlists tab; `None` leaves the tab out
-/// (the small layout).
+/// left. `playlists` is the library page's order for the Playlists tab (the tab reads only whether it is Custom);
+/// `None` leaves the tab out (the small layout).
 #[allow(clippy::too_many_arguments)]
 pub fn queue_and_history(
   ui: &mut Ui,

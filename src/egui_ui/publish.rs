@@ -1997,6 +1997,20 @@ mod tests {
   }
 
   #[test]
+  fn the_saved_library_brings_its_play_times_back_so_the_playlists_tab_orders_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let pages = saved_pages(dir.path());
+    let mut library = crate::egui_ui::demo::library();
+    library.played.insert("spotify:playlist:a".into(), 1_000);
+    pages.store(&PageKey::Library, &library);
+    pages.flush();
+    let mut snapshot = Snapshot::default();
+    restore(&mut snapshot, &saved_pages(dir.path()), Instant::now());
+    assert_eq!(snapshot.library.played, library.played);
+    assert!(snapshot.stale.library);
+  }
+
+  #[test]
   fn home_and_library_survive_a_restart_stale_and_the_engines_answer_replaces_them_quietly() {
     let dir = tempfile::tempdir().unwrap();
     let pages = Arc::new(saved_pages(dir.path()));
