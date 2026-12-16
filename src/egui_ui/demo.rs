@@ -248,6 +248,7 @@ pub fn queue() -> QueueView {
     editable: true,
     origin: Vec::new(),
     switch: None,
+    locals: Vec::new(),
   }
 }
 
@@ -866,6 +867,43 @@ pub fn liked_page() -> CollectionView {
   }
 }
 
+/// The Local files list: a hundred and twenty invented songs in nested folders, listed folder by
+/// folder as a scan lists them. Their covers are keys (`model::local_cover_key`) no file backs.
+pub fn local_page() -> CollectionView {
+  let tracks: Vec<TrackInfo> = (0..120u32)
+    .map(|n| {
+      let artist = ARTISTS[(n as usize / 10) % ARTISTS.len()];
+      let album = format!("Album {}", n / 10 + 1);
+      let name = TITLES[n as usize % TITLES.len()];
+      let uri = format!(
+        "file:///demo/Music/{}/{}/{:02}%20{}.mp3",
+        artist.replace(' ', "%20"),
+        album.replace(' ', "%20"),
+        n % 10 + 1,
+        name.replace(' ', "%20"),
+      );
+      TrackInfo {
+        image_url: super::model::local_cover_key(&uri),
+        uri: Some(uri),
+        id: None,
+        album,
+        artist_refs: Vec::new(),
+        is_local: true,
+        track_number: n % 10 + 1,
+        ..track(name, artist, n + 1)
+      }
+    })
+    .collect();
+  CollectionView {
+    kind: Kind::Local,
+    key: super::model::LOCAL_KEY.to_owned(),
+    title: "Local files".to_owned(),
+    total: tracks.len() as u32,
+    tracks,
+    ..CollectionView::default()
+  }
+}
+
 /// Writes the page files into `dir`.
 pub fn write_pages(dir: &Path) -> Result<()> {
   std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -884,7 +922,9 @@ pub fn write_pages(dir: &Path) -> Result<()> {
     podcast_page(),
     liked_page(),
   ] {
-    pages.store(&super::collections::page_key(view.kind, &view.key), &view);
+    if let Some(key) = super::collections::page_key(view.kind, &view.key) {
+      pages.store(&key, &view);
+    }
   }
   pages.flush();
   Ok(())

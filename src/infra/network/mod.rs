@@ -986,6 +986,15 @@ impl Network {
           self.user_unfollow_playlist(owner, id).await;
         }
       }
+      // A local file of the user's own: Spotify's playlist item for it is the uri itself, which
+      // `ids::track_id` cannot read.
+      IoEvent::AddTrackToPlaylist(playlist_id, uri)
+        if crate::core::local_entry::is_local_uri(&uri) =>
+      {
+        if let Some(pid) = ids::playlist_id(&playlist_id) {
+          self.add_local_track_to_playlist(pid, uri).await;
+        }
+      }
       IoEvent::AddTrackToPlaylist(playlist_id, track_id) => {
         if let (Some(pid), Some(tid)) = (ids::playlist_id(&playlist_id), ids::track_id(&track_id)) {
           self.add_track_to_playlist(pid, tid).await;

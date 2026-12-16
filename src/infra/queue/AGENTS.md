@@ -51,6 +51,17 @@ means that queue edits aren't possible, but that's fine" (user, 2026-12-06). Ear
 sometimes has a lot of issues with the queue. So it can sync to it, but the main queue would be
 spotagui managed". Unverified live: that Soloist honours a one-entry `set_queue` replace.
 
+### Under a mixed playlist session (`core/app/mixed_playlist.rs`)
+
+The own queue goes first and the playlist's place does not move while queued songs play. A
+queued Spotify song is handed to the player as above; at the end of a *file* of the session the
+queued head starts as the corrective start does (`StartPlayback(None, [head, following Spotify
+songs of the playlist])`, `mixed_play_queue_head`), because `play_queued_spotify` needs librespot
+and used to skip the song under Soloist ("Native streaming isn't connected"). `queue_track`
+accepts a `file:` item under Soloist while a session runs; the session starts it at the next
+boundary and pops it; they are kept when a new session replaces the old and dropped (with a status message) when a session ends for good under Soloist. `start_queue_head` and the session's starts are the app's own
+(`own_dispatch`), so they do not end the session.
+
 ### Context switch (`core/app/context_switch.rs`)
 
 `App::request_context_switch(uri, name)` holds one pending context (a later call replaces it). The hook sits at the end of `queue_track_started`: when a track change is seen that is no start spotagui asked for (not muted), a track played before, and the own queue was empty *before* the pop (so it is the old context's continuation, not a queued entry), the pending context starts with `start_playback_context` (current shuffle applies) and the switch clears. Any other `StartPlayback` with a context or uris, and `ResumeSpotifyContext`, cancel it in `mute_queue_check_for`; the corrective start in `start_queue_head` sets it aside so it does not cancel itself. It does not touch the hand-over or the reconcile. The short cut of the continuation's first moment is accepted; a gapless swap would need `set_queue` to replace the continuation (`infra/spotify/player.rs:splice_queue`), not done.

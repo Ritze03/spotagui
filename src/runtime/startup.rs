@@ -1250,6 +1250,7 @@ async fn handle_mpris_events(
             mpris_manager.set_shuffle(shuffle);
             let mut app_lock = app.lock().await;
             app_lock.set_native_recovery_shuffle(shuffle);
+            app_lock.mixed_note_shuffle(shuffle);
             if let Some(ref mut ctx) = app_lock.current_playback_context {
               ctx.shuffle_state = shuffle;
             }

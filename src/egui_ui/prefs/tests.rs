@@ -2,13 +2,13 @@ use super::*;
 use crate::egui_ui::model::{ChoiceOption, Phase};
 use crate::egui_ui::offline;
 use crate::egui_ui::pages::{PlaylistsTab, TabOrder};
-use crate::egui_ui::settings::{Colouring, GlowStyle, VizSmoothing, VizStyle};
+use crate::egui_ui::settings::{Colouring, GlowStyle, LocalSwitches, VizSmoothing, VizStyle};
 use eframe::egui::epaint::Shape;
 use eframe::egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
 use std::sync::Arc;
 
 /// The window the stacked harness draws on: tall, so every row is on screen.
-const TALL: egui::Vec2 = egui::vec2(900.0, 3000.0);
+const TALL: egui::Vec2 = egui::vec2(900.0, 3600.0);
 /// The window the modal tests use.
 const WINDOW: egui::Vec2 = egui::vec2(1280.0, 860.0);
 
@@ -41,6 +41,8 @@ struct Harness {
   closes: u32,
   /// How the Playlists tab is ordered, as the settings hold it.
   tab: PlaylistsTab,
+  /// The Local files switches, as the settings hold them.
+  local: LocalSwitches,
   /// Clicks that reached the 100 x 50 button drawn under the sheet at the window's top left.
   under_clicks: u32,
   /// The clock the frames run on.
@@ -70,6 +72,7 @@ impl Harness {
       glow_style: GlowStyle::Smooth,
       page: Page::Home,
       tab: PlaylistsTab::default(),
+      local: LocalSwitches::default(),
       resolved: Resolved::default(),
       texts: Vec::new(),
       rects: Vec::new(),
@@ -113,6 +116,7 @@ impl Harness {
         page: &self.page,
         folders_first: true,
         tab: self.tab,
+        local: self.local,
         resolved: self.resolved,
       };
       let draw = if self.modal { show } else { show_stacked };
@@ -219,6 +223,12 @@ fn placement(view: &Snapshot) -> Vec<(String, Leaf)> {
     ("Scroll speed".into(), Leaf::Keys),
     ("Order".into(), Leaf::Playlists),
     ("Pinned playlists first".into(), Leaf::Playlists),
+    ("Use local files".into(), Leaf::LocalFiles),
+    ("Music folder".into(), Leaf::LocalFiles),
+    ("Scan when spotagui starts".into(), Leaf::LocalFiles),
+    ("Rescan the folder".into(), Leaf::LocalFiles),
+    ("Play local songs".into(), Leaf::LocalFiles),
+    ("Allow adding local songs".into(), Leaf::LocalFiles),
     ("Folders first".into(), Leaf::Playlists),
     ("Keyboard shortcuts".into(), Leaf::Keys),
     ("Covers".into(), Leaf::Storage),
@@ -272,7 +282,7 @@ fn every_page_knows_its_category_and_is_listed_there_once() {
       leaf.name()
     );
   }
-  assert_eq!(Leaf::all().count(), 9);
+  assert_eq!(Leaf::all().count(), 10);
 }
 
 #[test]
@@ -1052,6 +1062,7 @@ fn space_still_asks_for_play_pause_with_the_sheet_open_even_after_a_click_on_its
       page: &h.page,
       folders_first: true,
       tab: h.tab,
+      local: h.local,
       resolved: h.resolved,
     };
     let mut output = h.ctx.run_ui(input, |ui| {
@@ -1471,4 +1482,102 @@ fn the_pinned_switch_is_greyed_out_with_library_order_and_works_with_last_listen
   assert!(sent
     .iter()
     .any(|c| matches!(c, Command::PlaylistsPinnedFirst(false))));
+}
+
+/// All four Local files switches on.
+fn all_on() -> LocalSwitches {
+  LocalSwitches {
+    enabled: true,
+    ..LocalSwitches::default()
+  }
+}
+
+/// The Local files page on its own, with the feature on and the scan in `scenario`
+/// (`offline::seed_local`).
+fn library_tab(scenario: &str) -> Harness {
+  let mut view = snapshot(&[]);
+  offline::seed_local(&mut view, scenario);
+  let mut h = Harness::modal(view, WINDOW);
+  h.local = all_on();
+  h.state.set_leaf(Leaf::LocalFiles);
+  h.settle();
+  h
+}
+
+#[test]
+fn the_local_files_page_shows_the_music_folder_what_the_scan_found_and_a_rescan_button() {
+  let mut h = library_tab("ready");
+  for wanted in [
+    "Use local files",
+    "Music folder",
+    "Scan when spotagui starts",
+    "Rescan the folder",
+    "In Spotify playlists",
+    "Play local songs",
+    "Allow adding local songs",
+  ] {
+    assert!(h.has(wanted), "missing {wanted:?} in {:?}", h.texts);
+  }
+  assert!(h.has("120 songs"), "{:?}", h.texts);
+  assert!(
+    h.has("/demo/Music"),
+    "the field shows the held folder: {:?}",
+    h.texts
+  );
+  let at = h.text("Rescan").unwrap().center();
+  assert_eq!(
+    h.click(at),
+    vec![Command::Load(crate::egui_ui::link::Load::LocalFiles)]
+  );
+}
+
+#[test]
+fn each_state_of_the_scan_has_its_words_and_rescan_waits_while_it_runs() {
+  for (scenario, words) in [
+    ("missing", "Folder not found"),
+    ("empty", "No songs found"),
+    ("nofolder", "No music folder set"),
+  ] {
+    let h = library_tab(scenario);
+    assert!(h.has(words), "{scenario}: {:?}", h.texts);
+  }
+  let mut h = library_tab("scanning");
+  assert!(h.has("Reading 40 of 120 songs…"), "{:?}", h.texts);
+  let at = h.text("Rescan").unwrap().center();
+  assert!(h.click(at).is_empty(), "no second scan while one runs");
+}
+
+#[test]
+fn save_sends_the_typed_folder_and_the_field_goes_back_to_the_held_one() {
+  let mut h = library_tab("ready");
+  h.state.folder = music::Folder::typed("/other/Music");
+  h.settle();
+  let at = h.text("Save").unwrap().center();
+  let sent = h.click(at);
+  assert_eq!(
+    sent,
+    super::music::save_command("/other/Music", None)
+      .into_iter()
+      .collect::<Vec<_>>()
+  );
+  h.settle();
+  assert!(
+    h.has("/demo/Music"),
+    "the typed text is dropped once sent: {:?}",
+    h.texts
+  );
+}
+
+#[test]
+fn closing_the_sheet_drops_a_typed_folder() {
+  let mut h = library_tab("ready");
+  h.state.folder = music::Folder::typed("/half/typed");
+  h.state.close(&h.ctx);
+  h.state.open(&h.ctx);
+  h.settle();
+  assert!(
+    h.has("/demo/Music") && !h.has("/half/typed"),
+    "{:?}",
+    h.texts
+  );
 }

@@ -57,14 +57,14 @@ impl Tracks {
     }
   }
 
-  /// The Spotify tracks among `rows` (URI, title, cover), in the order given: one track is
+  /// The tracks a playlist may take (`model::can_join_playlist`: callers pass `playlist_uri_of`) among `rows` (URI, title, cover), in the order given: one track is
   /// named, several are "N tracks"; the cover is the first one's. None when no row is a track.
   pub fn of_rows<'a>(
     rows: impl IntoIterator<Item = (&'a str, &'a str, Option<&'a str>)>,
   ) -> Option<Tracks> {
     let mut tracks: Option<Tracks> = None;
     for (uri, title, image) in rows {
-      if !uri.starts_with("spotify:track:") {
+      if !crate::egui_ui::model::can_join_playlist(uri) {
         continue;
       }
       match &mut tracks {
@@ -118,10 +118,7 @@ pub fn add_commands(tracks: &Tracks, playlist: &str) -> Vec<Command> {
     .uris
     .iter()
     .flat_map(|uri| {
-      let subject = Subject {
-        uri: Some(uri.clone()),
-        ..Subject::default()
-      };
+      let subject = Subject::of_playlist_uri(uri);
       menu::run(&Act::AddTo(playlist.to_owned()), &subject, &Place::Search).commands
     })
     .collect()
@@ -402,6 +399,33 @@ mod tests {
     assert_eq!(tracks.image_url.as_deref(), Some("img-a"));
     assert_eq!(tracks.ghost_text(), "2 tracks");
     assert_eq!(Tracks::of_rows([("local:file", "Local", None)]), None);
+    // A bare song file is no drag payload: a Spotify playlist cannot take a `file://` uri, so
+    // the callers hand over the entry (`model::playlist_uri_of`) and this refuses the file.
+    assert_eq!(
+      Tracks::of_rows([("file:///music/a.mp3", "Local", None)]),
+      None
+    );
+    let entry = "spotify:local:Band:Album:Song:200";
+    assert_eq!(
+      Tracks::of_rows([(entry, "Song", None)]).unwrap().uris,
+      [entry]
+    );
+  }
+
+  #[test]
+  fn dropping_a_local_entry_sends_the_add_with_that_entry_and_a_file_sends_nothing() {
+    let entry = "spotify:local:Band:Album:Song:200";
+    let tracks = Tracks {
+      uris: vec![entry.into(), "file:///music/a.mp3".into()],
+      ..Tracks::one(entry, "Song", None)
+    };
+    assert_eq!(
+      add_commands(&tracks, "spotify:playlist:p"),
+      vec![Command::act(Action::AddTrackToPlaylist {
+        playlist: "spotify:playlist:p".into(),
+        track: entry.into(),
+      })]
+    );
   }
 
   #[test]

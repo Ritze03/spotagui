@@ -50,6 +50,13 @@ fn is_file_uri(uri: &str) -> bool {
 /// Returns `true` if the event was handled locally (and must **not** be
 /// forwarded to the Spotify network), `false` to let the normal dispatch run.
 pub async fn route_local_event(app: &Arc<Mutex<App>>, event: &IoEvent) -> bool {
+  // A skip while a file of a mixed playlist plays follows the playlist's order across both
+  // kinds of song (a media key can dispatch it without passing the `App` transport methods).
+  if let Some(key) = mixed_key(event) {
+    if app.lock().await.mixed_transport_for_file(key) {
+      return true;
+    }
+  }
   match event {
     // Browse: scan the configured music directory and a folder's tracks.
     IoEvent::GetLocalPlaylists => {
@@ -134,6 +141,17 @@ pub async fn route_local_event(app: &Arc<Mutex<App>>, event: &IoEvent) -> bool {
     // queue), so it never reaches the Spotify context.
     IoEvent::Repeat(state) => app.lock().await.set_decoded_repeat_from_state(*state),
     _ => false,
+  }
+}
+
+/// The transport key a skip event stands for.
+fn mixed_key(event: &IoEvent) -> Option<crate::core::app::MixedTransport> {
+  use crate::core::app::MixedTransport;
+  match event {
+    IoEvent::NextTrack => Some(MixedTransport::Next),
+    IoEvent::PreviousTrack => Some(MixedTransport::Previous),
+    IoEvent::ForcePreviousTrack => Some(MixedTransport::ForcePrevious),
+    _ => None,
   }
 }
 
@@ -251,6 +269,19 @@ async fn player(app: &Arc<Mutex<App>>) -> Option<Arc<LocalPlayer>> {
     .map(|local| Arc::clone(&local.player))
 }
 
+/// Whether `path` can be handed to the decoder at all: it exists, is a regular
+/// file and opens for reading. A file the decoder then rejects is not caught
+/// here, only by the decode itself.
+fn check_start_file(path: &std::path::Path) -> std::io::Result<()> {
+  if !std::fs::metadata(path)?.is_file() {
+    return Err(std::io::Error::new(
+      std::io::ErrorKind::InvalidInput,
+      "not a regular file",
+    ));
+  }
+  std::fs::File::open(path).map(drop)
+}
+
 /// Begin playing a queue of local files, taking over the playback session and
 /// starting at `start_idx` (clamped into range). Subsequent skips and
 /// auto-advance reuse [`play_index`] against the queue published here.
@@ -282,9 +313,40 @@ async fn start_local_queue(app: &Arc<Mutex<App>>, queue: Vec<String>, start_idx:
           .local_uri_invalid(&e.to_string()),
       )
       .await;
+      app.lock().await.mixed_note_local_start_failed();
       return;
     }
   };
+
+  // The claim below outlives a failed start by design (a media key must not
+  // resume librespot mid-start), so a start file that cannot be opened is
+  // refused before it: the previous owner keeps playing. The check runs off
+  // the executor, with no `App` lock held, as the file may sit on a slow drive.
+  let check_path = path.clone();
+  let openable = tokio::task::spawn_blocking(move || check_start_file(&check_path)).await;
+  let refusal = match openable {
+    Ok(Ok(())) => None,
+    Ok(Err(e)) => Some(
+      crate::infra::app_strings(app)
+        .await
+        .status
+        .infra
+        .local_play_failed(&e.to_string()),
+    ),
+    Err(e) => Some(
+      crate::infra::app_strings(app)
+        .await
+        .status
+        .infra
+        .local_task_failed(&e.to_string()),
+    ),
+  };
+  if let Some(message) = refusal {
+    set_error(app, message).await;
+    // A file of a mixed playlist that waits for this start stops waiting.
+    app.lock().await.mixed_note_local_start_failed();
+    return;
+  }
 
   app.lock().await.claim_decoded_sink(Source::Local);
 
@@ -302,7 +364,11 @@ async fn start_local_queue(app: &Arc<Mutex<App>>, queue: Vec<String>, start_idx:
 
   let player = match acquire_player(app).await {
     Some(player) => player,
-    None => return, // error already surfaced
+    None => {
+      // Error already surfaced.
+      app.lock().await.mixed_note_local_start_failed();
+      return;
+    }
   };
 
   // Tag reading and decoder construction are blocking file I/O — keep them off
@@ -349,6 +415,7 @@ async fn start_local_queue(app: &Arc<Mutex<App>>, queue: Vec<String>, start_idx:
       app.set_status_message(format!("\u{266a} {display_name}"), 4);
     }
     Ok(Err(e)) => {
+      app.lock().await.mixed_note_local_start_failed();
       set_error(
         app,
         crate::infra::app_strings(app)
@@ -360,6 +427,7 @@ async fn start_local_queue(app: &Arc<Mutex<App>>, queue: Vec<String>, start_idx:
       .await
     }
     Err(e) => {
+      app.lock().await.mixed_note_local_start_failed();
       set_error(
         app,
         crate::infra::app_strings(app)
@@ -764,5 +832,47 @@ mod tests {
       app.track_table.context,
       Some(TrackTableContext::LocalPlaylist)
     ));
+  }
+
+  #[test]
+  fn start_file_check_accepts_a_readable_file_and_refuses_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("song.wav");
+    super::super::tests::write_wav(&wav, 44100, 100);
+
+    assert!(check_start_file(&wav).is_ok());
+    assert!(check_start_file(&dir.path().join("gone.wav")).is_err());
+    assert!(check_start_file(dir.path()).is_err());
+  }
+
+  #[tokio::test]
+  async fn a_start_with_a_missing_file_leaves_the_claim_unset_and_shows_the_play_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = app_with_music_root(dir.path());
+    let missing = super::super::path_to_file_uri(&dir.path().join("gone.wav"));
+
+    start_local_queue(&app, vec![missing], 0).await;
+
+    let app = app.lock().await;
+    assert!(!app.active_decoded_source());
+    assert!(app.local_playback.is_none());
+    let expected = app.strings().status.infra.local_play_failed("");
+    let prefix = expected.trim_end_matches(|c: char| !c.is_alphanumeric());
+    assert!(app
+      .status_message()
+      .is_some_and(|message| message.starts_with(prefix)));
+  }
+
+  #[tokio::test]
+  async fn a_start_with_a_readable_file_still_claims_the_sink() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("song.wav");
+    super::super::tests::write_wav(&wav, 44100, 100);
+    let app = app_with_music_root(dir.path());
+
+    start_local_queue(&app, vec![super::super::path_to_file_uri(&wav)], 0).await;
+
+    // The claim is taken whether or not this machine has an audio device.
+    assert!(app.lock().await.active_decoded_source());
   }
 }

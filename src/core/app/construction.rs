@@ -129,6 +129,7 @@ impl Default for App {
       queue_manual_count: 0,
       queue_delegation: false,
       context_switch: None,
+      mixed: Default::default(),
       queue_pushed: Vec::new(),
       queue_push_pending: false,
       queue_push_retries: 0,

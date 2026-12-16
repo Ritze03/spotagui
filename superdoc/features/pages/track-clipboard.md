@@ -19,6 +19,8 @@ Copy keeps the uris in the window and puts `https://open.spotify.com/track/<id>`
 
 **Insert.** `clip::insert_at(selected, len)` gives the position; one `Call::AddTracksAt` carries all uris and the engine's `run_call` splits it into requests of 100 with advancing positions (`link.rs:add_requests`, tested). The window echoes the insert at once (`edit::optimistic`).
 
+**Local songs.** Copy takes what a playlist holds for each row (`CollectionView::playlist_uri`, `TrackRow::playlist_uri`): a Spotify track's uri, a song file's `spotify:local:...` entry built from its tags, a local row of a Spotify playlist's own entry, never a `file://` uri. The system clipboard text is the track link, or the entry itself for a local song (`clip.rs:links_of`, one per line); a paste reads `spotify:local:...` words back too (`clip.rs:parse`; a malformed entry is dropped). So Ctrl+C / Ctrl+X on the [Local files](local-files.md) page or a local queue row copies the entries (Cut only copies there: it is no playlist, so Delete, Cut's removal and Paste do nothing), and a local row of an own playlist copies, cuts (one `Call::RemoveAt` request for a selection holding a local row, see [local-files](local-files.md)) and pastes like any other. Delete and Cut on local rows: the removal is one request with every position.
+
 ## The cheat sheet
 
 `keys::ENTRIES` has five rows without binds (`Delete`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V` in a list, as cheat-sheet text only, like the "Middle click" row) because the lists read the events themselves; see [keys.md](../shell/keys.md).

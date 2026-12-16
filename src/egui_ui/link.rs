@@ -48,6 +48,8 @@ pub enum Command {
   ScrollSpeed(u16),
   /// The Library's "Folders first", spotagui's own setting.
   FoldersFirst(bool),
+  /// One of the four Local files switches, spotagui's own setting; applies at once.
+  LocalSwitch(LocalSwitch, bool),
   /// How the Playlists tab is ordered, spotagui's own setting.
   PlaylistsTabOrder(super::pages::TabOrder),
   /// Whether pinned playlists lead the Playlists tab in "Last listened", spotagui's own setting.
@@ -110,6 +112,11 @@ pub enum Call {
   PlayQueueEntry { uri: String, index: usize },
   /// `App::remove_spotify_queue_entry`, addressed the same way.
   RemoveQueueEntry { uri: String, index: usize },
+  /// `App::mixed_play_entry`: start the local song of the playing mixed playlist that the Queue
+  /// tab lists, and go on with the playlist from it. `entry` is its place in the playlist's
+  /// order and `uri` its entry; the order may have changed since the row was shown, so the
+  /// engine looks `uri` up when `entry` no longer holds it.
+  PlayQueueLocal { entry: usize, uri: String },
   /// Play next: `App::queue_next_many`, the tracks go in front of the own queue in this order (a
   /// selection keeps its row order; the next press plays before an earlier one).
   QueueNext(Vec<TrackInfo>),
@@ -138,6 +145,20 @@ pub enum Call {
     name: String,
     uris: Vec<String>,
   },
+  /// Takes these rows out of a playlist, one `(uri, position)` per row, in a single request: the
+  /// removal by position that also works for a local row (the engine's own action cannot read a
+  /// `spotify:local:` uri). One request, so the positions all refer to the list as it is now.
+  /// Run by the runtime's own request, like [`Call::RemoveFromPlaylist`].
+  RemoveAt {
+    playlist: String,
+    items: Vec<(String, usize)>,
+  },
+  /// `App::mixed_play`: play a playlist that holds local songs from a row, the whole list in the
+  /// order it plays in (or none, when the engine has to read it).
+  PlayMixed(crate::core::app::MixedPlay),
+  /// Reads the open playlist again from its first page (`App::reload_playlist_tracks`): what the
+  /// window shows before an answer is undone when the answer is a refusal.
+  ReloadPlaylist { playlist: String },
 }
 
 /// The pages whose data the engine refreshes when the window opens them.
@@ -149,6 +170,9 @@ pub enum Load {
   Library,
   /// Spotify's queue, for the Queue tab (it asks when it comes into view).
   Queue,
+  /// Read the music folder again (Preferences' "Rescan", the Local files page's menu). Run by the
+  /// runtime, which owns the list; it needs no Spotify session.
+  LocalFiles,
 }
 
 impl Command {
@@ -194,6 +218,7 @@ pub fn run_call(app: &mut crate::core::app::App, call: Call) {
         "[playlist] move {}: from={from} count={count} insert_before={insert_before}",
         short(&playlist)
       );
+      app.mixed_playlist_edited(&playlist);
       app.move_playlist_items(playlist, first_uri, from, count, insert_before);
     }
     Call::AddTracksAt {
@@ -201,6 +226,7 @@ pub fn run_call(app: &mut crate::core::app::App, call: Call) {
       uris,
       position,
     } => {
+      app.mixed_playlist_edited(&playlist);
       for (at, chunk) in add_requests(&uris, position) {
         log::debug!(
           "[playlist] add {}: count={} insert_before={at}",
@@ -230,6 +256,10 @@ pub fn run_call(app: &mut crate::core::app::App, call: Call) {
       app.remove_spotify_queue_entry(uri, index);
       app.note_display_changes();
     }
+    Call::PlayQueueLocal { entry, uri } => {
+      app.mixed_play_entry(entry, &uri);
+      app.note_display_changes();
+    }
     Call::QueueNext(tracks) => {
       app.queue_next_many(tracks);
       app.refresh_up_next();
@@ -245,8 +275,21 @@ pub fn run_call(app: &mut crate::core::app::App, call: Call) {
     }
     Call::TrackDetails { uri } => app.request_track_details(&uri),
     Call::MoveLibraryItem { item, before, into } => app.move_library_item(item, before, into),
-    // The runtime runs this one itself (it is an async request): see `runtime::egui`.
-    Call::RemoveFromPlaylist { .. } | Call::ForgetPlaylist { .. } | Call::SmartDj(_) => {}
+    Call::PlayMixed(play) => app.mixed_play(play),
+    Call::ReloadPlaylist { playlist } => {
+      let id = playlist
+        .strip_prefix("spotify:playlist:")
+        .unwrap_or(&playlist);
+      if let Ok(id) = rspotify::model::PlaylistId::from_id(id.to_owned()) {
+        log::debug!("[playlist] reload {}", short(&playlist));
+        app.reload_playlist_tracks(id);
+      }
+    }
+    // The runtime runs these itself (they are async requests): see `runtime::egui`.
+    Call::RemoveFromPlaylist { .. }
+    | Call::RemoveAt { .. }
+    | Call::ForgetPlaylist { .. }
+    | Call::SmartDj(_) => {}
   }
 }
 
@@ -263,6 +306,19 @@ pub fn add_requests(uris: &[String], position: usize) -> Vec<(usize, &[String])>
     .collect()
 }
 
+/// Which Local files switch a [`Command::LocalSwitch`] sets (Preferences > Library > Local files).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalSwitch {
+  /// "Use local files": the master switch.
+  Use,
+  /// "Scan when spotagui starts".
+  ScanAtStart,
+  /// "Play local songs" inside Spotify playlists.
+  PlayMixed,
+  /// "Allow adding local songs" to Spotify playlists.
+  AllowAdding,
+}
+
 /// The latest published state, plus the handle that wakes the window when it changes.
 pub struct Shared {
   snapshot: Mutex<Snapshot>,
@@ -272,6 +328,9 @@ pub struct Shared {
   pub viz: VizSlot,
   /// Which tracks the user's playlists hold: read by the window's marks, filled by both sides.
   pub membership: Arc<super::cache::Membership>,
+  /// The Local files switches: the window writes them from its settings, the engine thread reads
+  /// them each tick. Off until the window says otherwise, so nothing is read before it has.
+  local: Mutex<super::settings::LocalSwitches>,
 }
 
 impl Shared {
@@ -282,7 +341,18 @@ impl Shared {
       closed: AtomicBool::new(false),
       viz: VizSlot::default(),
       membership: Arc::default(),
+      local: Mutex::new(super::settings::LocalSwitches::default()),
     })
+  }
+
+  /// The Local files switches as the window last set them.
+  pub fn local_switches(&self) -> super::settings::LocalSwitches {
+    *self.local.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+
+  /// The window's Local files switches, for the engine thread to read.
+  pub fn set_local_switches(&self, switches: super::settings::LocalSwitches) {
+    *self.local.lock().unwrap_or_else(PoisonError::into_inner) = switches;
   }
 
   /// A cheap copy (a handful of `Arc` clones) for one frame.

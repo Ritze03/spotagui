@@ -28,6 +28,8 @@ binary, is kept as `packaging/upstream-install.sh`.
 cargo build --release --no-default-features --features spotagui --bin spotagui
 ```
 
+The feature `spotagui` carries `local-files`: the "Local files" list of music in a folder, set in Preferences.
+
 The binary lands in `target/release/spotagui` (or in the `release/` folder of your
 `CARGO_TARGET_DIR`). Put it on your `PATH`. To add it to the application list yourself, copy the
 desktop entry into your applications folder:

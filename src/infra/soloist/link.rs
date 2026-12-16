@@ -22,7 +22,37 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+  /// The playing position at wall-clock `now_ms`: moved on by the clock while it plays, frozen
+  /// while it does not (the rule `overlay_soloist` also follows). `None` before any report.
+  pub fn position_at(&self, now_ms: i64) -> Option<u64> {
+    let anchor = self.position?;
+    Some(if self.status.is_playing() {
+      anchor.at(now_ms)
+    } else {
+      anchor.position_ms
+    })
+  }
+
   fn apply(&mut self, event: &Event) {
+    self.apply_at(event, chrono::Utc::now().timestamp_millis());
+  }
+
+  /// [`Self::apply`] with the wall clock given. A bare status event moves no anchor by itself, so
+  /// a pause freezes the position where the clock had it and a resume restarts the clock from
+  /// there: an anchor stamped before a pause must not be run on across it.
+  fn apply_at(&mut self, event: &Event, now_ms: i64) {
+    if let Event::Playback(status) = event {
+      let was = self.status.is_playing();
+      if let Some(anchor) = self.position.as_mut() {
+        if was && !status.is_playing() {
+          anchor.position_ms = anchor.at(now_ms);
+          anchor.timestamp_ms = now_ms;
+        } else if !was && status.is_playing() {
+          anchor.timestamp_ms = now_ms;
+          anchor.speed = 1.0;
+        }
+      }
+    }
     match event {
       Event::Auth {
         logged_in,
@@ -389,6 +419,54 @@ impl SoloistLink {
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn a_position_is_not_run_on_across_a_pause() {
+    use super::*;
+    let mut snapshot = Snapshot {
+      status: Status::Playing,
+      position: Some(PositionAnchor {
+        position_ms: 10_000,
+        timestamp_ms: 1_000_000,
+        speed: 1.0,
+      }),
+      ..Snapshot::default()
+    };
+    // Playing: the clock moves it on.
+    assert_eq!(snapshot.position_at(1_005_000), Some(15_000));
+    // Paused five seconds in: frozen there, however long the pause lasts.
+    snapshot.apply_at(&Event::Playback(Status::Paused), 1_005_000);
+    assert_eq!(snapshot.position_at(1_005_000), Some(15_000));
+    assert_eq!(snapshot.position_at(1_065_000), Some(15_000));
+    // Resumed a minute later: it goes on from where it froze, not from a minute ahead.
+    snapshot.apply_at(&Event::Playback(Status::Playing), 1_065_000);
+    assert_eq!(snapshot.position_at(1_065_000), Some(15_000));
+    assert_eq!(snapshot.position_at(1_066_000), Some(16_000));
+  }
+
+  #[test]
+  fn a_new_position_report_after_a_resume_wins() {
+    use super::*;
+    let mut snapshot = Snapshot {
+      status: Status::Paused,
+      position: Some(PositionAnchor {
+        position_ms: 15_000,
+        timestamp_ms: 1_005_000,
+        speed: 0.0,
+      }),
+      ..Snapshot::default()
+    };
+    snapshot.apply_at(&Event::Playback(Status::Playing), 1_065_000);
+    snapshot.apply_at(
+      &Event::Position(PositionAnchor {
+        position_ms: 15_400,
+        timestamp_ms: 1_065_100,
+        speed: 1.0,
+      }),
+      1_065_100,
+    );
+    assert_eq!(snapshot.position_at(1_065_600), Some(15_900));
+  }
+
   use super::*;
 
   #[test]

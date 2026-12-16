@@ -69,6 +69,26 @@ pub fn tracking_playback_snapshot(app: &App) -> Option<PlaybackSnapshot> {
 
 fn playback_snapshot_with(
   app: &App,
+  strings: Option<&crate::core::i18n::Strings>,
+) -> Option<PlaybackSnapshot> {
+  let mut snapshot = raw_playback_snapshot_with(app, strings)?;
+  // One shuffle state for a whole mixed playlist: while its file plays (and while a change waits
+  // for the player's echo) the session's value is the truth, not the decoded flag or the stale
+  // poll.
+  if let Some(shuffle) = app.mixed_shuffle_shown() {
+    snapshot.shuffle = shuffle;
+  }
+  Some(snapshot)
+}
+
+/// The snapshot as the sources report it, with no mixed session's shuffle laid over it: what the
+/// session itself watches.
+pub fn raw_playback_snapshot(app: &App) -> Option<PlaybackSnapshot> {
+  raw_playback_snapshot_with(app, None)
+}
+
+fn raw_playback_snapshot_with(
+  app: &App,
   _strings: Option<&crate::core::i18n::Strings>,
 ) -> Option<PlaybackSnapshot> {
   if app.apple_music_owns_playback() {

@@ -9,13 +9,14 @@ pub mod audio;
 pub mod colour;
 mod dropdown;
 mod modal;
+mod music;
 
 use super::keys::Cmd;
 use super::link::Command;
 use super::model::{RowValue, SettingRow, Snapshot};
 use super::nav::Page;
 use super::pages::{lyrics_sync, lyrics_timing, PlaylistsTab, TabOrder};
-use super::settings::{ColourAmount, Colouring, GlowStyle, VizSmoothing, VizStyle};
+use super::settings::{ColourAmount, Colouring, GlowStyle, LocalSwitches, VizSmoothing, VizStyle};
 use super::soloist;
 use super::style::{self, Palette};
 use super::theme::Resolved;
@@ -35,6 +36,8 @@ pub struct State {
   pub open: bool,
   /// What is typed into the Soloist key field; dropped when the sheet closes.
   pub soloist: soloist::State,
+  /// The music folder being typed (the Library tab); dropped when the sheet closes.
+  folder: music::Folder,
   /// No engine: the cache sizes are made up instead of measured.
   pub demo: bool,
   /// spotagui's own caches: where they are and their caps. Set once at start.
@@ -96,6 +99,7 @@ impl State {
   pub fn close(&mut self, ctx: &Context) {
     self.open = false;
     self.soloist = soloist::State::default();
+    self.folder = music::Folder::default();
     ctx.request_repaint();
   }
 
@@ -107,9 +111,10 @@ impl State {
     }
   }
 
-  /// The Soloist key field is being edited, so Escape must only leave the field.
+  /// The Soloist key field or the music folder's path field is being edited, so Escape must only
+  /// leave the field.
   pub fn editing(&self) -> bool {
-    self.open && self.soloist.editing()
+    self.open && (self.soloist.editing() || self.folder.editing())
   }
 }
 
@@ -127,6 +132,8 @@ pub struct Env<'a> {
   pub folders_first: bool,
   /// How the left column's Playlists tab is ordered.
   pub tab: PlaylistsTab,
+  /// The Local files switches.
+  pub local: LocalSwitches,
   /// Which sources the theme had a palette for this frame.
   pub resolved: Resolved,
 }
@@ -472,6 +479,7 @@ fn leaf_content(
       prefs::heading(ui, palette, "Library page");
       folders_row(ui, palette, env, &mut out.commands);
     }
+    Leaf::LocalFiles => music::rows(ui, view, state, palette, env, out),
     Leaf::Colours => colour_rows(ui, view, palette, env, &mut out.commands),
     Leaf::Visualizer => {
       viz_row(ui, palette, env, &mut out.commands);
@@ -938,25 +946,29 @@ const LAST_LISTENED: &str = "last-listened";
 /// Pinned playlists above the others in the Playlists tab; only "Last listened" has a use for it,
 /// so the switch is greyed out with "Library order" (which follows the Library page's pins).
 fn pinned_first_row(ui: &mut Ui, palette: &Palette, env: &Env, commands: &mut Vec<Command>) {
-  prefs::row(
-    ui,
-    palette,
-    "Pinned playlists first",
-    "Keeps pinned playlists above the others.",
-    &[],
-    40.0,
-    |ui| {
-      if let Some(next) = prefs::switch(
-        ui,
-        palette,
-        env.tab.pinned_first,
-        env.tab.order == TabOrder::LastListened,
-        Id::unique("prefs-pinned-first"),
-      ) {
-        commands.push(Command::PlaylistsPinnedFirst(next));
-      }
-    },
-  );
+  let enabled = env.tab.order == TabOrder::LastListened;
+  // The whole row greys out, as the Local files rows do, not only its switch.
+  ui.add_enabled_ui(enabled, |ui| {
+    prefs::row(
+      ui,
+      palette,
+      "Pinned playlists first",
+      "Keeps pinned playlists above the others.",
+      &[],
+      40.0,
+      |ui| {
+        if let Some(next) = prefs::switch(
+          ui,
+          palette,
+          env.tab.pinned_first,
+          enabled,
+          Id::unique("prefs-pinned-first"),
+        ) {
+          commands.push(Command::PlaylistsPinnedFirst(next));
+        }
+      },
+    );
+  });
 }
 
 /// The Library's folders-first switch (its sort menu has the same one).

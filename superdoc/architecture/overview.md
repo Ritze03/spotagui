@@ -94,6 +94,10 @@ The feature indices are [features/pages/README.md](../features/pages/README.md) 
 | Path | Role |
 | --- | --- |
 | `src/runtime/egui.rs` | Entry point: argument parsing, engine thread, `serve_until_quit`, background cover lookup, `--probe-viz` |
+| `src/egui_ui/local_match.rs` | The `Matcher` that resolves a Spotify playlist's local rows (`spotify:local:...`) to scanned files; built per scan by `runtime/local_library.rs`, used by the `Publisher` ([local-files](../features/pages/local-files.md)) |
+| `src/egui_ui/queue_locals.rs` | Lays a mixed playlist's upcoming local songs (`App::mixed_upcoming`) between Spotify's rows in the Queue tab's "Next from" group ([now-column](../features/shell/now-column.md)) |
+| `src/core/mixed_plan.rs`, `src/core/app/mixed_playlist.rs`, `src/runtime/mixed_read.rs` | A playlist that mixes Spotify songs with local files, played in order ("watch and insert"): the pure order/boundary/shuffle decisions, the `App` session (hooks in `transport.rs`, `queue_own.rs`, `queue.rs`, the driver tick and `infra/local/dispatch.rs`) and the runtime's order read and entry resolution ([local-files](../features/pages/local-files.md)) |
+| `src/runtime/smart_dj.rs`, `src/runtime/local_library.rs` | Engine-thread sessions the window reads from the snapshot: the Smart DJ session ([smart-dj](../features/shell/smart-dj.md)) and the Local files list, scanned off the loop with a generation per scan ([local-files](../features/pages/local-files.md)) |
 | `src/bin/spotagui.rs` | Binary shim (`--version` shortcut, then `run_spotagui`) |
 | `src/egui_ui/mod.rs` | `run_window` (eframe setup, caches open before the engine), `Window` (the `eframe::App`), `Window::dispatch` (where `Command`s are routed), remembering size and page |
 | `src/egui_ui/publish.rs` | `Publisher`: engine-side view builders, revision diffing, playhead, mosaic backfill hooks, saving page snapshots |
@@ -127,6 +131,7 @@ The feature indices are [features/pages/README.md](../features/pages/README.md) 
 | `pages/mod.rs` | The page dispatcher: history, fade, `Pick`, refresh rules | [pages index](../features/pages/README.md) |
 | `pages/home.rs`, `pages/card.rs` | Home; cover cards and grid | [home](../features/pages/home.md) |
 | `pages/library.rs` | Library | [library](../features/pages/library.md) |
+| `prefs/music.rs`, `pages/library.rs:local` | The Preferences > Library > Local files page (the four switches, off by default, and the music folder); the Local files card of the Library; the Local files page is `pages/collection.rs` with `Kind::Local` | [local-files](../features/pages/local-files.md) |
 | `pages/collection.rs` | Playlist, album, artist, show and liked-songs pages: hero, actions | [collection](../features/pages/collection.md) |
 | `pages/artist.rs` | The artist page's Popular length, discography shelves, Fans also like | [artist](../features/pages/artist.md) |
 | `pages/table.rs` | The track table | [track-table](../features/pages/track-table.md) |
@@ -157,6 +162,7 @@ and [now-column](../features/shell/now-column.md).
   `pages/mod.rs`; offline data in `demo.rs`/`offline.rs`.
 - **A key:** the table in `keys.rs`; the cheat sheet follows it automatically.
 - **Cover or page caching:** `cache/` (sizes come from `settings.rs`).
+- **A list the engine thread owns (not `App` state), built off the loop:** `runtime/local_library.rs` (the Local files list), published into `Snapshot.local` and `Collections.local`; see [local-files](../features/pages/local-files.md).
 - **A background engine-side read:** `runtime/egui.rs:first_covers` through
   `infra::network::requests::spotify_get_typed_for`.
 - **Window size thresholds / small layout:** `layout.rs`, `bar/small.rs`, `shell.rs`.

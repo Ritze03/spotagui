@@ -602,6 +602,27 @@ impl App {
     }
   }
 
+  /// Soloist's own report of the playing position, moved on by the wall clock since it was
+  /// stamped: more exact than the tick's clock, which is up to a tick behind. `None` unless
+  /// Soloist is the target and has reported one.
+  pub(crate) fn soloist_position_ms(&self) -> Option<u64> {
+    #[cfg(feature = "soloist")]
+    {
+      if !self.soloist_is_target() {
+        return None;
+      }
+      self
+        .soloist_link
+        .as_ref()?
+        .snapshot()
+        .position_at(chrono::Utc::now().timestamp_millis())
+    }
+    #[cfg(not(feature = "soloist"))]
+    {
+      None
+    }
+  }
+
   /// Whether a Spotify command goes to Soloist: its device is the active one,
   /// or no device is and Soloist is logged in.
   pub fn soloist_is_target(&self) -> bool {

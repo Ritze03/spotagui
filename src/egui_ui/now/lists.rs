@@ -65,6 +65,10 @@ pub enum Entry {
   /// window's list, so the two differ. The engine uses it as a guard and falls back to the first
   /// entry with the same uri.
   Spotify(usize),
+  /// A local song of the playing mixed playlist, listed between Spotify's own entries of the
+  /// continuation: it has no place in the engine's list, and starts through the playlist
+  /// (`QueueView::locals`). Always playable, never removable.
+  Local,
 }
 
 /// Which way row `index` is addressed, or `None` when nothing can be done to it: a Spotify entry
@@ -73,6 +77,8 @@ pub fn entry_of(queue: &QueueView, index: usize) -> Option<Entry> {
   let native_len = queue.native.len();
   if index < native_len {
     Some(Entry::Own)
+  } else if queue.local_at(index - native_len).is_some() {
+    Some(Entry::Local)
   } else if queue.editable {
     Some(Entry::Spotify(queue.engine_index(index - native_len)))
   } else {
@@ -88,6 +94,13 @@ pub fn play_entry(queue: &QueueView, row: &TrackRow, index: usize) -> Option<Com
       uri: row.uri.clone()?,
       index: at,
     })),
+    Entry::Local => {
+      let local = queue.local_at(index - queue.native.len())?;
+      Some(Command::Call(Call::PlayQueueLocal {
+        entry: local.entry,
+        uri: local.uri.clone(),
+      }))
+    }
   }
 }
 
@@ -97,6 +110,7 @@ pub fn play_entry(queue: &QueueView, row: &TrackRow, index: usize) -> Option<Com
 pub fn remove_entry(queue: &QueueView, row: &TrackRow, index: usize) -> Option<Command> {
   match entry_of(queue, index)? {
     Entry::Own => remove_queue_item(row, index),
+    Entry::Local => None,
     Entry::Spotify(_) if index >= queue.context_start() => None,
     Entry::Spotify(at) => Some(Command::Call(Call::RemoveQueueEntry {
       uri: row.uri.clone()?,
@@ -127,8 +141,7 @@ pub fn keyed(queue: &QueueView, rows: &[usize], press: &Press) -> Keyed {
   let copy = || {
     let uris: Vec<String> = rows
       .iter()
-      .filter_map(|&at| queue.row(at)?.uri)
-      .filter(|uri| uri.starts_with("spotify:track:"))
+      .filter_map(|&at| queue.row(at)?.playlist_uri())
       .collect();
     (!uris.is_empty()).then_some(uris)
   };
@@ -262,11 +275,8 @@ impl Rows<'_> {
   fn pointer(&self, ui: &Ui, index: usize, row: &TrackRow, result: &RowOut) {
     if !self.multi {
       dnd::drag_source(&result.response, || {
-        dnd::Tracks::of_rows([(
-          row.uri.as_deref()?,
-          row.title.as_str(),
-          row.image_url.as_deref(),
-        )])
+        let uri = row.playlist_uri()?;
+        dnd::Tracks::of_rows([(uri.as_str(), row.title.as_str(), row.image_url.as_deref())])
       });
       return;
     }
@@ -280,9 +290,10 @@ impl Rows<'_> {
     dnd::drag_source(&result.response, || {
       let selected = self.selected(ctx);
       let rows: Vec<TrackRow> = selected.iter().filter_map(|&at| (self.row)(at)).collect();
-      let mut tracks = dnd::Tracks::of_rows(rows.iter().filter_map(|row| {
+      let uris: Vec<Option<String>> = rows.iter().map(TrackRow::playlist_uri).collect();
+      let mut tracks = dnd::Tracks::of_rows(rows.iter().zip(&uris).filter_map(|(row, uri)| {
         Some((
-          row.uri.as_deref()?,
+          uri.as_deref()?,
           row.title.as_str(),
           row.image_url.as_deref(),
         ))
@@ -363,6 +374,21 @@ fn queue_trailing(removable: bool, always_shown: bool) -> Trailing {
     (false, _) => Trailing::Blank,
     (true, true) => Trailing::RemoveShown,
     (true, false) => Trailing::Remove,
+  }
+}
+
+/// The menu's subject for queue row `index`: a local song of a mixed playlist is the song of
+/// its entry (it goes into playlists as that entry), any other row is its track.
+fn row_subject(queue: &QueueView, index: usize, row: &TrackRow, liked: bool) -> Subject {
+  let local = index
+    .checked_sub(queue.native.len())
+    .and_then(|at| queue.local_at(at));
+  match (local, &row.track, &row.uri) {
+    (Some(local), Some(track), Some(file)) => Subject::of_local_row(
+      track,
+      &crate::egui_ui::model::LocalRow::matched(local.uri.clone(), file.clone()),
+    ),
+    _ => Subject::of_row(row, liked),
   }
 }
 
@@ -590,6 +616,7 @@ pub fn queue(
       let playable = entry.is_some();
       let removable = match entry {
         Some(Entry::Spotify(_)) => i < queue.context_start(),
+        Some(Entry::Local) => false,
         other => other.is_some(),
       };
       let selected = rows.contains(ui.ctx(), i, &row);
@@ -640,7 +667,7 @@ pub fn queue(
           };
           match rows.subject(&ctx, view, i, &row, member) {
             Some(group) => (group, place),
-            None => (Subject::of_row(&row, is_liked(view, &row)), place),
+            None => (row_subject(queue, i, &row, is_liked(view, &row)), place),
           }
         },
         out,
@@ -1134,6 +1161,115 @@ mod tests {
     // A Spotify entry in front of it (a phone's) and the own rows keep theirs.
     assert!(remove_entry(&queue, &row, start - 1).is_some());
     assert!(remove_entry(&queue, &row, 0).is_some());
+  }
+
+  /// The demo queue with one local song listed first in the continuation (row `start`) and one
+  /// after the second continuation row.
+  fn queue_with_locals() -> QueueView {
+    use crate::core::app::MixedNext;
+    let mut queue = demo::queue();
+    let tail = queue.spotify.items.len() - queue.manual;
+    let local = |entry: usize, name: &str| MixedNext::Local {
+      entry,
+      uri: format!("spotify:local:{name}"),
+      file: format!("file:///music/{name}.mp3"),
+    };
+    let mut next = vec![local(2, "r3"), MixedNext::Spotify(0), MixedNext::Spotify(1)];
+    next.push(local(5, "r6"));
+    next.extend((2..tail).map(MixedNext::Spotify));
+    crate::egui_ui::queue_locals::lay(&mut queue, next, &[]);
+    queue
+  }
+
+  #[test]
+  fn play_now_on_a_local_continuation_row_starts_the_playlist_at_its_entry() {
+    let queue = queue_with_locals();
+    let start = queue.context_start();
+    let row = queue.row(start).unwrap();
+    assert_eq!(entry_of(&queue, start), Some(Entry::Local));
+    assert_eq!(
+      play_entry(&queue, &row, start),
+      Some(Command::Call(Call::PlayQueueLocal {
+        entry: 2,
+        uri: "spotify:local:r3".to_owned()
+      }))
+    );
+    // The second local song, between Spotify rows, is addressed by its own entry.
+    let second = start + 3;
+    assert_eq!(
+      play_entry(&queue, &queue.row(second).unwrap(), second),
+      Some(Command::Call(Call::PlayQueueLocal {
+        entry: 5,
+        uri: "spotify:local:r6".to_owned()
+      }))
+    );
+  }
+
+  #[test]
+  fn a_local_row_plays_now_even_while_the_player_takes_no_edits() {
+    // A file plays: Spotify's rows cannot be started, the file's playlist can.
+    let mut queue = queue_with_locals();
+    queue.editable = false;
+    let start = queue.context_start();
+    assert!(play_entry(&queue, &queue.row(start).unwrap(), start).is_some());
+    assert_eq!(
+      play_entry(&queue, &queue.row(start + 1).unwrap(), start + 1),
+      None
+    );
+  }
+
+  #[test]
+  fn play_now_on_a_spotify_row_after_a_local_one_still_sends_its_engine_index() {
+    let queue = queue_with_locals();
+    let start = queue.context_start();
+    // Row start+1 is the first Spotify row of the continuation: engine index `manual`.
+    let Some(Command::Call(Call::PlayQueueEntry { index, .. })) =
+      play_entry(&queue, &queue.row(start + 1).unwrap(), start + 1)
+    else {
+      panic!("no play call")
+    };
+    assert_eq!(index, queue.manual);
+    // The row after the second local song keeps its engine index, two past the first two.
+    let Some(Command::Call(Call::PlayQueueEntry { index, .. })) =
+      play_entry(&queue, &queue.row(start + 4).unwrap(), start + 4)
+    else {
+      panic!("no play call")
+    };
+    assert_eq!(index, queue.manual + 2);
+  }
+
+  #[test]
+  fn a_local_continuation_row_has_no_removal_and_the_own_rows_stay_as_they_were() {
+    let queue = queue_with_locals();
+    let start = queue.context_start();
+    let row = queue.row(start).unwrap();
+    assert_eq!(remove_entry(&queue, &row, start), None);
+    assert!(remove_entries(&queue, &[start, start + 3]).is_empty());
+    assert_eq!(keyed(&queue, &[start], &Press::Delete).commands, Vec::new());
+    // The copy of the row is the song's entry in a playlist, not its file.
+    let copy = keyed(&queue, &[start], &Press::Copy).copy.unwrap();
+    assert!(copy[0].starts_with("spotify:local:"), "{copy:?}");
+    assert_eq!(entry_of(&queue, 1), Some(Entry::Own));
+    assert!(remove_entry(&queue, &queue.row(1).unwrap(), 1).is_some());
+    assert_eq!(queue.native.len(), demo::queue().native.len());
+  }
+
+  #[test]
+  fn the_menu_of_a_local_continuation_row_is_the_menu_of_a_local_song() {
+    let queue = queue_with_locals();
+    let start = queue.context_start();
+    let row = queue.row(start).unwrap();
+    let subject = row_subject(&queue, start, &row, false);
+    assert_eq!(subject.playlist_uri.as_deref(), Some("spotify:local:r3"));
+    assert_eq!(subject.uri.as_deref(), Some("file:///music/r3.mp3"));
+    // A Spotify row of the same list is the Spotify track.
+    let spotify = queue.row(start + 1).unwrap();
+    let subject = row_subject(&queue, start + 1, &spotify, false);
+    assert!(subject
+      .uri
+      .as_deref()
+      .unwrap()
+      .starts_with("spotify:track:"));
   }
 
   #[test]

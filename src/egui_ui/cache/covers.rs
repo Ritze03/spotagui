@@ -4,6 +4,7 @@
 
 use super::disk::DiskLru;
 use super::fnv1a;
+use super::local_art::{self, Miss};
 use super::mosaic;
 use reqwest::Url;
 use std::collections::{HashMap, HashSet};
@@ -43,7 +44,7 @@ fn is_spotify_cdn(host: &str) -> bool {
 /// Whether the cover cache would fetch this URL at all: a card holding one it refuses must be
 /// treated like a card without a picture, so its playlist's mosaic shows instead of an empty tile.
 pub fn fetchable(url: &str) -> bool {
-  Policy::spotify().check(url).is_some()
+  local_art::is_key(url) || Policy::spotify().check(url).is_some()
 }
 
 /// Which URLs may be fetched.
@@ -94,6 +95,17 @@ pub enum FetchError {
   Failed(String),
 }
 
+impl FetchError {
+  /// What to tell a person: no debug spelling.
+  pub fn plain(&self) -> String {
+    match self {
+      FetchError::Refused => "this picture cannot be fetched".to_owned(),
+      FetchError::BackedOff => "it failed a moment ago, try again shortly".to_owned(),
+      FetchError::Failed(why) => why.clone(),
+    }
+  }
+}
+
 #[derive(Default)]
 struct Pending {
   inflight: HashSet<String>,
@@ -106,6 +118,8 @@ pub struct Fetcher {
   max_bytes: u64,
   retry_after: Duration,
   client: OnceLock<Result<reqwest::blocking::Client, String>>,
+  /// Local songs known to have no embedded picture.
+  local: local_art::Absent,
   pending: Mutex<Pending>,
   done: Condvar,
 }
@@ -132,6 +146,7 @@ impl Fetcher {
       max_bytes,
       retry_after,
       client: OnceLock::new(),
+      local: local_art::Absent::default(),
       pending: Mutex::default(),
       done: Condvar::new(),
     }
@@ -143,6 +158,10 @@ impl Fetcher {
 
   /// The cover's bytes from disk, or fetched once (however many threads ask) and stored.
   pub fn bytes(&self, url: &str) -> Result<Vec<u8>, FetchError> {
+    // A local song's picture is read from its tags every time, never stored (see `local_art`).
+    if local_art::is_key(url) {
+      return self.local(url);
+    }
     // A mosaic key is made, not downloaded; its four sources go through this path themselves.
     let made = mosaic::sources(url);
     let parsed = match made {
@@ -190,6 +209,30 @@ impl Fetcher {
     }
     self.done.notify_all();
     result.map_err(FetchError::Failed)
+  }
+
+  /// The picture embedded in a local song, read now on this worker thread. A song with none is a
+  /// quiet miss the tag reader is not asked about again until the file changes; a file that
+  /// cannot be seen is retried after the usual back-off.
+  fn local(&self, key: &str) -> Result<Vec<u8>, FetchError> {
+    if self
+      .pending()
+      .failed
+      .get(key)
+      .is_some_and(|at| at.elapsed() < self.retry_after)
+    {
+      return Err(FetchError::BackedOff);
+    }
+    self
+      .local
+      .read(key, self.max_bytes)
+      .map_err(|miss| match miss {
+        Miss::NoPicture => FetchError::Failed("this song has no embedded picture".into()),
+        Miss::Unreadable => {
+          self.pending().failed.insert(key.to_owned(), Instant::now());
+          FetchError::Failed("the file cannot be read".into())
+        }
+      })
   }
 
   /// The stored bytes of this URL cannot be decoded: drop them and do not fetch it again soon.
@@ -293,6 +336,18 @@ mod tests {
   fn fetcher(dir: &std::path::Path, max: u64) -> Fetcher {
     let disk = Arc::new(DiskLru::new(dir.to_path_buf(), 1 << 20));
     Fetcher::with(disk, Policy::loopback_http("127.0.0.1"), max, RETRY_AFTER)
+  }
+
+  #[test]
+  fn a_local_cover_that_cannot_be_read_fails_in_plain_words_for_open_and_download_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = format!("{}file:///no/such/song.mp3", super::local_art::PREFIX);
+    let error = fetcher(dir.path(), MAX_BYTES).bytes(&key).unwrap_err();
+    assert_eq!(error.plain(), "the file cannot be read");
+    assert_eq!(
+      FetchError::Refused.plain(),
+      "this picture cannot be fetched"
+    );
   }
 
   #[test]
@@ -407,5 +462,92 @@ mod tests {
     assert_eq!(hits.load(Ordering::SeqCst), 4);
     let decoded = image::load_from_memory(&again).unwrap();
     assert_eq!((decoded.width(), decoded.height()), (640, 640));
+  }
+
+  #[cfg(feature = "local-files")]
+  mod local {
+    use super::*;
+    use lofty::config::WriteOptions;
+    use lofty::picture::{MimeType, Picture, PictureType};
+    use lofty::tag::{Tag, TagExt, TagType};
+
+    /// A tiny WAV named `name` in `dir`, carrying `picture` in an ID3v2 tag when given.
+    fn song(dir: &std::path::Path, name: &str, picture: Option<&[u8]>) -> String {
+      let path = dir.join(name);
+      let mut wav = b"RIFF".to_vec();
+      wav.extend_from_slice(&(36u32 + 4).to_le_bytes());
+      wav.extend_from_slice(b"WAVEfmt ");
+      wav.extend_from_slice(&16u32.to_le_bytes());
+      for half in [1u16, 1] {
+        wav.extend_from_slice(&half.to_le_bytes());
+      }
+      wav.extend_from_slice(&44100u32.to_le_bytes());
+      wav.extend_from_slice(&88200u32.to_le_bytes());
+      wav.extend_from_slice(&2u16.to_le_bytes());
+      wav.extend_from_slice(&16u16.to_le_bytes());
+      wav.extend_from_slice(b"data");
+      wav.extend_from_slice(&4u32.to_le_bytes());
+      wav.extend_from_slice(&[0; 4]);
+      std::fs::write(&path, wav).unwrap();
+      if let Some(picture) = picture {
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.push_picture(
+          Picture::unchecked(picture.to_vec())
+            .pic_type(PictureType::CoverFront)
+            .mime_type(MimeType::Png)
+            .build(),
+        );
+        tag.save_to_path(&path, WriteOptions::default()).unwrap();
+      }
+      format!(
+        "{}{}",
+        local_art::PREFIX,
+        reqwest::Url::from_file_path(&path).unwrap()
+      )
+    }
+
+    fn strict(dir: &std::path::Path) -> Fetcher {
+      Fetcher::new(Arc::new(DiskLru::new(dir.to_path_buf(), 1 << 20)))
+    }
+
+    #[test]
+    fn a_local_songs_picture_comes_from_its_tags_and_is_never_stored() {
+      let songs = tempfile::tempdir().unwrap();
+      let cache = tempfile::tempdir().unwrap();
+      let picture = b"not really a picture, but the tag keeps any bytes".to_vec();
+      let key = song(songs.path(), "caf\u{e9} one.wav", Some(&picture));
+      let fetcher = strict(cache.path());
+      assert_eq!(fetcher.bytes(&key).unwrap(), picture);
+      assert_eq!(std::fs::read_dir(cache.path()).unwrap().count(), 0);
+      assert!(fetchable(&key));
+    }
+
+    #[test]
+    fn a_local_song_without_a_picture_or_a_missing_one_is_a_miss_and_a_plain_file_url_stays_refused(
+    ) {
+      let songs = tempfile::tempdir().unwrap();
+      let cache = tempfile::tempdir().unwrap();
+      let fetcher = strict(cache.path());
+      let bare = song(songs.path(), "bare.wav", None);
+      assert!(matches!(fetcher.bytes(&bare), Err(FetchError::Failed(_))));
+      let gone = bare.replace("bare.wav", "gone.wav");
+      assert!(matches!(fetcher.bytes(&gone), Err(FetchError::Failed(_))));
+      assert_eq!(fetcher.bytes(&gone), Err(FetchError::BackedOff));
+      let plain = bare.strip_prefix(local_art::PREFIX).unwrap();
+      assert_eq!(fetcher.bytes(plain), Err(FetchError::Refused));
+      assert_eq!(std::fs::read_dir(cache.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_mosaic_of_local_sources_does_not_panic() {
+      let songs = tempfile::tempdir().unwrap();
+      let cache = tempfile::tempdir().unwrap();
+      let bare = song(songs.path(), "bare.wav", None);
+      let key = mosaic::key(&[(); 4].map(|()| bare.clone()));
+      assert!(matches!(
+        strict(cache.path()).bytes(&key),
+        Err(FetchError::Failed(_))
+      ));
+    }
   }
 }

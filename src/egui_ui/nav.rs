@@ -34,6 +34,8 @@ pub enum Page {
   Album(Target),
   Artist(Target),
   LikedSongs,
+  /// The Local files list: every song under the music folder (`runtime/local_library.rs`).
+  LocalFiles,
   Podcast(Target),
   /// The lyrics of the playing track.
   Lyrics,
@@ -117,6 +119,7 @@ impl Page {
       Page::Home
       | Page::Library
       | Page::LikedSongs
+      | Page::LocalFiles
       | Page::Lyrics
       | Page::Visualizer
       | Page::Party
@@ -146,7 +149,7 @@ impl Page {
       Page::Playlist(_) => "Playlist",
       Page::Album(_) => "Album",
       Page::Artist(_) => "Artist",
-      Page::LikedSongs => "Playlist",
+      Page::LikedSongs | Page::LocalFiles => "Playlist",
       Page::Podcast(_) => "Podcast",
       Page::Lyrics => "Lyrics",
       Page::Visualizer => "Visualizer",
@@ -175,8 +178,10 @@ impl Page {
       },
       Page::Podcast(t) => OpenTarget::Show(t.id.clone()),
       Page::LikedSongs => return Some(Action::OpenLibrary(LibraryTarget::LikedSongs)),
+      // The Local files list belongs to the runtime, not to an engine page: nothing to ask for.
       Page::Home
       | Page::Library
+      | Page::LocalFiles
       | Page::Lyrics
       | Page::Visualizer
       | Page::Party
@@ -267,7 +272,15 @@ impl History {
   /// When the open page was one, the history stands on the page before it (or the first left).
   /// Returns whether the open page changed.
   pub fn forget_playlist(&mut self, uri: &str) -> bool {
-    let is = |page: &Page| matches!(page, Page::Playlist(target) if target.id == uri);
+    self.forget_where(|page| matches!(page, Page::Playlist(target) if target.id == uri))
+  }
+
+  /// "Use local files" went off: the Local files page leaves the history the same way.
+  pub fn forget_local_files(&mut self) -> bool {
+    self.forget_where(|page| *page == Page::LocalFiles)
+  }
+
+  fn forget_where(&mut self, is: impl Fn(&Page) -> bool) -> bool {
     let was_open = is(self.current());
     let keep: Vec<bool> = self.pages.iter().map(|page| !is(page)).collect();
     if keep.iter().all(|kept| *kept) {
@@ -305,7 +318,9 @@ impl History {
   /// The tab the current page belongs to: a collection page is under Library (the mock's
   /// `playlist` route lights the Library tab however it was reached), Home and Library are themselves.
   pub fn tab(&self) -> Tab {
-    if self.current().target().is_some() || *self.current() == Page::LikedSongs {
+    if self.current().target().is_some()
+      || matches!(self.current(), Page::LikedSongs | Page::LocalFiles)
+    {
       return Tab::Library;
     }
     self.pages[..=self.at]
@@ -583,5 +598,32 @@ mod tests {
     history.push(Page::Lyrics);
     assert_eq!(history.tab(), Tab::Lyrics);
     assert_eq!(Page::Lyrics.open_action(false), None);
+  }
+
+  #[test]
+  fn the_local_files_page_asks_the_engine_for_nothing_and_lights_the_library_tab() {
+    assert_eq!(Page::LocalFiles.open_action(false), None);
+    assert_eq!(Page::LocalFiles.target(), None);
+    let mut history = History::default();
+    history.push(Page::Library);
+    history.push(Page::LocalFiles);
+    assert_eq!(history.tab(), Tab::Library);
+    assert_eq!(
+      Tab::Library.click(&Page::LocalFiles),
+      TabClick::Open(Page::Library)
+    );
+    // It is remembered as the last page like any other.
+    assert_eq!(Page::LocalFiles.remembered(), Page::LocalFiles);
+  }
+
+  #[test]
+  fn turning_local_files_off_takes_its_page_out_of_the_history() {
+    let mut history = History::default();
+    history.push(Page::Library);
+    history.push(Page::LocalFiles);
+    assert!(history.forget_local_files(), "the open page changed");
+    assert_eq!(*history.current(), Page::Library);
+    assert!(!history.can_forward());
+    assert!(!history.forget_local_files(), "nothing left to forget");
   }
 }

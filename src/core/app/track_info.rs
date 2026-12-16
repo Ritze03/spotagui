@@ -16,6 +16,9 @@ pub struct PlaylistItemMeta {
   pub added_by: Option<String>,
   /// Display name of that person when Spotify sent one (the internal API sends the id only).
   pub added_by_name: Option<String>,
+  /// The `spotify:local:...` uri of a local-file row (the row has no Spotify track id, so the
+  /// track table carries no uri for it). `None` for every other row.
+  pub local_uri: Option<String>,
 }
 
 /// The playlist rows' [`PlaylistItemMeta`] by raw playlist position, for one playlist.
@@ -344,6 +347,60 @@ impl App {
     self.track_info.revision += 1;
   }
 
+  /// Records one page of a playlist read: the rows at raw positions `offset..offset + count` get
+  /// exactly `entries` (what an earlier read held there is dropped, because an edit moves rows),
+  /// and so does anything at or past `total`, the playlist's length now. A different playlist than
+  /// the held one replaces the store. Why: a local row's identity must never outlive the row; a
+  /// stale uri at a position that now holds another track would remove or move the wrong one.
+  pub(crate) fn record_playlist_page_meta(
+    &mut self,
+    playlist_id: &str,
+    offset: u32,
+    count: usize,
+    total: u32,
+    entries: Vec<(u32, PlaylistItemMeta)>,
+  ) {
+    let held_by_open_table = self
+      .current_playlist_track_table_id()
+      .is_some_and(|open| self.track_info.playlist_meta.playlist_id.as_deref() == Some(open.id()));
+    let store = &mut self.track_info.playlist_meta;
+    let same_playlist = store.playlist_id.as_deref() == Some(playlist_id);
+    // The store holds one playlist. A read of ANOTHER playlist (a prefetch, a late page of the
+    // one the user just left) must not evict the rows of the table on screen: its local rows
+    // would lose their entries until the next read.
+    if !same_playlist && held_by_open_table {
+      return;
+    }
+    let mut dropped = false;
+    if same_playlist {
+      let end = offset.saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
+      let before = store.by_position.len();
+      store
+        .by_position
+        .retain(|position, _| *position < total && !(offset..end).contains(position));
+      dropped = store.by_position.len() != before;
+    }
+    if dropped || !entries.is_empty() || !same_playlist {
+      self.record_playlist_item_meta(playlist_id, entries);
+    }
+  }
+
+  /// The `spotify:local:...` uri of the playlist row at raw position `position` of `playlist_id`,
+  /// when that row is a local file and its page was read. `None` for any other row.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn playlist_item_local_uri(&self, playlist_id: &str, position: usize) -> Option<&str> {
+    self
+      .playlist_item_meta(playlist_id, position)?
+      .local_uri
+      .as_deref()
+  }
+
+  /// [`App::playlist_item_local_uri`] for a row of the open playlist's track table.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn playlist_item_local_uri_for_row(&self, row: usize) -> Option<&str> {
+    self.playlist_item_meta_for_row(row)?.local_uri.as_deref()
+  }
+
   /// Who added the playlist row at raw position `position` of `playlist_id`, and when. `None`
   /// when that playlist is not the last one read, the row is not loaded, or Spotify sent nothing
   /// (Spotify-made playlists carry no adder; very old items no date).
@@ -506,5 +563,113 @@ mod tests {
       None,
       "another playlist replaces the store"
     );
+  }
+
+  fn local_meta(uri: &str) -> PlaylistItemMeta {
+    PlaylistItemMeta {
+      local_uri: Some(uri.to_string()),
+      ..Default::default()
+    }
+  }
+
+  #[test]
+  fn a_page_of_another_playlist_does_not_evict_the_rows_of_the_open_table() {
+    use rspotify::model::PlaylistId;
+    let (mut app, _rx) = app_with_events();
+    let open = "37i9dQZF1DX4WYpdgoIcn6";
+    app.track_table.context = Some(TrackTableContext::MyPlaylists);
+    app.playlist_track_table_id = Some(PlaylistId::from_id(open).unwrap().into_static());
+    app.record_playlist_page_meta(open, 0, 3, 3, vec![(1, local_meta("spotify:local:::a:1"))]);
+    // A late page of a playlist the user left, or a prefetch of another one.
+    app.record_playlist_page_meta(
+      "someoneelse",
+      0,
+      1,
+      1,
+      vec![(0, local_meta("spotify:local:::z:9"))],
+    );
+    assert_eq!(
+      app.playlist_item_local_uri(open, 1),
+      Some("spotify:local:::a:1"),
+      "the open table keeps its entries"
+    );
+    // Once another playlist is the open one, its page does replace the store.
+    app.playlist_track_table_id = Some(
+      PlaylistId::from_id("37i9dQZF1DX0XUsuxWHRQd")
+        .unwrap()
+        .into_static(),
+    );
+    app.record_playlist_page_meta(
+      "37i9dQZF1DX0XUsuxWHRQd",
+      0,
+      1,
+      1,
+      vec![(0, local_meta("spotify:local:::b:2"))],
+    );
+    assert_eq!(
+      app.playlist_item_local_uri("37i9dQZF1DX0XUsuxWHRQd", 0),
+      Some("spotify:local:::b:2")
+    );
+  }
+
+  #[test]
+  fn a_local_row_is_found_by_position_and_other_rows_are_not() {
+    let (mut app, _rx) = app_with_events();
+    app.record_playlist_page_meta("pl", 0, 3, 3, vec![(1, local_meta("spotify:local:::a:1"))]);
+    assert_eq!(
+      app.playlist_item_local_uri("pl", 1),
+      Some("spotify:local:::a:1")
+    );
+    assert_eq!(app.playlist_item_local_uri("pl", 0), None);
+    assert_eq!(app.playlist_item_local_uri("other", 1), None);
+  }
+
+  #[test]
+  fn rereading_a_page_drops_what_the_rows_held_before() {
+    let (mut app, _rx) = app_with_events();
+    app.record_playlist_page_meta(
+      "pl",
+      0,
+      4,
+      4,
+      vec![
+        (1, local_meta("spotify:local:::a:1")),
+        (3, local_meta("spotify:local:::b:2")),
+      ],
+    );
+    // The local row at 1 was removed: rows shift up, the list is one shorter.
+    app.record_playlist_page_meta("pl", 0, 3, 3, vec![(2, local_meta("spotify:local:::b:2"))]);
+    assert_eq!(app.playlist_item_local_uri("pl", 1), None);
+    assert_eq!(
+      app.playlist_item_local_uri("pl", 2),
+      Some("spotify:local:::b:2")
+    );
+    assert_eq!(
+      app.playlist_item_local_uri("pl", 3),
+      None,
+      "past the new length"
+    );
+  }
+
+  #[test]
+  fn rereading_one_page_leaves_the_other_pages_alone() {
+    let (mut app, _rx) = app_with_events();
+    app.record_playlist_page_meta("pl", 0, 2, 4, vec![(0, local_meta("spotify:local:::a:1"))]);
+    app.record_playlist_page_meta("pl", 2, 2, 4, vec![(3, local_meta("spotify:local:::b:2"))]);
+    app.record_playlist_page_meta("pl", 2, 2, 4, Vec::new());
+    assert_eq!(
+      app.playlist_item_local_uri("pl", 0),
+      Some("spotify:local:::a:1")
+    );
+    assert_eq!(app.playlist_item_local_uri("pl", 3), None);
+  }
+
+  #[test]
+  fn a_page_with_nothing_to_record_does_not_bump_the_revision() {
+    let (mut app, _rx) = app_with_events();
+    app.record_playlist_page_meta("pl", 0, 2, 2, Vec::new());
+    let before = app.track_info_revision();
+    app.record_playlist_page_meta("pl", 0, 2, 2, Vec::new());
+    assert_eq!(app.track_info_revision(), before);
   }
 }

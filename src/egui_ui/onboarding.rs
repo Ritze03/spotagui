@@ -146,7 +146,8 @@ impl Onboarding for Questions {
     Err(anyhow!("this window cannot ask for a typed line yet"))
   }
 
-  /// The only compiled-in source is Spotify, so the caller never needs a pick.
+  /// The window never offers a source choice: no answer means the first source, Spotify (the
+  /// Local files list is the window's own and needs no source picked at first run).
   fn pick_sources(&self, _options: &[Source]) -> Result<Option<Vec<Source>>> {
     Ok(None)
   }

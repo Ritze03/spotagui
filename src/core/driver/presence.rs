@@ -193,9 +193,11 @@ pub(super) fn update_mpris_state(manager: &mpris::MprisManager, state: &mut Mpri
     // Local playback carries the decoded shuffle/repeat modes; push them like
     // the snapshot branch below so keyboard and MPRIS toggles reach clients
     // (this dedicated branch returns before the snapshot path runs).
-    if state.last_shuffle != Some(app.decoded_shuffle) {
-      manager.set_shuffle(app.decoded_shuffle);
-      state.last_shuffle = Some(app.decoded_shuffle);
+    // A file of a mixed playlist shows the playlist's one shuffle state, not the Local files page's.
+    let shuffle = app.mixed_shuffle_shown().unwrap_or(app.decoded_shuffle);
+    if state.last_shuffle != Some(shuffle) {
+      manager.set_shuffle(shuffle);
+      state.last_shuffle = Some(shuffle);
     }
     let loop_status = match app.decoded_repeat {
       crate::infra::queue::RepeatMode::Off => mpris::LoopStatusEvent::None,

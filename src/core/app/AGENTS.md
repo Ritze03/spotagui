@@ -80,6 +80,46 @@ fixtures are `pub(super) fn`s in `test_support.rs`, imported as
   `active_queueable_decoded_source` (repeat/shuffle) and
   `active_source_position_ms` (seek).
 
+### The mixed playlist session (`mixed_playlist.rs`)
+
+- A Spotify playlist with local entries plays in order by *watching and inserting*: Soloist (the only
+  engine a session runs with) keeps the real context, `App` knows the order and starts the files itself. The session
+  is private state (`App.mixed`); nothing outside `core/app/` reads it except `mixed_context()`,
+  `mixed_play()`, `mixed_transport()` and the runtime's `mixed_take_read` / `mixed_order_read`.
+- It ends when anything starts that is not its own: `mute_queue_check_for` calls
+  `mixed_note_dispatch` for every event, and a start of the session's own sets `own_dispatch`
+  (`mixed_dispatch_own`, `mixed_enter_own`) so it neither ends it nor cancels a pending context
+  switch. A new start path that dispatches a start from inside `core/app/` on the session's behalf
+  must do the same.
+- The decoded session of a file in a mixed session is latched (`advancing = true`) by the session
+  before the driver's `decoded_auto_advance!` sees it: `App::mixed_tick` runs first. Anything that
+  teardowns or advances a local session must leave a latched one alone.
+- A mixed playlist has **one shuffle state**: `Session.shuffle`, shown by `App::mixed_shuffle_shown()`
+  (the snapshot, the MPRIS decoded branch and `App::shuffle` read it first). A shuffle change while a
+  file plays goes through `mixed_set_shuffle` and never toggles `decoded_shuffle` (the Local files
+  page's own); one sent to the player while a Spotify song plays is noted by `mixed_note_dispatch`.
+  The session itself reads the player through `raw_playback_snapshot`, never through the snapshot
+  with the state laid over it. A new producer of a shuffle change goes through `App::shuffle` or an
+  `IoEvent::Shuffle`; one that writes the player's shuffle by another way calls `mixed_note_shuffle`.
+- Every random pair a shuffle boundary needs comes from `Dice::take` (the queue drawn ahead by `mixed_tick`), never from `Dice::next` directly: the Queue tab's preview (`mixed_upcoming`) reads the same queue, and a boundary that drew its own numbers would make the preview lie. A new boundary-like decision that rolls goes through `take` too, and a change to what the preview depends on is covered by `mixed_note_preview`'s key (it bumps `DisplayDomain::Queue`).
+- With no session every hook is a no-op: `mixed_transport` returns false, `mixed_tick` returns
+  before it observes anything when no library exists or the engine is not Soloist.
+- **Soloist only** (`mixed_active`: library and `mixed_engine_selected`, which stays true while a
+  file holds the sink, unlike `soloist_is_target`). Without it no session is created or adopted,
+  nothing is read, a window start is the plain one, and a session that outlives the engine ends at
+  the tick. Tests of the session set `soloist_for_test` (`mixed_app`, `mixed_soloist_for_test`).
+- **Every `mixed_end` releases a file that holds the sink** (`mixed_finish`; `release_sink` false
+  only after a user's stop). A caller that ends the session must decide what plays next: a new
+  start, a plain start, `AdvanceNativeQueue` (another source queued), or nothing on purpose.
+  `keep_queue` is for a new session that follows at once; other ends drop queued files under
+  Soloist (they cannot play without a session).
+- Reads: `reading` times out (20 s); an order read that began before an edit of its playlist is
+  dropped (`edited` against `reading_edits`); a 403/404 read (`mixed_order_refused`) is kept until
+  an edit or a library change. A local start that fails bumps `mixed_note_local_start_failed`; the
+  file's `Phase::Local.failures` compares it. The Local files page's `decoded_repeat` is saved in
+  `saved_decoded_repeat` while a session's file plays and restored by `mixed_drop_local` /
+  `mixed_finish`.
+
 ### Errors
 
 - Nothing else clears `api_error`. `update_on_tick` retires it once the

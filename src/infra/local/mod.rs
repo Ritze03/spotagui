@@ -97,8 +97,10 @@ impl LocalPlaybackState {
 }
 
 use anyhow::{Context, Result};
+use lofty::config::ParseOptions;
 use lofty::file::TaggedFileExt;
 use lofty::prelude::*;
+use lofty::probe::Probe;
 use lofty::read_from_path;
 use url::Url;
 
@@ -158,6 +160,21 @@ impl LocalSource {
   /// The root directory this source is scanning.
   pub fn root(&self) -> &Path {
     &self.root
+  }
+}
+
+/// A music folder as it was typed: a leading `~` or `~/` stands for `home`. The text is trimmed;
+/// a trailing separator needs no handling (a path ignores it). `~name` (another user's home) and
+/// text with no `home` to use stay as typed. The engine itself uses the setting as it is, so a
+/// frontend that lets the user type a path expands it with this before saving.
+pub fn expand_home(text: &str, home: Option<&Path>) -> PathBuf {
+  let text = text.trim();
+  match (text.strip_prefix('~'), home) {
+    (Some(""), Some(home)) => home.to_path_buf(),
+    (Some(rest), Some(home)) if rest.starts_with('/') || rest.starts_with('\\') => {
+      home.join(rest.trim_start_matches(['/', '\\']))
+    }
+    _ => PathBuf::from(text),
   }
 }
 
@@ -304,6 +321,89 @@ impl MediaSource for LocalSource {
   }
 }
 
+impl LocalSource {
+  /// Every audio file at or below the root as one flat list, tags read, for a frontend that
+  /// shows all the songs as a single playlist (the egui window's "Local files").
+  ///
+  /// The walk is the one [`playlists`](MediaSource::playlists) uses (depth bound, link loops,
+  /// hidden entries, unreadable folders skipped), so the two never disagree on what is a song.
+  /// A path is listed once. A file whose tags cannot be read is still listed, named by its
+  /// file name, exactly as [`tracks`](MediaSource::tracks) does it. Only an unreadable root is an
+  /// error. The order is folder by folder (case-insensitive), then track number, then title.
+  ///
+  /// `cancelled` is polled between files so a superseded scan stops early (the list is then
+  /// partial and the caller drops it); `progress(done, total)` is called as tags are read, from
+  /// the worker threads. Does blocking I/O on several threads: callers run it on the blocking
+  /// pool.
+  pub fn all_tracks(
+    &self,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    progress: &(dyn Fn(usize, usize) + Sync),
+  ) -> Result<Vec<TrackInfo>> {
+    std::fs::read_dir(&self.root).with_context(|| format!("reading music root {:?}", self.root))?;
+    let mut files = Vec::new();
+    collect_audio_files(&self.root, 0, &mut HashSet::new(), &mut files, cancelled);
+    let mut listed = HashSet::new();
+    files.retain(|path| listed.insert(path.clone()));
+    let total = files.len();
+    progress(0, total);
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<TrackInfo>>> =
+      files.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    let workers = std::thread::available_parallelism()
+      .map_or(2, |n| n.get())
+      .clamp(1, SCAN_WORKERS);
+    std::thread::scope(|scope| {
+      for _ in 0..workers {
+        scope.spawn(|| loop {
+          let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+          let Some(path) = files.get(at) else { return };
+          if cancelled() {
+            return;
+          }
+          // A tag reader that panics on a damaged file costs that file's tags, not the scan.
+          let info = std::panic::catch_unwind(|| track_info_from_path(path))
+            .unwrap_or_else(|_| bare_track_info(path));
+          if let Ok(mut slot) = slots[at].lock() {
+            *slot = Some(info);
+          }
+          let finished = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+          if finished.is_multiple_of(PROGRESS_EVERY) || finished == total {
+            progress(finished, total);
+          }
+        });
+      }
+    });
+    let mut tracks: Vec<(PathBuf, TrackInfo)> = files
+      .into_iter()
+      .zip(slots)
+      .filter_map(|(path, slot)| Some((path, slot.into_inner().ok()??)))
+      .collect();
+    tracks.sort_by(|(a_path, a), (b_path, b)| {
+      let key = |n: u32| if n == 0 { u32::MAX } else { n };
+      let folder = |path: &Path| {
+        path
+          .parent()
+          .map(|dir| dir.to_string_lossy().into_owned())
+          .unwrap_or_default()
+      };
+      name_order(&folder(a_path), &folder(b_path))
+        .then_with(|| key(a.track_number).cmp(&key(b.track_number)))
+        .then_with(|| name_order(&a.name, &b.name))
+        .then_with(|| a_path.cmp(b_path))
+    });
+    Ok(tracks.into_iter().map(|(_, info)| info).collect())
+  }
+}
+
+/// How many threads read tags at once: enough to hide a slow disk, few enough to leave the
+/// machine alone.
+const SCAN_WORKERS: usize = 4;
+
+/// `progress` is called at most this often (in files) while tags are read.
+const PROGRESS_EVERY: usize = 64;
+
 // ---------------------------------------------------------------------------
 // Tag-reading helpers
 // ---------------------------------------------------------------------------
@@ -322,8 +422,14 @@ fn track_info_from_path(path: &Path) -> TrackInfo {
     .unwrap_or(crate::core::i18n::EN.status.infra.local_unknown_track)
     .to_string();
 
-  // Try to read tags; if lofty fails, return minimal metadata.
-  let tagged = match read_from_path(path) {
+  // Try to read tags; if lofty fails, return minimal metadata. The embedded pictures are not
+  // read: a folder scan needs titles, not covers (those are read on demand, one file at a time),
+  // and a whole library of pictures would otherwise pass through memory at every scan.
+  let tagged = match Probe::open(path).and_then(|probe| {
+    probe
+      .options(ParseOptions::new().read_cover_art(false))
+      .read()
+  }) {
     Ok(t) => t,
     Err(_) => {
       return TrackInfo {
@@ -609,6 +715,85 @@ fn collect_audio_dirs(
   if depth < MAX_SCAN_DEPTH {
     for sub in subdirs {
       collect_audio_dirs(&sub, depth + 1, seen, out);
+    }
+  } else if !subdirs.is_empty() {
+    log::warn!(
+      "[local] not scanning below {}: it is {MAX_SCAN_DEPTH} levels under the music root",
+      dir.display()
+    );
+  }
+}
+
+/// A track known by its path alone: the file name for a title, no tags, no length.
+fn bare_track_info(path: &Path) -> TrackInfo {
+  let name = path
+    .file_stem()
+    .and_then(|stem| stem.to_str())
+    .unwrap_or(crate::core::i18n::EN.status.infra.local_unknown_track)
+    .to_string();
+  TrackInfo {
+    generated_name: None,
+    uri: Some(path_to_file_uri(path)),
+    name,
+    artists: Vec::new(),
+    album: String::new(),
+    duration_ms: 0,
+    id: None,
+    album_id: None,
+    artist_refs: Vec::new(),
+    is_playable: true,
+    is_local: true,
+    track_number: 0,
+    explicit: false,
+    image_url: None,
+    release_date: None,
+  }
+}
+
+/// Walk `dir` and everything below it, pushing every audio file's path: the same policy as
+/// [`collect_audio_dirs`] (linked folders walked once by canonical path, depth bounded, hidden
+/// entries and unreadable folders skipped), but the files themselves instead of per-folder
+/// counts. Stops early once `cancelled` says so.
+fn collect_audio_files(
+  dir: &Path,
+  depth: usize,
+  seen: &mut HashSet<PathBuf>,
+  out: &mut Vec<PathBuf>,
+  cancelled: &(dyn Fn() -> bool + Sync),
+) {
+  if cancelled() {
+    return;
+  }
+  let canonical = match std::fs::canonicalize(dir) {
+    Ok(canonical) => canonical,
+    Err(e) => {
+      log::warn!("[local] skipping folder {}: {e}", dir.display());
+      return;
+    }
+  };
+  if !seen.insert(canonical) {
+    return;
+  }
+  let entries = match std::fs::read_dir(dir) {
+    Ok(entries) => entries,
+    Err(e) => {
+      log::warn!("[local] skipping unreadable folder {}: {e}", dir.display());
+      return;
+    }
+  };
+  let mut subdirs = Vec::new();
+  for entry in entries {
+    let Ok(entry) = entry else { continue };
+    match classify(&entry) {
+      Some(ScanEntry::Audio(path)) => out.push(path),
+      Some(ScanEntry::Dir(path)) => subdirs.push(path),
+      None => {}
+    }
+  }
+  subdirs.sort();
+  if depth < MAX_SCAN_DEPTH {
+    for sub in subdirs {
+      collect_audio_files(&sub, depth + 1, seen, out, cancelled);
     }
   } else if !subdirs.is_empty() {
     log::warn!(
@@ -1274,5 +1459,120 @@ mod tests {
     assert!(!serde_json::to_string(&user)
       .unwrap()
       .contains("generated_name"));
+  }
+
+  fn all(root: &Path) -> Vec<TrackInfo> {
+    LocalSource::new(root)
+      .all_tracks(&|| false, &|_, _| {})
+      .unwrap()
+  }
+
+  #[test]
+  fn all_tracks_lists_every_song_below_the_root_as_one_flat_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("Artist/Album One")).unwrap();
+    std::fs::create_dir_all(root.join("Artist/Album Two/Disc 2")).unwrap();
+    std::fs::create_dir(root.join(".hidden")).unwrap();
+    write_wav(&root.join("loose.wav"), 44100, 100);
+    write_wav(&root.join("Artist/Album One/b.wav"), 44100, 100);
+    write_wav(&root.join("Artist/Album One/a.wav"), 44100, 100);
+    write_wav(&root.join("Artist/Album Two/Disc 2/deep.wav"), 44100, 100);
+    write_wav(&root.join(".hidden/secret.wav"), 44100, 100);
+    std::fs::write(root.join("Artist/cover.jpg"), b"not audio").unwrap();
+
+    let tracks = all(root);
+    let names: Vec<&str> = tracks.iter().map(|t| t.name.as_str()).collect();
+    // Folder by folder, then by title: the root's own file first, then each folder in path order.
+    assert_eq!(names, vec!["loose", "a", "b", "deep"]);
+    assert!(tracks.iter().all(|t| t.is_local && t.uri.is_some()));
+  }
+
+  #[test]
+  fn all_tracks_keeps_an_untagged_and_a_broken_file_listed_by_file_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("Mixed")).unwrap();
+    write_wav(&root.join("Mixed/untagged.wav"), 44100, 100);
+    std::fs::write(root.join("Mixed/broken.mp3"), b"garbage, not an mp3").unwrap();
+    write_wav(&root.join("fine.wav"), 44100, 100);
+
+    let tracks = all(root);
+    let names: Vec<&str> = tracks.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, vec!["fine", "broken", "untagged"]);
+    let broken = tracks.iter().find(|t| t.name == "broken").unwrap();
+    assert_eq!(broken.duration_ms, 0);
+    assert!(broken.artists.is_empty());
+  }
+
+  #[test]
+  fn all_tracks_lists_a_linked_folder_once_and_a_link_loop_ends() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("Real")).unwrap();
+    write_wav(&root.join("Real/song.wav"), 44100, 100);
+    symlink(root.join("Real"), root.join("Alias")).unwrap();
+    symlink(root, root.join("Real/back")).unwrap();
+
+    assert_eq!(all(root).len(), 1);
+  }
+
+  #[test]
+  fn all_tracks_of_a_missing_folder_is_an_error_and_of_an_empty_one_is_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(LocalSource::new(dir.path().join("nowhere"))
+      .all_tracks(&|| false, &|_, _| {})
+      .is_err());
+    assert!(all(dir.path()).is_empty());
+  }
+
+  #[test]
+  fn a_cancelled_scan_stops_without_reading_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    for n in 0..20 {
+      write_wav(&dir.path().join(format!("{n}.wav")), 44100, 100);
+    }
+    let tracks = LocalSource::new(dir.path())
+      .all_tracks(&|| true, &|_, _| {})
+      .unwrap();
+    assert!(tracks.is_empty());
+  }
+
+  #[test]
+  fn all_tracks_reports_how_far_the_tag_reading_got() {
+    let dir = tempfile::tempdir().unwrap();
+    for n in 0..5 {
+      write_wav(&dir.path().join(format!("{n}.wav")), 44100, 100);
+    }
+    let seen = std::sync::Mutex::new(Vec::new());
+    LocalSource::new(dir.path())
+      .all_tracks(&|| false, &|done, total| {
+        seen.lock().unwrap().push((done, total))
+      })
+      .unwrap();
+    let seen = seen.into_inner().unwrap();
+    assert_eq!(seen.first(), Some(&(0, 5)));
+    assert_eq!(seen.last(), Some(&(5, 5)));
+  }
+
+  #[test]
+  fn a_typed_tilde_stands_for_the_home_folder_and_nothing_else_changes() {
+    let home = Path::new("/home/someone");
+    assert_eq!(expand_home("~", Some(home)), PathBuf::from("/home/someone"));
+    assert_eq!(
+      expand_home("  ~/Music/ ", Some(home)),
+      PathBuf::from("/home/someone/Music")
+    );
+    assert_eq!(
+      expand_home("/data/Music", Some(home)),
+      PathBuf::from("/data/Music")
+    );
+    // Another user's home, and a tilde with no home to use, are left as typed.
+    assert_eq!(
+      expand_home("~other/Music", Some(home)),
+      PathBuf::from("~other/Music")
+    );
+    assert_eq!(expand_home("~/Music", None), PathBuf::from("~/Music"));
   }
 }

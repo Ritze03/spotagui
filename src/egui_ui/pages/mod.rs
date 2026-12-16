@@ -24,7 +24,9 @@ pub(crate) mod visualizer;
 #[cfg(test)]
 pub use collection::content_of;
 pub use collection::Content;
-pub use library::{arrange, Order, PlaylistsTab, Sort, TabOrder, LIKED_URI, UNLISTED_NOTICE};
+pub use library::{
+  arrange, Order, PlaylistsTab, Sort, TabOrder, LIKED_URI, LOCAL_URI, UNLISTED_NOTICE,
+};
 pub use lyrics::Env as LyricsEnv;
 pub use lyrics::{sync as lyrics_sync, timing as lyrics_timing};
 pub use table::Sort as TrackSort;
@@ -96,6 +98,7 @@ impl Pick {
     };
     match card.kind {
       CardKind::Playlist if card.uri == library::LIKED_URI => Some(Page::LikedSongs),
+      CardKind::Playlist if card.uri == library::LOCAL_URI => Some(Page::LocalFiles),
       CardKind::Playlist => Some(Page::Playlist(target(card.uri.clone()))),
       CardKind::Album => Some(Page::Album(target(card.id().to_owned()))),
       CardKind::Artist => Some(Page::Artist(target(card.id().to_owned()))),
@@ -268,6 +271,16 @@ impl State {
     }
   }
 
+  /// "Use local files" went off: the Local files page leaves the history, and when it was open
+  /// the window stands on the page before it.
+  pub fn forget_local_files(&mut self, view: &Snapshot, at: Instant) -> Vec<Command> {
+    if self.nav.forget_local_files() {
+      self.arrive(view, at)
+    } else {
+      Vec::new()
+    }
+  }
+
   pub fn forward(&mut self, view: &Snapshot, at: Instant) -> Vec<Command> {
     if self.nav.forward() {
       self.arrive(view, at)
@@ -333,6 +346,8 @@ fn is_busy(page: &Page, view: &Snapshot) -> bool {
     Page::Library => view.stale.library,
     // These pages have no saved copy to refresh and nothing the engine fetches for them.
     Page::Lyrics | Page::Visualizer | Page::Party => false,
+    // The Local files list is the runtime's: busy while it scans.
+    Page::LocalFiles => view.local.is_scanning(),
     // A search is busy while the page's lists are on their way.
     Page::Search(query) => {
       let lists = &view.search_page;
@@ -556,6 +571,13 @@ pub fn show(
 /// What a card's play button sends. The liked songs have no context, so they play what the Liked
 /// page's own Play button plays (`collection::play_all`) and, until that page is loaded, `None`.
 pub(crate) fn play_pick(card: &Card, view: &Snapshot) -> Option<Vec<Command>> {
+  // The Local files list plays its songs by URI (there is no context); until the scan has found
+  // some, the press opens the page, which says what the scan is doing.
+  if card.uri == library::LOCAL_URI {
+    let content = collection::content_of(&Page::LocalFiles, view);
+    let local = content.view().filter(|local| local.len() > 0)?;
+    return Some(collection::play_all(local, false));
+  }
   if card.uri != library::LIKED_URI {
     return Some(vec![Command::act(Action::PlayContext {
       uri: card.uri.clone(),
@@ -716,6 +738,45 @@ mod tests {
         offset: None
       })])
     );
+  }
+
+  #[test]
+  fn the_local_files_card_opens_its_page_and_plays_the_songs_by_uri_once_they_are_listed() {
+    use crate::egui_ui::model::Collections;
+    let local = card(CardKind::Playlist, library::LOCAL_URI);
+    assert_eq!(Pick::page(&local), Some(Page::LocalFiles));
+    // Nothing listed yet: the press opens the page, which says what the scan is doing.
+    assert_eq!(play_pick(&local, &Snapshot::default()), None);
+    let mut snapshot = Snapshot::default();
+    let list = std::sync::Arc::new(crate::egui_ui::demo::local_page());
+    snapshot.collections = std::sync::Arc::new(Collections {
+      local: Some(std::sync::Arc::clone(&list)),
+      ..Collections::default()
+    });
+    let sent = play_pick(&local, &snapshot).unwrap();
+    assert_eq!(sent, collection::play_all(&list, false));
+    assert!(matches!(
+      sent.as_slice(),
+      [Command::Act(action)] if matches!(&**action, Action::PlayUris { uris, .. } if uris.len() == 120)
+    ));
+  }
+
+  #[test]
+  fn opening_the_local_files_page_asks_the_engine_for_nothing_and_is_busy_only_while_scanning() {
+    use crate::egui_ui::model::{LocalState, LocalStatus};
+    let mut state = State::default();
+    let mut view = Snapshot::default();
+    let commands = state.open(Page::LocalFiles, &view, Instant::now());
+    assert!(
+      commands.is_empty(),
+      "no engine page, no snapshot file: {commands:?}"
+    );
+    assert!(is_busy(&Page::LocalFiles, &view), "scanning at start");
+    view.local = std::sync::Arc::new(LocalStatus {
+      state: LocalState::Ready,
+      ..LocalStatus::default()
+    });
+    assert!(!is_busy(&Page::LocalFiles, &view));
   }
 
   #[test]

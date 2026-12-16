@@ -73,3 +73,9 @@ under `streaming_device_name`, and spotatui starts no librespot Spirc device.
   *Why:* "Soloist sometimes has a lot of issues with the queue. So it can sync to it, but the main
   queue would be spotagui managed" (user, 2026-12-05). Whether Soloist accepts `set_queue` and keeps
   it over a new context is UNVERIFIED live.
+
+- The playing position is `link::Snapshot::position_at(now)`: the anchor moved on by the wall
+  clock only while the status plays, frozen while it does not. A bare status event (`Event::Playback`)
+  carries no anchor, so `apply_at` re-anchors on a pause and on a resume; an anchor stamped before
+  a pause must never run on across it (the mixed playlist session cut songs a minute early that
+  way). `App::soloist_position_ms` is this value.

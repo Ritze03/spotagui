@@ -26,6 +26,90 @@ pub enum Phase {
   Failed(String),
 }
 
+/// The key of the Local files page (`CollectionView.key`).
+pub const LOCAL_KEY: &str = "local";
+
+/// The engine setting that holds the music folder (`behavior.local_music_path`), shared with the
+/// terminal app; `Action::SetSetting` addresses it by this id.
+pub const LOCAL_FOLDER: &str = "behavior.local_music_path";
+
+/// Whether `uri` names a song file on this computer (the Local files list's songs).
+pub fn is_local_uri(uri: &str) -> bool {
+  uri.starts_with("file:")
+}
+
+/// The prefix of the key the cover cache reads a local song's embedded picture by (the cache
+/// owns it: `cache/local_art.rs`).
+pub const LOCAL_COVER_PREFIX: &str = super::cache::LOCAL_COVER_PREFIX;
+
+/// The key to put where the window expects an image URL for the local song `uri`: the prefix and
+/// the song's exact `file://` URI (`localcover:file:///music/a%20b.mp3`). The cover cache reads
+/// the picture inside the file and treats a song without one as a miss. `None` for any other URI.
+pub fn local_cover_key(uri: &str) -> Option<String> {
+  is_local_uri(uri).then(|| format!("{LOCAL_COVER_PREFIX}{uri}"))
+}
+
+/// The last guard on a uri that is about to go into a Spotify playlist: a Spotify track, or a
+/// local entry (`spotify:local:...`). A `file://` uri never passes, whatever built the command.
+/// What a song IS as a playlist entry is decided by [`playlist_uri_of`]; this only vets a string
+/// that is already a candidate (the picker's uris, a drag's payload, a command about to leave).
+pub fn can_join_playlist(uri: &str) -> bool {
+  uri.starts_with("spotify:track:") || crate::core::local_entry::is_local_uri(uri)
+}
+
+thread_local! {
+  static ADDING_LOCAL: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether a song file of the Local files list may become a playlist entry ("Allow adding local
+/// songs" with "Use local files" on). The window sets it every frame ([`set_adding_local`]) before
+/// it draws, so every menu, drag, paste and key that asks [`playlist_uri_of`] sees one answer.
+///
+/// Why a thread-local and not a parameter: `playlist_uri_of` is asked from a dozen places (menu,
+/// drag payloads, paste, keys) that have no settings at hand, and only the window's own thread
+/// ever asks about a file (the engine thread sees playlist rows, never `file://` uris). A
+/// thread-local also keeps parallel tests apart, which a process-wide flag would not. It reads as
+/// allowed until the window says otherwise, so a test that builds no window sees the feature.
+pub fn adding_local() -> bool {
+  ADDING_LOCAL.with(std::cell::Cell::get)
+}
+
+/// The window's frame start: whether song files may become playlist entries.
+pub fn set_adding_local(on: bool) {
+  ADDING_LOCAL.with(|cell| cell.set(on));
+}
+
+/// Whether `uri` may be ADDED to a playlist now: [`can_join_playlist`], and a local entry only
+/// with "Allow adding local songs" ([`adding_local`]). Removing and moving a row use
+/// `can_join_playlist`, so a local song already in a playlist can still be taken out and moved.
+pub fn can_add_to_playlist(uri: &str) -> bool {
+  can_join_playlist(uri) && (adding_local() || !crate::core::local_entry::is_local_uri(uri))
+}
+
+/// The one place a song becomes "what a Spotify playlist takes": its `spotify:track:` uri for a
+/// Spotify track, and for a song file of the Local files list (a `file://` uri) the
+/// `spotify:local:<artist>:<album>:<title>:<seconds>` entry built from its tags, which is Spotify's
+/// own address for a local file in a playlist. `None` for anything else (an episode, a track with
+/// no uri, a local row of a Spotify playlist, whose entry only the playlist view knows).
+///
+/// A file whose duration could not be read is still offered, with 0 seconds: the matcher reads a
+/// 0 as "unknown" and finds the file by title alone.
+pub fn playlist_uri_of(track: &TrackInfo) -> Option<String> {
+  let uri = track.uri.as_deref()?;
+  if uri.starts_with("spotify:track:") {
+    return Some(uri.to_owned());
+  }
+  if is_local_uri(uri) && adding_local() {
+    return Some(crate::core::local_entry::build_uri(
+      &crate::core::local_entry::join_artists(&track.artists),
+      &track.album,
+      &track.name,
+      track.duration_ms,
+    ));
+  }
+  None
+}
+
 /// The item that is playing (or paused), flattened to strings.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NowPlaying {
@@ -130,11 +214,19 @@ pub struct TrackRow {
 }
 
 impl TrackRow {
+  /// What a playlist takes for this row ([`playlist_uri_of`]); an episode has none.
+  pub fn playlist_uri(&self) -> Option<String> {
+    self.track.as_ref().and_then(playlist_uri_of)
+  }
+
   pub fn of_track(track: &TrackInfo) -> TrackRow {
     TrackRow {
       title: track.name.clone(),
       artists: track.artists.join(", "),
-      image_url: track.image_url.clone(),
+      image_url: track
+        .image_url
+        .clone()
+        .or_else(|| track.uri.as_deref().and_then(local_cover_key)),
       uri: track.uri.clone(),
       track: Some(track.clone()),
     }
@@ -188,12 +280,38 @@ pub struct QueueView {
   /// (`App::pending_context_switch`).
   #[serde(default)]
   pub switch: Option<(String, String)>,
+  /// The local songs of a mixed playlist that the continuation lists between Spotify's own
+  /// entries (`App::mixed_upcoming`): which items of `spotify.items` they are, ascending. Empty
+  /// with no mixed session, and in a view from before this field.
+  #[serde(default)]
+  pub locals: Vec<LocalNext>,
 }
 
+/// A local song listed in the continuation of the Queue tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalNext {
+  /// Its place in `QueueView::spotify.items`.
+  pub at: usize,
+  /// Its place in the playlist's order the session holds. Only a hint: the order may have
+  /// changed since, so a press also names `uri`.
+  pub entry: usize,
+  /// The entry as the playlist holds it (`spotify:local:...`).
+  pub uri: String,
+}
+
+/// What `QueueView::origin` holds for a local song: it has no place in the engine's list.
+pub const NO_ENGINE_PLACE: usize = usize::MAX;
+
 impl QueueView {
-  /// The engine's index of Spotify entry `at` (its place in `spotify.items`).
+  /// The engine's index of Spotify entry `at` (its place in `spotify.items`); meaningless for a
+  /// local song (`NO_ENGINE_PLACE`).
   pub fn engine_index(&self, at: usize) -> usize {
     self.origin.get(at).copied().unwrap_or(at)
+  }
+
+  /// The local song listed at `at` of `spotify.items`, if the item is one.
+  pub fn local_at(&self, at: usize) -> Option<&LocalNext> {
+    self.locals.iter().find(|local| local.at == at)
   }
 
   /// The place in `spotify.items` of the entry the engine knows at `index`.
@@ -209,21 +327,38 @@ impl QueueView {
     self.spotify.items.remove(at);
     if at < self.origin.len() {
       self.origin.remove(at);
-      for o in &mut self.origin[at..] {
+      for o in self.origin[at..]
+        .iter_mut()
+        .filter(|o| **o != NO_ENGINE_PLACE)
+      {
         *o = o.saturating_sub(1);
       }
     }
+    self.locals.retain(|local| local.at != at);
+    for local in self.locals.iter_mut().filter(|local| local.at > at) {
+      local.at -= 1;
+    }
   }
 
-  /// Drops Spotify entries up to and including `at` (a play now), the rest move up.
+  /// Drops the items up to and including `at` (a play now), the rest move up. The engine's own
+  /// list shifts only when the item is one of its entries: a local song starts from the
+  /// playlist, and the engine's list stays as it is until it is read again.
   pub fn drain_spotify_through(&mut self, at: usize) {
-    let gone = self.engine_index(at) + 1;
+    let gone = if self.local_at(at).is_some() {
+      0
+    } else {
+      self.engine_index(at) + 1
+    };
     self.spotify.items.drain(..=at);
     if !self.origin.is_empty() {
       self.origin.drain(..=at.min(self.origin.len() - 1));
-      for o in &mut self.origin {
+      for o in self.origin.iter_mut().filter(|o| **o != NO_ENGINE_PLACE) {
         *o = o.saturating_sub(gone);
       }
+    }
+    self.locals.retain(|local| local.at > at);
+    for local in &mut self.locals {
+      local.at -= at + 1;
     }
   }
 
@@ -460,6 +595,88 @@ pub enum Kind {
   Artist,
   Liked,
   Podcast,
+  /// The Local files list: every song under the music folder (`runtime/local_library.rs`).
+  Local,
+}
+
+/// Why a local row of a Spotify playlist has no file to play.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LocalWhy {
+  /// The music folder has not been read yet (also what a saved page's rows say until the engine
+  /// has matched them again).
+  #[default]
+  Waiting,
+  /// No music folder is set.
+  NoFolder,
+  /// The music folder cannot be read.
+  Unreadable,
+  /// "Scan when spotagui starts" is off and no scan has been asked for yet.
+  NotScanned,
+  /// No scanned file fits the entry, or two different ones do.
+  NotFound,
+  /// "Play local songs" is off, so no row of a Spotify playlist resolves to a file.
+  PlayingOff,
+}
+
+impl LocalWhy {
+  /// The sentence a grey row gives as its reason (tooltip and notice).
+  pub fn text(self) -> &'static str {
+    match self {
+      LocalWhy::Waiting => "Checking your music folder for this song",
+      LocalWhy::NoFolder => {
+        "This song is a local file; set your music folder in Preferences to play it"
+      }
+      LocalWhy::Unreadable => "This song is a local file; your music folder cannot be read",
+      LocalWhy::NotScanned => {
+        "This song is a local file; your music folder has not been scanned yet (Rescan in Preferences)"
+      }
+      LocalWhy::NotFound => "This song is not in your music folder (or more than one file fits it)",
+      LocalWhy::PlayingOff => {
+        "This song is a local file; playing local songs in Spotify playlists is off in Preferences"
+      }
+    }
+  }
+}
+
+/// A local-file row of a Spotify playlist (an entry Spotify holds as `spotify:local:...`): its
+/// entry, and the scanned file the window matched it to, when it did. `TrackInfo.uri` of such a
+/// row stays `None` on purpose, so nothing mistakes it for a Spotify track.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalRow {
+  /// The entry as Spotify spells it: what an add, a move or a removal sends.
+  pub uri: String,
+  /// The `file://` uri of the matched file. Not saved: a file may be gone at the next start, so
+  /// a restored page is matched again before it points anywhere.
+  #[serde(skip)]
+  pub file: Option<String>,
+  /// The matched file's cover key (`localcover:...`).
+  #[serde(skip)]
+  pub cover: Option<String>,
+  /// Why there is no file, when there is none.
+  #[serde(skip)]
+  pub why: LocalWhy,
+}
+
+impl LocalRow {
+  /// A row matched to `file`.
+  pub fn matched(uri: String, file: String) -> LocalRow {
+    LocalRow {
+      cover: local_cover_key(&file),
+      file: Some(file),
+      uri,
+      why: LocalWhy::default(),
+    }
+  }
+
+  /// A row with no file, for `why`.
+  pub fn unmatched(uri: String, why: LocalWhy) -> LocalRow {
+    LocalRow {
+      uri,
+      file: None,
+      cover: None,
+      why,
+    }
+  }
 }
 
 /// One collection page's content: the header facts and the rows, built from the engine's state
@@ -510,6 +727,10 @@ pub struct CollectionView {
   /// menu and no page of their own (`kind` is `Liked` only so the table plays them as listed).
   #[serde(default)]
   pub from_search: bool,
+  /// For a Spotify playlist that holds local files: the entry of each local row, parallel to
+  /// `tracks`. Empty when no row is local, else as long as `tracks` (see [`CollectionView::local`]).
+  #[serde(default)]
+  pub locals: Vec<Option<LocalRow>>,
   /// An artist's biography as plain paragraphs (Spotify's markup already cleaned); empty for none.
   #[serde(default)]
   pub about: String,
@@ -530,6 +751,22 @@ pub struct Line<'a> {
   pub uri: Option<&'a str>,
   /// The Spotify id the liked marks are keyed by.
   pub id: Option<&'a str>,
+  /// The row is a local file of a Spotify playlist (its `uri` is `None`).
+  pub local: Option<&'a LocalRow>,
+}
+
+impl Line<'_> {
+  /// What starts when the row is played: its Spotify uri, or the matched file of a local row.
+  pub fn play_uri(&self) -> Option<&str> {
+    self
+      .uri
+      .or_else(|| self.local.and_then(|local| local.file.as_deref()))
+  }
+
+  /// A row with nothing to play is drawn grey: no uri and no matched file.
+  pub fn is_playable(&self) -> bool {
+    self.play_uri().is_some()
+  }
 }
 
 impl CollectionView {
@@ -552,24 +789,97 @@ impl CollectionView {
         image_url: episode.image_url.as_deref().or(self.image_url.as_deref()),
         uri: episode.uri.as_deref(),
         id: None,
+        local: None,
       });
     }
     let track = self.tracks.get(index)?;
+    let local = self.local(index);
     Some(Line {
       title: &track.name,
       sub: track.artists.join(", "),
       album: &track.album,
       duration_ms: track.duration_ms,
       // Only an album's tracks share the page's picture; on a playlist or an artist page it is
-      // the mosaic or the artist's photo, which is not the track's cover.
-      image_url: track.image_url.as_deref().or(if self.kind == Kind::Album {
-        self.image_url.as_deref()
-      } else {
-        None
-      }),
+      // the mosaic or the artist's photo, which is not the track's cover. A matched local row
+      // has its file's own.
+      image_url: local
+        .and_then(|local| local.cover.as_deref())
+        .or(track.image_url.as_deref())
+        .or(if self.kind == Kind::Album {
+          self.image_url.as_deref()
+        } else {
+          None
+        }),
       uri: track.uri.as_deref(),
       id: track.id.as_deref(),
+      local,
     })
+  }
+
+  /// Row `index` as a local file of a Spotify playlist.
+  pub fn local(&self, index: usize) -> Option<&LocalRow> {
+    self.locals.get(index)?.as_ref()
+  }
+
+  /// What a Spotify playlist takes for row `index` ([`playlist_uri_of`], or the entry of a local
+  /// row). The one answer for the menu, the keys, a drag and a move guard.
+  pub fn playlist_uri(&self, index: usize) -> Option<String> {
+    if let Some(local) = self.local(index) {
+      return Some(local.uri.clone());
+    }
+    if self.kind == Kind::Podcast {
+      return None;
+    }
+    playlist_uri_of(self.tracks.get(index)?)
+  }
+
+  /// The row as a track the engine can queue or play: a matched local row carries its file's
+  /// `file://` uri and cover, any other row is the track as it is.
+  pub fn playable_track(&self, index: usize) -> Option<TrackInfo> {
+    let track = self.tracks.get(index)?;
+    match self.local(index) {
+      Some(local) => {
+        let file = local.file.clone()?;
+        let mut track = track.clone();
+        track.image_url = local.cover.clone();
+        track.uri = Some(file);
+        Some(track)
+      }
+      None => Some(track.clone()),
+    }
+  }
+
+  /// Gives `locals` its invariant back (empty, or one slot per track) after the rows changed.
+  fn fit_locals(&mut self) {
+    if self.locals.iter().all(Option::is_none) {
+      self.locals.clear();
+    } else {
+      self.locals.resize(self.tracks.len(), None);
+    }
+  }
+
+  /// Puts `track` (with its local entry, when it is one) at row `at`.
+  pub fn insert_row(&mut self, at: usize, track: TrackInfo, local: Option<LocalRow>) {
+    let at = at.min(self.tracks.len());
+    if local.is_some() && self.locals.is_empty() {
+      self.locals = vec![None; self.tracks.len()];
+    }
+    self.tracks.insert(at, track);
+    if !self.locals.is_empty() {
+      self.locals.insert(at, local);
+    }
+  }
+
+  /// Takes row `at` out.
+  pub fn remove_row(&mut self, at: usize) {
+    if at >= self.tracks.len() {
+      return;
+    }
+    self.tracks.remove(at);
+    if at < self.locals.len() {
+      self.locals.remove(at);
+    }
+    self.fit_locals();
   }
 
   /// The Spotify context the whole page plays as (a playlist, an album, an artist, a show).
@@ -579,7 +889,8 @@ impl CollectionView {
       Kind::Album => Some(format!("spotify:album:{}", self.key)),
       Kind::Artist => Some(format!("spotify:artist:{}", self.key)),
       Kind::Podcast => Some(format!("spotify:show:{}", self.key)),
-      Kind::Liked => None,
+      // The songs are files, not a Spotify context: the page plays them by URI.
+      Kind::Liked | Kind::Local => None,
     }
   }
 }
@@ -593,6 +904,8 @@ pub struct Collections {
   pub artist: Option<Arc<CollectionView>>,
   pub podcast: Option<Arc<CollectionView>>,
   pub liked: Option<Arc<CollectionView>>,
+  /// The Local files list. Written by `runtime/local_library.rs`, not by the `Publisher`.
+  pub local: Option<Arc<CollectionView>>,
 }
 
 impl Collections {
@@ -603,6 +916,7 @@ impl Collections {
       Kind::Artist => self.artist.as_ref(),
       Kind::Podcast => self.podcast.as_ref(),
       Kind::Liked => self.liked.as_ref(),
+      Kind::Local => self.local.as_ref(),
     }
   }
 
@@ -613,6 +927,7 @@ impl Collections {
       Kind::Artist => &mut self.artist,
       Kind::Podcast => &mut self.podcast,
       Kind::Liked => &mut self.liked,
+      Kind::Local => &mut self.local,
     }
   }
 }
@@ -999,6 +1314,70 @@ impl Stale {
   }
 }
 
+/// How the scan of the music folder stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalState {
+  /// No folder is set.
+  NoFolder,
+  /// "Scan when spotagui starts" is off and nothing has asked for a scan yet.
+  NotScanned,
+  /// Looking for songs and reading their tags; `total` is 0 until the folder walk is done.
+  Scanning { done: usize, total: usize },
+  /// The list is complete.
+  Ready,
+  /// The folder does not exist or cannot be read.
+  Missing,
+  /// The folder holds no song.
+  Empty,
+}
+
+/// The Local files list's state and the folder it was made from (the list itself is the
+/// `Collections.local` view). Published by `runtime/local_library.rs`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalStatus {
+  /// "Use local files" is on (the engine's reading of the window's switch). Off: no card, no
+  /// list, no matching.
+  pub enabled: bool,
+  /// The folder as typed in Preferences (empty when none is set).
+  pub folder: String,
+  pub state: LocalState,
+  /// How many songs the list holds.
+  pub songs: usize,
+}
+
+impl Default for LocalStatus {
+  /// Before the engine's first scan has answered.
+  fn default() -> Self {
+    LocalStatus {
+      enabled: false,
+      folder: String::new(),
+      state: LocalState::Scanning { done: 0, total: 0 },
+      songs: 0,
+    }
+  }
+}
+
+impl LocalStatus {
+  /// One line for a card or a row: "Scanning…", "1,204 songs", "Folder not found" and so on.
+  pub fn line(&self) -> String {
+    match self.state {
+      LocalState::NoFolder => "No music folder set".to_owned(),
+      LocalState::NotScanned => "Not scanned yet".to_owned(),
+      LocalState::Scanning { done, total } if total > 0 => {
+        format!("Reading {done} of {total} songs…")
+      }
+      LocalState::Scanning { .. } => "Scanning…".to_owned(),
+      LocalState::Ready => super::catalogue::count_label(self.songs as u32, "song", "songs"),
+      LocalState::Missing => "Folder not found".to_owned(),
+      LocalState::Empty => "No songs found".to_owned(),
+    }
+  }
+
+  pub fn is_scanning(&self) -> bool {
+    matches!(self.state, LocalState::Scanning { .. })
+  }
+}
+
 /// How far a Smart DJ analysis run has got (the engine's `FeaturesProgress`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AnalysisProgress {
@@ -1058,6 +1437,8 @@ pub struct Snapshot {
   pub info: Arc<InfoView>,
   /// Smart DJ: the button and the Queue tab's label.
   pub smart_dj: Arc<super::smartdj::DjView>,
+  /// The Local files list's scan state (its songs are `collections.local`).
+  pub local: Arc<LocalStatus>,
   pub position: Position,
   pub stale: Stale,
   /// When the playing item last changed (see [`item_key`]), stamped by `Shared::update`. The
@@ -1101,6 +1482,7 @@ impl Default for Snapshot {
       onboarding: Arc::default(),
       info: Arc::default(),
       smart_dj: Arc::default(),
+      local: Arc::default(),
       position: Position::new(0, Instant::now()),
       stale: Stale::default(),
       item_changed: Instant::now(),
@@ -1309,5 +1691,95 @@ mod tests {
       ..Default::default()
     };
     assert_eq!(view.titles(), vec!["native", "from spotify"]);
+  }
+
+  #[test]
+  fn a_local_songs_cover_key_is_the_prefix_and_its_exact_file_uri_and_nothing_else_has_one() {
+    assert_eq!(
+      local_cover_key("file:///music/a%20b.mp3").as_deref(),
+      Some("localcover:file:///music/a%20b.mp3")
+    );
+    for other in [
+      "spotify:track:abc",
+      "spotify:local:Artist:Album:Title:180",
+      "https://i.scdn.co/image/x",
+      "",
+    ] {
+      assert_eq!(local_cover_key(other), None, "{other:?}");
+    }
+    assert_eq!(LOCAL_COVER_PREFIX, "localcover:");
+  }
+
+  #[test]
+  fn queue_and_history_rows_of_a_song_file_carry_its_cover_key() {
+    let mut song = crate::egui_ui::demo::track("Song", "Artist", 1);
+    song.uri = Some("file:///music/a.mp3".into());
+    song.image_url = None;
+    assert_eq!(
+      TrackRow::of_track(&song).image_url.as_deref(),
+      Some("localcover:file:///music/a.mp3")
+    );
+    // A track with a cover of its own keeps it; a Spotify track without one stays without.
+    let mut own = song.clone();
+    own.image_url = Some("https://example.org/own.jpg".into());
+    assert_eq!(
+      TrackRow::of_track(&own).image_url.as_deref(),
+      Some("https://example.org/own.jpg")
+    );
+    song.uri = Some("spotify:track:abc".into());
+    assert_eq!(TrackRow::of_track(&song).image_url, None);
+  }
+
+  #[test]
+  fn the_local_status_line_names_each_state() {
+    let line = |state, songs| {
+      LocalStatus {
+        enabled: true,
+        folder: "/m".into(),
+        state,
+        songs,
+      }
+      .line()
+    };
+    assert_eq!(line(LocalState::Ready, 3), "3 songs");
+    assert_eq!(line(LocalState::Empty, 0), "No songs found");
+    assert_eq!(line(LocalState::Missing, 0), "Folder not found");
+    assert_eq!(line(LocalState::NoFolder, 0), "No music folder set");
+    assert_eq!(
+      line(LocalState::Scanning { done: 0, total: 0 }, 0),
+      "Scanning…"
+    );
+  }
+
+  #[test]
+  fn a_playlist_row_with_an_entry_answers_with_it_and_rows_move_insert_and_go_in_step() {
+    let mut view = CollectionView {
+      kind: Kind::Playlist,
+      key: "p".into(),
+      tracks: vec![
+        crate::egui_ui::demo::track("A", "x", 1),
+        crate::egui_ui::demo::track("B", "x", 2),
+      ],
+      ..CollectionView::default()
+    };
+    let (a, b) = (view.tracks[0].uri.clone(), view.tracks[1].uri.clone());
+    assert_eq!(view.playlist_uri(0), a);
+    let mut local = crate::egui_ui::demo::track("L", "x", 3);
+    local.uri = None;
+    view.insert_row(
+      1,
+      local,
+      Some(LocalRow::unmatched(
+        "spotify:local:::L:1".into(),
+        LocalWhy::NotFound,
+      )),
+    );
+    assert_eq!(view.locals.len(), 3);
+    assert_eq!(view.playlist_uri(1).as_deref(), Some("spotify:local:::L:1"));
+    assert_eq!(view.playlist_uri(2), b);
+    view.remove_row(1);
+    assert!(view.locals.is_empty(), "no local row, no slots");
+    view.remove_row(9);
+    assert_eq!(view.tracks.len(), 2);
   }
 }

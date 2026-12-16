@@ -6,9 +6,9 @@
 use super::demo;
 use super::engine_choice;
 use super::model::{
-  ChoiceOption, Kind, LyricsState, LyricsView, NowPlaying, Pairing, PartyPhase, PartyView, Phase,
-  PlaybackEngine, Position, PrefsView, Question, RowButton, RowValue, SettingRow, SettingsView,
-  Snapshot, Stale,
+  ChoiceOption, CollectionView, Kind, LocalState, LocalStatus, LyricsState, LyricsView, NowPlaying,
+  Pairing, PartyPhase, PartyView, Phase, PlaybackEngine, Position, PrefsView, Question, RowButton,
+  RowValue, SettingRow, SettingsView, Snapshot, Stale, LOCAL_FOLDER,
 };
 use super::publish::soloist_texts;
 use super::viz::Synthetic;
@@ -367,6 +367,10 @@ pub fn seed(snapshot: &mut Snapshot) {
     info.added = demo::added_dates(chrono::Utc::now());
   }
   snapshot.smart_dj = Arc::new(dj_scenario(&std::env::var(DJ_ENV).unwrap_or_default()));
+  seed_local(
+    snapshot,
+    std::env::var(LOCAL_ENV).unwrap_or_default().trim(),
+  );
   let party = std::env::var(PARTY_ENV).unwrap_or_default();
   snapshot.party = Arc::new(demo_party(party.trim()));
 }
@@ -467,6 +471,58 @@ pub fn seed_membership(shared: &super::link::Shared) {
     let holds: &[&str] = if n % 2 == 0 { &[uri.as_str()] } else { &[] };
     shared.membership.set(playlist, holds.iter().copied());
   }
+}
+
+/// The Local files scenario (`ready`, the default, `scanning`, `missing`, `empty`, `nofolder`):
+/// the list and its state, as the runtime's scan would have published them.
+const LOCAL_ENV: &str = "SPOTAGUI_OFFLINE_LOCAL";
+
+/// The demo music folder the offline window shows.
+const DEMO_FOLDER: &str = "/demo/Music";
+
+pub fn seed_local(snapshot: &mut Snapshot, scenario: &str) {
+  let list = demo::local_page();
+  let (state, folder, songs) = match scenario {
+    "scanning" => (
+      LocalState::Scanning {
+        done: 40,
+        total: 120,
+      },
+      DEMO_FOLDER,
+      Vec::new(),
+    ),
+    "missing" => (LocalState::Missing, "/demo/Nowhere", Vec::new()),
+    "empty" => (LocalState::Empty, DEMO_FOLDER, Vec::new()),
+    "nofolder" => (LocalState::NoFolder, "", Vec::new()),
+    _ => (LocalState::Ready, DEMO_FOLDER, list.tracks),
+  };
+  snapshot.local = Arc::new(LocalStatus {
+    enabled: true,
+    folder: folder.to_owned(),
+    state,
+    songs: songs.len(),
+  });
+  let mut collections = (*snapshot.collections).clone();
+  collections.local = Some(Arc::new(CollectionView {
+    total: songs.len() as u32,
+    tracks: songs,
+    ..list
+  }));
+  snapshot.collections = Arc::new(collections);
+}
+
+/// The music folder typed in Preferences, answered in memory: the state follows the text.
+fn set_local_folder(snapshot: &mut Snapshot, text: &str) {
+  let text = text.trim();
+  let scenario = match text {
+    "" => "nofolder",
+    DEMO_FOLDER => "ready",
+    _ => "empty",
+  };
+  seed_local(snapshot, scenario);
+  let mut status = (*snapshot.local).clone();
+  status.folder = text.to_owned();
+  snapshot.local = Arc::new(status);
 }
 
 /// The Smart DJ state a `SPOTAGUI_OFFLINE_DJ` scenario shows: `reading`, `analysing`, `ordering`,
@@ -680,6 +736,10 @@ pub fn echo(snapshot: &mut Snapshot, action: &Action, now: Instant) {
       }
     }
     Action::Search(query) => snapshot.search = Arc::new(demo::search(query)),
+    Action::SetSetting {
+      id,
+      value: SettingInput::Text(text),
+    } if id == LOCAL_FOLDER => set_local_folder(snapshot, text),
     Action::SetSetting { id, value } => {
       set_row(snapshot, id, value);
       set_pref(snapshot, id, value);

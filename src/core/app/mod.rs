@@ -103,6 +103,11 @@ mod audio_analysis;
 mod construction;
 mod context_switch;
 pub use context_switch::PendingSwitch;
+mod mixed_playlist;
+#[cfg_attr(not(feature = "spotagui"), allow(unused_imports))]
+pub use mixed_playlist::{
+  MixedNext, MixedPlay, Target as MixedTarget, Transport as MixedTransport,
+};
 mod discover;
 mod display_revisions;
 mod dj;
@@ -427,6 +432,8 @@ pub struct App {
   queue_delegation: bool,
   /// The context to start once the playing track and the own queue are done (`context_switch.rs`).
   context_switch: Option<PendingSwitch>,
+  /// A playlist that mixes Spotify songs with local files, played in order (`mixed_playlist.rs`).
+  mixed: mixed_playlist::MixedState,
   /// The queue group last pushed to the Connect queue (`core/app/queue_own.rs`).
   queue_pushed: Vec<String>,
   /// A push is wanted: sent by the next tick (edits of one gesture collapse into one push).

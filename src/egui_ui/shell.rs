@@ -647,6 +647,7 @@ pub fn show(
       page: state.content.pages.nav.current(),
       folders_first: state.content.pages.library.folders_first,
       tab: state.content.pages.library.tab,
+      local: state.content.pages.library.local,
       resolved: theme.resolved,
       amount: theme.amount,
     };
