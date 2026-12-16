@@ -946,25 +946,29 @@ const LAST_LISTENED: &str = "last-listened";
 /// Pinned playlists above the others in the Playlists tab; only "Last listened" has a use for it,
 /// so the switch is greyed out with "Library order" (which follows the Library page's pins).
 fn pinned_first_row(ui: &mut Ui, palette: &Palette, env: &Env, commands: &mut Vec<Command>) {
-  prefs::row(
-    ui,
-    palette,
-    "Pinned playlists first",
-    "Keeps pinned playlists above the others.",
-    &[],
-    40.0,
-    |ui| {
-      if let Some(next) = prefs::switch(
-        ui,
-        palette,
-        env.tab.pinned_first,
-        env.tab.order == TabOrder::LastListened,
-        Id::unique("prefs-pinned-first"),
-      ) {
-        commands.push(Command::PlaylistsPinnedFirst(next));
-      }
-    },
-  );
+  let enabled = env.tab.order == TabOrder::LastListened;
+  // The whole row greys out, as the Local files rows do, not only its switch.
+  ui.add_enabled_ui(enabled, |ui| {
+    prefs::row(
+      ui,
+      palette,
+      "Pinned playlists first",
+      "Keeps pinned playlists above the others.",
+      &[],
+      40.0,
+      |ui| {
+        if let Some(next) = prefs::switch(
+          ui,
+          palette,
+          env.tab.pinned_first,
+          enabled,
+          Id::unique("prefs-pinned-first"),
+        ) {
+          commands.push(Command::PlaylistsPinnedFirst(next));
+        }
+      },
+    );
+  });
 }
 
 /// The Library's folders-first switch (its sort menu has the same one).

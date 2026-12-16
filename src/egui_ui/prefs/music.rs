@@ -166,6 +166,8 @@ pub fn rows(
       if prefs::pill_button(ui, palette, "Save", ready, Pill::Primary).clicked() {
         submit = ready;
       }
+      // The gap between the field and Save, taken before the field's width is.
+      ui.add_space(8.0);
       let room = ui.available_width();
       let response = prefs::field(
         ui,
