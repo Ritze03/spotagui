@@ -34,6 +34,8 @@ struct Harness {
   page: Page,
   resolved: Resolved,
   texts: Vec<(String, Rect)>,
+  /// Every filled or stroked rectangle of the last frame.
+  rects: Vec<Rect>,
   /// Frames in which the sheet asked to be closed.
   closes: u32,
   /// Clicks that reached the 100 x 50 button drawn under the sheet at the window's top left.
@@ -66,6 +68,7 @@ impl Harness {
       page: Page::Home,
       resolved: Resolved::default(),
       texts: Vec::new(),
+      rects: Vec::new(),
       closes: 0,
       under_clicks: 0,
       time: 0.0,
@@ -119,7 +122,9 @@ impl Harness {
     self.under_clicks += under;
     self.closes += u32::from(out.close);
     self.texts.clear();
+    self.rects.clear();
     for clipped in &output.shapes {
+      collect_rects(&clipped.shape, &mut self.rects);
       collect(&clipped.shape, &mut self.texts);
     }
     output.textures_delta.clear();
@@ -161,6 +166,14 @@ impl Harness {
       commands.extend(self.frame(events).commands);
     }
     commands
+  }
+}
+
+fn collect_rects(shape: &Shape, out: &mut Vec<Rect>) {
+  match shape {
+    Shape::Rect(rect) => out.push(rect.rect),
+    Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect_rects(shape, out)),
+    _ => {}
   }
 }
 
@@ -231,7 +244,6 @@ fn every_row_of_the_old_sheet_is_on_exactly_the_page_it_was_given() {
     "Bars",
     "Glow",
     "Show cheat sheet",
-    "Sharing",
     "About",
   ] {
     assert!(h.has(wanted), "missing {wanted:?} in {:?}", h.texts);
@@ -1197,4 +1209,98 @@ fn the_modal_fits_and_every_page_is_reachable_on_every_window_size() {
       }
     }
   }
+}
+
+/// The category highlight has the same gap at the column's two sides, and the pane's rows start
+/// `pad` after the divider and end `pad` before the modal's right edge, on the full size and the
+/// narrower one.
+#[test]
+fn the_column_the_divider_and_the_pane_padding_add_up_to_the_modal() {
+  for window in [WINDOW, egui::vec2(704.0, 464.0)] {
+    let mut h = Harness::modal(snapshot(&[]), window);
+    h.state.set_leaf(Leaf::Playlists);
+    h.settle();
+    let g = modal::geometry(Rect::from_min_size(Pos2::ZERO, window));
+    let pane_left = g.rect.left() + g.column + 1.0;
+    let button = h
+      .rects
+      .iter()
+      .find(|r| (r.width() - (g.column - 20.0)).abs() < 0.5 && r.height() == 40.0)
+      .unwrap_or_else(|| panic!("no category button in {:?}", h.rects));
+    assert_eq!(button.left() - g.rect.left(), 10.0, "{window:?}");
+    assert_eq!(
+      g.rect.left() + g.column - button.right(),
+      10.0,
+      "{window:?}"
+    );
+    let text = h.text("Folders first").unwrap();
+    assert!(
+      (text.left() - (pane_left + g.pad)).abs() < 1.0,
+      "{window:?} {text:?}"
+    );
+    // The switch, the row's control, ends `pad` before the modal's edge.
+    let switch = h
+      .rects
+      .iter()
+      .filter(|r| r.left() > pane_left && r.height() < 30.0 && r.top() > text.top() - 20.0)
+      .map(|r| r.right())
+      .fold(f32::MIN, f32::max);
+    assert!(
+      (switch - (g.rect.right() - g.pad)).abs() < 1.0,
+      "{window:?} {switch}"
+    );
+  }
+}
+
+#[test]
+fn the_lyrics_stepper_ends_at_the_right_edge_with_or_without_reset() {
+  let right_of = |offset: i64| {
+    let mut h = Harness::modal(snapshot(&[]), WINDOW);
+    h.state.set_leaf(Leaf::Lyrics);
+    h.offset_ms = offset;
+    h.settle();
+    let value = h.text(&lyrics_timing::offset_text(offset)).unwrap();
+    (value.center().x, h.has("Reset"))
+  };
+  let (still, reset_off) = right_of(0);
+  let (moved, reset_on) = right_of(500);
+  assert!(!reset_off && reset_on);
+  assert_eq!(still, moved, "the stepper does not move when Reset shows");
+  let g = modal::geometry(Rect::from_min_size(Pos2::ZERO, WINDOW));
+  assert!(still > g.rect.right() - g.pad - 90.0, "{still}");
+}
+
+#[test]
+fn the_colouring_status_line_is_the_dynamic_colouring_rows_note_above_its_hairline() {
+  let mut h = Harness::modal(snapshot(&[]), WINDOW);
+  h.state.set_leaf(Leaf::Colours);
+  h.settle();
+  let status = h
+    .text("Using: neutral dark (no cover to take colours from)")
+    .unwrap();
+  let amount = h.text("Colour amount").unwrap();
+  let name = h.text("Dynamic colouring").unwrap();
+  assert!(status.top() > name.top() && status.bottom() < amount.top());
+  // A hairline (a thin rect-less line is a line shape, so look at the gap): the note sits within
+  // the row, a row's padding above the next one.
+  assert!(amount.top() - status.bottom() > 8.0);
+}
+
+#[test]
+fn the_sharing_page_has_no_sharing_heading_and_about_sits_at_the_top_without_its_rows() {
+  let mut view = snapshot(&[]);
+  let prefs = Arc::make_mut(&mut view.prefs);
+  prefs.song_count = None;
+  prefs.discord = None;
+  let mut h = Harness::modal(view, WINDOW);
+  h.state.set_leaf(Leaf::Sharing);
+  h.settle();
+  assert!(!h.has("Sharing"));
+  let about = h.text("About").unwrap();
+  let sub_tabs = h.text("Storage").unwrap();
+  assert!(about.top() - sub_tabs.bottom() < 40.0, "{about:?}");
+  let mut h = Harness::modal(snapshot(&[]), WINDOW);
+  h.state.set_leaf(Leaf::Sharing);
+  h.settle();
+  assert!(!h.has("Sharing") && h.has("About"));
 }

@@ -519,7 +519,12 @@ pub fn busy(ui: &mut Ui, palette: &Palette, size: f32) {
 
 /// A quiet section heading (`.sheet h3`).
 pub fn heading(ui: &mut Ui, palette: &Palette, text: &str) {
-  ui.add_space(22.0);
+  heading_after(ui, palette, text, 22.0);
+}
+
+/// A heading with `top` points above it: 0 when it is the first thing on a page.
+pub fn heading_after(ui: &mut Ui, palette: &Palette, text: &str, top: f32) {
+  ui.add_space(top);
   ui.label(
     RichText::new(text)
       .font(style::medium(13.3))

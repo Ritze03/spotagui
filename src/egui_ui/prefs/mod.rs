@@ -346,6 +346,9 @@ fn body(
           vec2(geometry.column, height),
           Layout::top_down(Align::Min),
           |ui| {
+            // A child ui is only as wide as its content: keep the full column, or the divider and
+            // the pane move left by the difference.
+            ui.set_min_size(vec2(geometry.column, height));
             if let Some(section) =
               modal::tab_list(ui, palette, state.leaf.section(), geometry.column)
             {
@@ -361,6 +364,7 @@ fn body(
         );
         let rest = width - geometry.column - 1.0;
         ui.allocate_ui_with_layout(vec2(rest, height), Layout::top_down(Align::Min), |ui| {
+          ui.set_min_size(vec2(rest, height));
           pane(ui, view, state, palette, env, (rest, height), padding, out);
         });
       },
@@ -489,8 +493,8 @@ fn leaf_content(
       engine_cache_row(ui, view, state, palette, &mut out.commands);
     }
     Leaf::Sharing => {
-      if view.prefs.song_count.is_some() || view.prefs.discord.is_some() {
-        prefs::heading(ui, palette, "Sharing");
+      let sharing = view.prefs.song_count.is_some() || view.prefs.discord.is_some();
+      if sharing {
         for row in [&view.prefs.song_count, &view.prefs.discord]
           .into_iter()
           .flatten()
@@ -498,7 +502,7 @@ fn leaf_content(
           switch_row(ui, palette, row, &[], &mut out.commands);
         }
       }
-      prefs::heading(ui, palette, "About");
+      prefs::heading_after(ui, palette, "About", if sharing { 22.0 } else { 0.0 });
       let version = format!("version {}", env!("CARGO_PKG_VERSION"));
       prefs::row(
         ui,
@@ -656,20 +660,25 @@ fn colour_rows(
     .collect();
   let shown = colour::mode_name(env.colouring);
   let width = dropdown::button_width(ui, shown);
-  prefs::row(ui, palette, "Dynamic colouring", "", &[], width, |ui| {
-    if let Some(index) = dropdown::show(ui, palette, Id::unique("prefs-colouring"), shown, &choices)
-    {
-      commands.push(Command::Colour(colour::MODES[index].0));
-    }
-  });
-  ui.add_space(6.0);
-  ui.label(
-    RichText::new(colour::status_line(
-      env.colouring,
-      &facts(view, env.page, env.resolved),
-    ))
-    .font(style::regular(12.0))
-    .color(palette.text_2),
+  // Where the colours come from belongs to this row: its note, above the hairline.
+  let status = Note::new(
+    colour::status_line(env.colouring, &facts(view, env.page, env.resolved)),
+    Tone::Quiet,
+  );
+  prefs::row(
+    ui,
+    palette,
+    "Dynamic colouring",
+    "",
+    &[status],
+    width,
+    |ui| {
+      if let Some(index) =
+        dropdown::show(ui, palette, Id::unique("prefs-colouring"), shown, &choices)
+      {
+        commands.push(Command::Colour(colour::MODES[index].0));
+      }
+    },
   );
   let choices: Vec<dropdown::Choice> = ColourAmount::ALL
     .iter()
@@ -934,9 +943,6 @@ fn lyrics_row(ui: &mut Ui, palette: &Palette, env: &Env, commands: &mut Vec<Comm
     170.0,
     |ui| {
       ui.spacing_mut().item_spacing.x = 2.0;
-      if lyrics_sync::reset_link(ui, palette, env.lyrics_offset_ms != 0) {
-        commands.push(Command::LyricsOffset(0));
-      }
       let step = |ui: &mut Ui, icon: Icon, name: &'static str, hint: &str| {
         IconButton::new(icon, 28.0, 17.0, ButtonTone::Plain)
           .show(ui, palette, Id::unique(("prefs-offset", name)))
@@ -961,6 +967,10 @@ fn lyrics_row(ui: &mut Ui, palette: &Palette, env: &Env, commands: &mut Vec<Comm
         "Lyrics earlier by half a second",
       ) {
         commands.push(offset_step(env.lyrics_offset_ms, -lyrics_sync::STEP_MS));
+      }
+      // Right to left: Reset is left of the stepper, so the stepper stays at the edge.
+      if lyrics_sync::reset_link(ui, palette, env.lyrics_offset_ms != 0) {
+        commands.push(Command::LyricsOffset(0));
       }
     },
   );
