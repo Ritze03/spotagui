@@ -133,12 +133,13 @@ fn rootlist_nodes(
   nodes: &[PlaylistFolderNode],
   by_uri: &BTreeMap<&str, &PlaylistInfo>,
   pins: &[&str],
+  sorted: bool,
 ) -> Vec<Node> {
   let mut level: Vec<Node> = nodes
     .iter()
     .filter_map(|node| match node.node_type {
       PlaylistFolderNodeType::Folder => {
-        let children = rootlist_nodes(app, &node.children, by_uri, pins);
+        let children = rootlist_nodes(app, &node.children, by_uri, pins, sorted);
         let name = node
           .name
           .clone()
@@ -162,11 +163,64 @@ fn rootlist_nodes(
       }),
     })
     .collect();
-  app.sort_sidebar_playlist_slots(&mut level, |node| match node.card.kind {
-    CardKind::Folder => None,
-    _ => by_uri.get(node.card.uri.as_str()).copied(),
-  });
+  if sorted {
+    app.sort_sidebar_playlist_slots(&mut level, |node| match node.card.kind {
+      CardKind::Folder => None,
+      _ => by_uri.get(node.card.uri.as_str()).copied(),
+    });
+  }
   level
+}
+
+/// The rootlist with the playlists it does not list appended at the end of the root, and those
+/// playlists' URIs. `None` when the engine has no folder tree.
+fn complete_rootlist(app: &App) -> Option<(Vec<PlaylistFolderNode>, Vec<String>)> {
+  let all = app.all_playlists();
+  let rootlist = app.playlist_folder_nodes().as_deref()?;
+  let mut placed = HashSet::new();
+  fn collect<'a>(nodes: &'a [PlaylistFolderNode], placed: &mut HashSet<&'a str>) {
+    for node in nodes {
+      placed.insert(node.uri.as_str());
+      collect(&node.children, placed);
+    }
+  }
+  collect(rootlist, &mut placed);
+  let mut complete = rootlist.to_vec();
+  let mut unlisted = Vec::new();
+  for playlist in all.iter().filter(|p| !placed.contains(p.uri.as_str())) {
+    unlisted.push(playlist.uri.clone());
+    complete.push(PlaylistFolderNode {
+      name: Some(playlist.name.clone()),
+      node_type: PlaylistFolderNodeType::Playlist,
+      uri: playlist.uri.clone(),
+      children: Vec::new(),
+    });
+  }
+  Some((complete, unlisted))
+}
+
+/// The playlists in the rootlist's own order, pins where they really are, and the playlists the
+/// rootlist lacks (Custom order draws from this tree, see `LibraryView::custom`).
+fn custom_tree(app: &App) -> (Vec<Node>, Vec<String>) {
+  let all = app.all_playlists();
+  let by_uri: BTreeMap<&str, &PlaylistInfo> = all.iter().map(|p| (p.uri.as_str(), p)).collect();
+  let pins = present_pins(app.pinned_playlist_uris(), |uri| by_uri.contains_key(uri));
+  match complete_rootlist(app) {
+    Some((complete, unlisted)) => (
+      rootlist_nodes(app, &complete, &by_uri, &pins, false),
+      unlisted,
+    ),
+    None => (
+      all
+        .iter()
+        .map(|playlist| Node {
+          card: playlist_card(playlist, pins.contains(&playlist.uri.as_str())),
+          children: Vec::new(),
+        })
+        .collect(),
+      all.iter().map(|playlist| playlist.uri.clone()).collect(),
+    ),
+  }
 }
 
 /// The playlists as the Library shows them: the rootlist's folders when the engine has them,
@@ -184,29 +238,9 @@ fn playlist_tree(app: &App) -> Vec<Node> {
     })
     .collect();
   let rest = match app.playlist_folder_nodes() {
-    Some(rootlist) => {
-      // Playlists the rootlist does not list sit at the end of the root.
-      let mut placed = HashSet::new();
-      fn collect<'a>(nodes: &'a [PlaylistFolderNode], placed: &mut HashSet<&'a str>) {
-        for node in nodes {
-          placed.insert(node.uri.as_str());
-          collect(&node.children, placed);
-        }
-      }
-      collect(rootlist, &mut placed);
-      let mut complete = rootlist.clone();
-      complete.extend(
-        all
-          .iter()
-          .filter(|playlist| !placed.contains(playlist.uri.as_str()))
-          .map(|playlist| PlaylistFolderNode {
-            name: Some(playlist.name.clone()),
-            node_type: PlaylistFolderNodeType::Playlist,
-            uri: playlist.uri.clone(),
-            children: Vec::new(),
-          }),
-      );
-      rootlist_nodes(app, &complete, &by_uri, &pins)
+    Some(_) => {
+      let complete = complete_rootlist(app).map(|(complete, _)| complete);
+      rootlist_nodes(app, &complete.unwrap_or_default(), &by_uri, &pins, true)
     }
     None => {
       let mut flat: Vec<&PlaylistInfo> = all.iter().collect();
@@ -246,6 +280,7 @@ pub fn library_view(app: &App, before: &LibraryView) -> (LibraryView, bool) {
   let mut view = before.clone();
   if playlists_loaded {
     view.playlists = playlist_tree(app);
+    (view.custom, view.unlisted) = custom_tree(app);
     view.editable = app
       .editable_playlists()
       .iter()
@@ -467,6 +502,91 @@ mod tests {
     let names: Vec<_> = tree.iter().map(|n| n.card.name.as_str()).collect();
     assert_eq!(names, ["C", "A", "B"]);
     assert!(tree[0].card.pinned && !tree[1].card.pinned);
+  }
+
+  fn folder_node(group: &str, name: &str, children: Vec<PlaylistFolderNode>) -> PlaylistFolderNode {
+    PlaylistFolderNode {
+      name: Some(name.into()),
+      node_type: PlaylistFolderNodeType::Folder,
+      uri: format!("spotify:folder:{group}"),
+      children,
+    }
+  }
+
+  fn list_node(id: &str) -> PlaylistFolderNode {
+    PlaylistFolderNode {
+      name: Some(id.into()),
+      node_type: PlaylistFolderNodeType::Playlist,
+      uri: format!("spotify:playlist:{id}"),
+      children: Vec::new(),
+    }
+  }
+
+  /// The rootlist `[d, F[c, a], b]` with `e` missing from it, `a` pinned, the sidebar sorted by name.
+  fn custom_app() -> App {
+    let mut app = App::default();
+    *app.all_playlists_mut() = ["a", "b", "c", "d", "e"]
+      .iter()
+      .map(|id| playlist(id, &id.to_uppercase(), 1))
+      .collect();
+    *app.playlist_folder_nodes_mut() = Some(vec![
+      list_node("d"),
+      folder_node("F", "Folder", vec![list_node("c"), list_node("a")]),
+      list_node("b"),
+    ]);
+    app.runtime_state.pinned_playlists = vec!["spotify:playlist:a".into()];
+    app.runtime_state.playlist_sidebar_order = crate::core::sort::SidebarPlaylistOrder::Name;
+    app
+  }
+
+  fn order_of(nodes: &[Node]) -> Vec<String> {
+    nodes
+      .iter()
+      .map(|node| {
+        if node.children.is_empty() {
+          node.card.name.clone()
+        } else {
+          format!("{}[{}]", node.card.name, order_of(&node.children).join(","))
+        }
+      })
+      .collect()
+  }
+
+  #[test]
+  fn the_custom_tree_is_the_rootlists_order_ignoring_the_sidebar_sort_and_the_pins() {
+    let app = custom_app();
+    let (custom, unlisted) = custom_tree(&app);
+    // Pin A stays in its folder, the folder and its playlists keep the rootlist's order, and the
+    // playlist the rootlist lacks sits at the end of the root.
+    assert_eq!(order_of(&custom), ["D", "Folder[C,A]", "B", "E"]);
+    assert_eq!(unlisted, ["spotify:playlist:e"]);
+    assert!(custom[1].children[1].card.pinned, "the pin is still marked");
+    // The sorted tree lifts the pin out and sorts by name: the two differ.
+    let sorted = playlist_tree(&app);
+    assert_eq!(sorted[0].card.name, "A");
+    assert_ne!(order_of(&sorted), order_of(&custom));
+  }
+
+  #[test]
+  fn the_library_view_carries_the_custom_tree_next_to_the_sorted_one() {
+    let mut app = custom_app();
+    *app.playlists_mut() = Some(Default::default());
+    let (view, fresh) = library_view(&app, &LibraryView::default());
+    assert!(fresh);
+    assert_eq!(order_of(&view.custom), ["D", "Folder[C,A]", "B", "E"]);
+    assert_eq!(view.unlisted, ["spotify:playlist:e"]);
+    assert_eq!(view.tree(true).len(), view.custom.len());
+    assert_eq!(view.tree(false).len(), view.playlists.len());
+    // A saved view from before the tree existed still loads; Custom then falls back.
+    let old: LibraryView = serde_json::from_str(&{
+      let mut json = serde_json::to_value(&view).unwrap();
+      json.as_object_mut().unwrap().remove("custom");
+      json.as_object_mut().unwrap().remove("unlisted");
+      json.to_string()
+    })
+    .unwrap();
+    assert!(old.custom.is_empty() && old.unlisted.is_empty());
+    assert_eq!(old.tree(true).len(), old.playlists.len());
   }
 
   #[test]

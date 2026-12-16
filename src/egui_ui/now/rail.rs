@@ -54,7 +54,14 @@ impl Row<'_> {
 /// `open` unfolded in place under their own row.
 pub fn rows<'a>(library: &'a LibraryView, open: &HashSet<String>, order: Order) -> Vec<Row<'a>> {
   let mut out = vec![Row::Liked(library.liked_total)];
-  walk(&library.playlists, 0, library, open, order, &mut out);
+  walk(
+    library.tree(order.sort == Sort::Custom),
+    0,
+    library,
+    open,
+    order,
+    &mut out,
+  );
   out
 }
 
@@ -179,7 +186,11 @@ pub fn show(
     .then(|| egui::DragAndDrop::payload::<Dragged>(&ctx))
     .flatten();
   let pointer = ctx.input(|input| input.pointer.latest_pos());
+  let rules = library_order::Rules::of(&view.library, order.folders_first);
   let mut hot: Option<(Option<String>, Option<String>)> = None;
+  // The insertion line of the last frame: (the row it hugs, on its top edge or its bottom one).
+  let hugged: Option<(String, bool)> = ctx.data(|data| data.get_temp(line_id()));
+  let mut next_line: Option<(String, bool)> = None;
   lists::list(
     ui,
     "now-playlists",
@@ -201,9 +212,19 @@ pub fn show(
         click_plays,
         &mut probe,
       );
+      if let Some((uri, top)) = &hugged {
+        if uri == row.uri() {
+          paint_line(ui, palette, probe.rect, *top);
+        }
+      }
       if let Some(level) = level_of(&rows, i) {
         if probe.drag_started {
-          if reorder {
+          if reorder && view.library.unlisted.iter().any(|uri| uri == row.uri()) {
+            commands.push(Command::Notice(Box::new(crate::egui_ui::toast::Notice {
+              text: crate::egui_ui::pages::UNLISTED_NOTICE.to_owned(),
+              action: None,
+            })));
+          } else if reorder {
             egui::DragAndDrop::set_payload(
               ui.ctx(),
               Dragged {
@@ -225,12 +246,31 @@ pub fn show(
           let folder = matches!(row, Row::Folder { .. });
           let moved =
             library_order::spot_in_column(probe.rect, at, level.index, folder).and_then(|spot| {
-              library_order::plan(&level.siblings, &item.uri, spot, level.parent.as_deref())
-                .map(|moved| (spot, moved))
+              library_order::plan(
+                &level.siblings,
+                &item.uri,
+                spot,
+                level.parent.as_deref(),
+                &rules,
+              )
+              .map(|moved| (spot, level.index, moved))
             });
-          if let Some((spot, moved)) = moved {
-            paint_spot(ui, palette, probe.rect, spot, level.index);
-            hot = Some(moved);
+          if let Some((_, index, moved)) = moved {
+            // The line follows the clamped gap (see `library_order::plan`), drawn against the
+            // hovered row when the gap's own neighbours are not on screen.
+            match moved.spot {
+              Spot::Into(_) => paint_spot(ui, palette, probe.rect, moved.spot, index),
+              Spot::Gap(n) => {
+                next_line = match n
+                  .checked_sub(1)
+                  .and_then(|before| level.siblings.get(before))
+                {
+                  Some(uri) => Some((uri.clone(), false)),
+                  None => level.siblings.first().map(|uri| (uri.clone(), true)),
+                };
+              }
+            }
+            hot = Some((moved.before, moved.into));
           }
         }
       }
@@ -251,7 +291,28 @@ pub fn show(
       open.insert(uri);
     }
   }
+  ctx.data_mut(|data| {
+    match next_line {
+      Some(line) if dragged.is_some() => {
+        data.insert_temp(line_id(), line);
+      }
+      _ => data.remove::<(String, bool)>(line_id()),
+    };
+  });
   drag_feedback(&ctx, dragged.as_deref(), hot, commands);
+}
+
+fn line_id() -> Id {
+  Id::unique("rail-reorder-line")
+}
+
+/// The insertion line on the top or the bottom edge of a row.
+fn paint_line(ui: &Ui, palette: &Palette, rect: Rect, top: bool) {
+  let y = if top { rect.top() } else { rect.bottom() };
+  ui.painter().line_segment(
+    [pos2(rect.left() + 4.0, y), pos2(rect.right() - 4.0, y)],
+    egui::Stroke::new(3.0, palette.accent),
+  );
 }
 
 /// Where the dragged row would land: a line between two rows, or a ring round a folder.
@@ -784,6 +845,25 @@ mod tests {
     };
     let rows = rows(&library, &HashSet::new(), order);
     assert_eq!(shown(&rows), ["liked", "Zed", "Work", "Mid"]);
+  }
+
+  #[test]
+  fn custom_order_lists_the_rootlists_tree_with_folders_first_only_when_it_is_on() {
+    // The sorted tree (what the other sorts read) differs from the rootlist's own.
+    let mut library = nested();
+    library.custom = vec![
+      node(CardKind::Playlist, "p:mid", "Mid", vec![]),
+      node(CardKind::Folder, "f:work", "Work", vec![]),
+      node(CardKind::Playlist, "p:zed", "Zed", vec![]),
+    ];
+    let custom = |folders_first| Order {
+      sort: Sort::Custom,
+      folders_first,
+    };
+    let on = rows(&library, &HashSet::new(), custom(true));
+    assert_eq!(shown(&on), ["liked", "Work", "Mid", "Zed"]);
+    let off = rows(&library, &HashSet::new(), custom(false));
+    assert_eq!(shown(&off), ["liked", "Mid", "Work", "Zed"]);
   }
 
   #[test]

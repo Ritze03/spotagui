@@ -37,6 +37,8 @@ spotagui keeps its own small settings file, separate from the engine's `config.y
 `folders_first` (bool, default on, a damaged value reads as on) is the Library's "Folders first";
 `Command::FoldersFirst` saves it and `Window::ui` feeds it to the Library page each frame.
 
+`library_sort` (`library_order`-style names: `library`, `custom`, `name`, `recent`; default `library`, an unknown or damaged value reads as the default) is the Library's sort for the Playlists section. `Command::LibrarySort` saves it when the sort menu changes it there; `Window::new` seeds the page with it once (`State::seed_sort`), so the left column's Playlists tab can drag in Custom order before the page was opened. See [library-ordering](../pages/library-ordering.md).
+
 ## Remembered window size and last page (`remember.rs`, `mod.rs`)
 
 - **Size.** `normal_size(inner, maximized, fullscreen, previous)` keeps the last normal size while the window is maximised or fullscreen, ignores missing, non-finite or sub-1 values, rounds, and clamps to `MIN_WINDOW` (320 x 400) .. 7680. `initial_size(stored)` is the clamped stored size or the default 1200 x 750. The size is read from `ctx.content_rect()` (Wayland gives no inner position). The viewport also takes `MIN_WINDOW` as its minimum.

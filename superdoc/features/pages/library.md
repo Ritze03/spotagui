@@ -38,7 +38,10 @@ The saved music of the user as a grid of cover cards: Playlists (with Spotify's 
 - Order of one level: folders first (when "Folders first" is on, alphabetical), then pinned
   playlists, then the rest. The chosen sort (Library order, Name, Recently played) applies inside
   the last two groups. With the switch off, folders sort among the rest. Only the Playlists
-  section has Recently played; other sections fall back to Library order.
+  section has Recently played; other sections fall back to Library order. Custom order (also
+  Playlists only) keeps the rootlist's own order and is drawn from `LibraryView::custom`; with
+  "Folders first" on its folders lead, each group in its rootlist order. The Playlists section's
+  sort is saved (`library_sort`). See [library-ordering.md](library-ordering.md).
 - "Recently played" reads `LibraryView.played` (playlist URI to last-played second), filled from
   `cache/recents.rs:Recents` (`recents.json`, newest 400): `Publisher::touch_playlist` stamps a
   playlist when the playing context changes to it (`playing_started`). Opening its page stamps
