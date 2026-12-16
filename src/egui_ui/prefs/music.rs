@@ -16,8 +16,8 @@ use crate::egui_ui::widgets::prefs::{self, Note, Pill, Tone};
 use eframe::egui::{Id, Ui};
 use std::path::Path;
 
-/// The widest the folder row's field gets.
-const COLUMN: f32 = 640.0;
+/// The widest the folder row's field and Save get (the rest of the row is the name and the note).
+const COLUMN: f32 = 440.0;
 
 /// What the typed path is, between frames.
 #[derive(Default)]
@@ -92,8 +92,18 @@ fn switch_row(
 ) {
   ui.add_enabled_ui(enabled, |ui| {
     prefs::row(ui, palette, name, description, &[], 40.0, |ui| {
-      if let Some(next) = prefs::switch(ui, palette, on, enabled, Id::unique("prefs-local-switch"))
-      {
+      if let Some(next) = prefs::switch(
+        ui,
+        palette,
+        on,
+        enabled,
+        Id::unique(match which {
+          LocalSwitch::Use => "prefs-local-use",
+          LocalSwitch::ScanAtStart => "prefs-local-scan-at-start",
+          LocalSwitch::PlayMixed => "prefs-local-play-mixed",
+          LocalSwitch::AllowAdding => "prefs-local-allow-adding",
+        }),
+      ) {
         commands.push(Command::LocalSwitch(which, next));
       }
     });
@@ -133,7 +143,7 @@ pub fn rows(
     } else {
       Note::new("Not scanned", Tone::Quiet)
     };
-    let width = ui.available_width().min(COLUMN);
+    let width = (ui.available_width() * 0.6).clamp(260.0, COLUMN);
     let mut text = state.folder.shown(status);
     let mut changed = false;
     let mut submit = false;
