@@ -894,8 +894,14 @@ mod window_tests {
   #[test]
   fn no_command_leaves_the_window_with_a_file_uri_for_a_playlist() {
     let dir = tempfile::tempdir().unwrap();
-    let settings =
-      settings::SettingsHandle::new(dir.path().to_path_buf(), settings::Settings::default());
+    // The feature is on in this test: the adds below are the ones it lets through.
+    let settings = settings::SettingsHandle::new(
+      dir.path().to_path_buf(),
+      settings::Settings {
+        use_local_files: true,
+        ..settings::Settings::default()
+      },
+    );
     let ctx = egui::Context::default();
     let pages = Arc::new(cache::Pages::open(
       dir.path().join("pages"),
@@ -946,6 +952,70 @@ mod window_tests {
     // Both adds wait for the engine's answer, so a refusal can take the shown row back.
     assert_eq!(window.adds.borrow().len(), 2);
     assert!(window.adds.borrow().iter().all(|add| add.local));
+  }
+
+  /// What leaves `Window::dispatch` for the three adds of a file, a local entry and an insert,
+  /// under `settings`.
+  fn adds_that_leave(settings: settings::Settings) -> usize {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings::SettingsHandle::new(dir.path().to_path_buf(), settings);
+    let ctx = egui::Context::default();
+    let pages = Arc::new(cache::Pages::open(
+      dir.path().join("pages"),
+      1 << 20,
+      Duration::from_millis(1),
+    ));
+    let (ui_link, mut engine) = pair(
+      ctx.clone(),
+      crate::core::i18n::Language::En,
+      Arc::clone(&pages),
+      Arc::clone(&settings),
+    );
+    let window = Window::new(
+      ui_link,
+      Covers::off(),
+      settings,
+      false,
+      Instant::now(),
+      pages,
+    );
+    let entry = "spotify:local:Band:Album:Song:200";
+    let add = |track: &str| {
+      Command::act(Action::AddTrackToPlaylist {
+        playlist: "spotify:playlist:p".into(),
+        track: track.into(),
+      })
+    };
+    let insert = Command::Call(Call::AddTracksAt {
+      playlist: "spotify:playlist:p".into(),
+      uris: vec![entry.into()],
+      position: 0,
+    });
+    let spotify = add("spotify:track:t");
+    window.dispatch(&ctx, vec![add(entry), insert, spotify]);
+    let mut sent = 0;
+    while engine.inbox.try_recv().is_ok() {
+      sent += 1;
+    }
+    sent
+  }
+
+  #[test]
+  fn local_adds_leave_only_with_the_feature_and_allow_adding_on_and_spotify_adds_always() {
+    let on = settings::Settings {
+      use_local_files: true,
+      ..settings::Settings::default()
+    };
+    assert_eq!(adds_that_leave(on.clone()), 3);
+    // The defaults: the feature is off, so only the Spotify track goes.
+    assert_eq!(adds_that_leave(settings::Settings::default()), 1);
+    // The feature on, "Allow adding local songs" off.
+    let no_adding = settings::Settings {
+      local_allow_adding: false,
+      ..on
+    };
+    assert_eq!(adds_that_leave(no_adding), 1);
+    model::set_adding_local(true);
   }
 
   /// Sends `DismissError` through the window and returns what reached the engine's inbox.
@@ -1057,6 +1127,54 @@ mod remember_tests {
     assert!(!nav.can_back() && !nav.can_forward());
     // The engine's part (the page's data) waits for the engine to run.
     assert!(!window.startup.is_empty());
+  }
+
+  #[test]
+  fn a_remembered_local_files_page_opens_the_library_unless_the_feature_is_on() {
+    for (on, expected) in [(false, nav::Page::Library), (true, nav::Page::LocalFiles)] {
+      let dir = tempfile::tempdir().unwrap();
+      let seed = settings::SettingsHandle::new(
+        dir.path().to_path_buf(),
+        settings::Settings {
+          use_local_files: on,
+          ..settings::Settings::default()
+        },
+      );
+      seed.update(|s| s.last_page = Some(nav::Page::LocalFiles));
+      seed.wait_saved();
+      let (window, _, _) = window_in(dir.path());
+      assert_eq!(
+        *window.shell.content.pages.nav.current(),
+        expected,
+        "on: {on}"
+      );
+    }
+  }
+
+  #[test]
+  fn the_switch_commands_write_the_settings_and_reach_the_engines_copy_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (window, _, ctx) = window_in(dir.path());
+    let shared = Arc::clone(&window.link.shared);
+    assert_eq!(shared.local_switches(), settings::LocalSwitches::default());
+    assert!(
+      !shared.local_switches().enabled,
+      "off until the user turns it on"
+    );
+    use link::LocalSwitch::{AllowAdding, PlayMixed, ScanAtStart, Use};
+    window.dispatch(
+      &ctx,
+      vec![
+        Command::LocalSwitch(Use, true),
+        Command::LocalSwitch(ScanAtStart, false),
+        Command::LocalSwitch(PlayMixed, false),
+        Command::LocalSwitch(AllowAdding, false),
+      ],
+    );
+    let switches = shared.local_switches();
+    assert!(switches.enabled && !switches.scan_at_start);
+    assert!(!switches.play_mixed && !switches.allow_adding);
+    assert_eq!(window.settings.get().local_switches(), switches);
   }
 
   #[test]

@@ -2364,6 +2364,32 @@ mod tests {
   }
 
   #[test]
+  fn losing_the_library_ends_a_running_session_and_drops_a_waiting_start_and_its_read() {
+    // A running session ends, and nothing new is asked for.
+    let (mut app, rx) = adopted(vec![sp("a"), lo("x"), sp("b")], "a");
+    app.mixed_set_library(false);
+    assert_eq!(app.mixed_context(), None);
+    assert!(!app.mixed_library_ready());
+    assert_eq!(app.mixed_take_read(), None);
+    at(&mut app, spotify_obs("a", 1_000));
+    assert!(drain(&rx).is_empty(), "no hook acts without a library");
+    // A start that waits for its order is dropped with the library.
+    let (mut app, rx) = mixed_app();
+    app.mixed_play(MixedPlay {
+      playlist: LIST.to_owned(),
+      order: None,
+      shown: None,
+      shuffle: None,
+      target: Target::First,
+    });
+    app.mixed_set_library(false);
+    assert_eq!(app.mixed_take_read(), None);
+    app.mixed_order_read(LIST.to_owned(), Some(vec![lo("a"), sp("b")]));
+    assert!(drain(&rx).is_empty(), "the late order starts nothing");
+    assert_eq!(app.mixed_context(), None);
+  }
+
+  #[test]
   fn a_playlist_that_cannot_be_read_starts_plainly() {
     let (mut app, rx) = mixed_app();
     app.mixed_play(MixedPlay {

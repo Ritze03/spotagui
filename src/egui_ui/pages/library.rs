@@ -183,6 +183,12 @@ impl Default for State {
 }
 
 impl State {
+  /// The Local files card is there: the feature is on (it is off by default, and then the Library
+  /// is what it was before the feature), at the top level of the Playlists section.
+  pub fn shows_local_card(&self) -> bool {
+    self.local.enabled && shows_local_card(self.section, &self.folders, &self.filter)
+  }
+
   /// Starts the page in the remembered sort (the window seeds it once, from the settings).
   pub fn seed_sort(&mut self, sort: Sort) {
     self.sort = sort;
@@ -404,7 +410,7 @@ pub fn show(
         ui.add_space(10.0);
       });
   }
-  if state.local.enabled && shows_local_card(state.section, &state.folders, &state.filter) {
+  if state.shows_local_card() {
     egui::Frame::new()
       .inner_margin(Margin::symmetric(SIDE, 0))
       .show(ui, |ui| local(ui, palette, covers, view, picks));
@@ -978,6 +984,17 @@ mod tests {
 
   fn node(card: Card, children: Vec<Node>) -> Node {
     Node { card, children }
+  }
+
+  #[test]
+  fn the_local_files_card_needs_the_switch_which_is_off_by_default() {
+    let mut state = State::default();
+    assert!(!state.local.enabled);
+    assert!(!state.shows_local_card());
+    state.local.enabled = true;
+    assert!(state.shows_local_card());
+    state.filter = "x".into();
+    assert!(!state.shows_local_card(), "a filter looks for playlists");
   }
 
   #[test]

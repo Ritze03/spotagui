@@ -139,6 +139,15 @@ impl Subject {
     self.playlist_uri.as_deref().is_some_and(can_join_playlist)
   }
 
+  /// The song may be ADDED to a playlist: [`Subject::can_join_playlist`], and a local song only
+  /// with "Allow adding local songs".
+  fn can_add_to_playlist(&self) -> bool {
+    self
+      .playlist_uri
+      .as_deref()
+      .is_some_and(crate::egui_ui::model::can_add_to_playlist)
+  }
+
   /// "New playlist with this song" can hold it: only a Spotify track. The engine builds the new
   /// playlist from bare track ids and would drop a local entry without a word, so a local song
   /// is not offered it.
@@ -321,7 +330,7 @@ pub fn entries(subject: &Subject, place: &Place) -> Vec<Entry> {
   }
   let mut list = Vec::new();
   let track = subject.is_spotify_track();
-  if subject.can_join_playlist() {
+  if subject.can_add_to_playlist() {
     list.push(Entry::AddToPlaylist);
   }
   if track {
@@ -399,7 +408,7 @@ fn group_entries(members: &[Member], place: &Place) -> Vec<Entry> {
   let mut list = Vec::new();
   if members
     .iter()
-    .any(|member| member.subject.can_join_playlist())
+    .any(|member| member.subject.can_add_to_playlist())
   {
     list.push(Entry::AddToPlaylist);
   }
@@ -507,7 +516,7 @@ pub fn run(act: &Act, subject: &Subject, place: &Place) -> Outcome {
         subject
           .playlist_uri
           .clone()
-          .filter(|uri| can_join_playlist(uri))
+          .filter(|uri| crate::egui_ui::model::can_add_to_playlist(uri))
           .map(|track| {
             Command::act(Action::AddTrackToPlaylist {
               playlist: playlist.clone(),
@@ -535,7 +544,7 @@ pub fn run(act: &Act, subject: &Subject, place: &Place) -> Outcome {
       out.commands.extend(
         uris
           .iter()
-          .filter(|uri| can_join_playlist(uri))
+          .filter(|uri| crate::egui_ui::model::can_add_to_playlist(uri))
           .map(|track| {
             Command::act(Action::AddTrackToPlaylist {
               playlist: playlist.clone(),

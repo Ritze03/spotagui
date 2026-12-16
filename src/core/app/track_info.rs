@@ -360,8 +360,17 @@ impl App {
     total: u32,
     entries: Vec<(u32, PlaylistItemMeta)>,
   ) {
+    let held_by_open_table = self
+      .current_playlist_track_table_id()
+      .is_some_and(|open| self.track_info.playlist_meta.playlist_id.as_deref() == Some(open.id()));
     let store = &mut self.track_info.playlist_meta;
     let same_playlist = store.playlist_id.as_deref() == Some(playlist_id);
+    // The store holds one playlist. A read of ANOTHER playlist (a prefetch, a late page of the
+    // one the user just left) must not evict the rows of the table on screen: its local rows
+    // would lose their entries until the next read.
+    if !same_playlist && held_by_open_table {
+      return;
+    }
     let mut dropped = false;
     if same_playlist {
       let end = offset.saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
@@ -561,6 +570,46 @@ mod tests {
       local_uri: Some(uri.to_string()),
       ..Default::default()
     }
+  }
+
+  #[test]
+  fn a_page_of_another_playlist_does_not_evict_the_rows_of_the_open_table() {
+    use rspotify::model::PlaylistId;
+    let (mut app, _rx) = app_with_events();
+    let open = "37i9dQZF1DX4WYpdgoIcn6";
+    app.track_table.context = Some(TrackTableContext::MyPlaylists);
+    app.playlist_track_table_id = Some(PlaylistId::from_id(open).unwrap().into_static());
+    app.record_playlist_page_meta(open, 0, 3, 3, vec![(1, local_meta("spotify:local:::a:1"))]);
+    // A late page of a playlist the user left, or a prefetch of another one.
+    app.record_playlist_page_meta(
+      "someoneelse",
+      0,
+      1,
+      1,
+      vec![(0, local_meta("spotify:local:::z:9"))],
+    );
+    assert_eq!(
+      app.playlist_item_local_uri(open, 1),
+      Some("spotify:local:::a:1"),
+      "the open table keeps its entries"
+    );
+    // Once another playlist is the open one, its page does replace the store.
+    app.playlist_track_table_id = Some(
+      PlaylistId::from_id("37i9dQZF1DX0XUsuxWHRQd")
+        .unwrap()
+        .into_static(),
+    );
+    app.record_playlist_page_meta(
+      "37i9dQZF1DX0XUsuxWHRQd",
+      0,
+      1,
+      1,
+      vec![(0, local_meta("spotify:local:::b:2"))],
+    );
+    assert_eq!(
+      app.playlist_item_local_uri("37i9dQZF1DX0XUsuxWHRQd", 0),
+      Some("spotify:local:::b:2")
+    );
   }
 
   #[test]

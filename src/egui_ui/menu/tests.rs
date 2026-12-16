@@ -946,3 +946,20 @@ fn the_pickers_check_mark_click_takes_a_local_entry_out_by_that_entry() {
     })]
   );
 }
+
+#[test]
+fn without_allow_adding_a_local_song_offers_no_add_to_playlist_but_can_still_be_removed() {
+  use crate::egui_ui::model::{playlist_uri_of, set_adding_local};
+  let (row, local) = local_row("Beta", Some("file:///music/beta.mp3"));
+  let subject = Subject::of_local_row(&row, &local);
+  let file = local_song("a");
+  set_adding_local(false);
+  let in_playlist = labels(&entries(&subject, &playlist(true, Some(4))));
+  let file_entry = playlist_uri_of(&file);
+  set_adding_local(true);
+  assert_eq!(
+    in_playlist,
+    vec!["Play next", "Add to queue", "Remove from this playlist"]
+  );
+  assert_eq!(file_entry, None, "a song file has no playlist entry");
+}

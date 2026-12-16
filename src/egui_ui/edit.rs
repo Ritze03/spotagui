@@ -6,7 +6,7 @@
 use super::cache::Membership;
 use super::link::{Call, Command};
 use super::model::{
-  can_join_playlist, playlist_uri_of, CollectionView, Kind, LocalRow, LocalWhy, Node, Snapshot,
+  can_add_to_playlist, playlist_uri_of, CollectionView, Kind, LocalRow, LocalWhy, Node, Snapshot,
 };
 use crate::core::action::Action;
 use crate::core::local_entry::{is_local_uri, parse_uri, LocalEntry};
@@ -585,10 +585,12 @@ pub fn vet(command: Command) -> Option<Command> {
   match command {
     Command::Act(action) => match *action {
       Action::AddTrackToPlaylist { playlist, track } => {
-        if can_join_playlist(&track) {
+        if can_add_to_playlist(&track) {
           Some(Command::act(Action::AddTrackToPlaylist { playlist, track }))
         } else {
-          log::warn!("[playlist] refused to add {track:?}: not a Spotify track or local entry");
+          log::warn!(
+            "[playlist] refused to add {track:?}: not a Spotify track or an allowed local entry"
+          );
           None
         }
       }
@@ -617,7 +619,7 @@ pub fn vet(command: Command) -> Option<Command> {
     }) => {
       let kept: Vec<String> = uris
         .iter()
-        .filter(|uri| can_join_playlist(uri))
+        .filter(|uri| can_add_to_playlist(uri))
         .cloned()
         .collect();
       if kept.len() != uris.len() {

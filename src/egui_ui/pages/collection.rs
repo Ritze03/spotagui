@@ -2170,6 +2170,7 @@ mod tests {
     use crate::egui_ui::model::LocalStatus;
     let mut snapshot = snapshot(Some(local_view(3)), None);
     snapshot.local = Arc::new(LocalStatus {
+      enabled: true,
       folder: "/music".into(),
       state: LocalState::Scanning { done: 1, total: 3 },
       songs: 3,
@@ -2196,6 +2197,7 @@ mod tests {
     use crate::egui_ui::model::LocalStatus;
     let say = |state, folder: &str| {
       local_empty_text(&LocalStatus {
+        enabled: true,
         folder: folder.into(),
         state,
         songs: 0,

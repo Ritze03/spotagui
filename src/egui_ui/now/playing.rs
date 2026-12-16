@@ -36,7 +36,68 @@ pub fn track(view: &Snapshot) -> Option<TrackInfo> {
   Some(track)
 }
 
+/// The last answer for a song file, with the parts of the snapshot it was found in (held, so
+/// their addresses cannot be reused while the answer stands).
+struct FileLookup {
+  uri: String,
+  parts: (
+    std::sync::Arc<crate::egui_ui::model::QueueView>,
+    std::sync::Arc<crate::egui_ui::model::HistoryView>,
+    std::sync::Arc<crate::egui_ui::model::Collections>,
+    std::sync::Arc<Vec<crate::egui_ui::model::Cached>>,
+  ),
+  found: Option<TrackInfo>,
+}
+
+thread_local! {
+  static FILE_LOOKUP: std::cell::RefCell<Option<FileLookup>> = const { std::cell::RefCell::new(None) };
+}
+
+/// [`known`] for a file: it is the only uri the Local files list holds, and a list of a whole
+/// library is walked once per change of the snapshot, not once per frame (the playing song is
+/// looked up by every frame that draws it).
+fn known_file(view: &Snapshot, uri: &str) -> Option<TrackInfo> {
+  let same = |held: &FileLookup| {
+    held.uri == uri
+      && std::sync::Arc::ptr_eq(&held.parts.0, &view.queue)
+      && std::sync::Arc::ptr_eq(&held.parts.1, &view.history)
+      && std::sync::Arc::ptr_eq(&held.parts.2, &view.collections)
+      && std::sync::Arc::ptr_eq(&held.parts.3, &view.cached)
+  };
+  if let Some(found) = FILE_LOOKUP.with(|cell| {
+    cell
+      .borrow()
+      .as_ref()
+      .filter(|held| same(held))
+      .map(|held| held.found.clone())
+  }) {
+    return found;
+  }
+  let found = find_known(view, uri);
+  FILE_LOOKUP.with(|cell| {
+    *cell.borrow_mut() = Some(FileLookup {
+      uri: uri.to_owned(),
+      parts: (
+        view.queue.clone(),
+        view.history.clone(),
+        view.collections.clone(),
+        view.cached.clone(),
+      ),
+      found: found.clone(),
+    });
+  });
+  found
+}
+
 pub(crate) fn known(view: &Snapshot, uri: &str) -> Option<TrackInfo> {
+  if uri.starts_with("file:") {
+    known_file(view, uri)
+  } else {
+    find_known(view, uri)
+  }
+}
+
+fn find_known(view: &Snapshot, uri: &str) -> Option<TrackInfo> {
   let queue = &view.queue;
   let pages = view
     .collections
@@ -45,7 +106,14 @@ pub(crate) fn known(view: &Snapshot, uri: &str) -> Option<TrackInfo> {
     .chain(&view.collections.album)
     .chain(&view.collections.artist)
     .chain(&view.collections.liked)
-    .chain(&view.collections.local)
+    // The Local files list holds file uris only: no other uri is looked for in it.
+    .chain(
+      view
+        .collections
+        .local
+        .iter()
+        .filter(|_| uri.starts_with("file:")),
+    )
     .map(|page| page.as_ref())
     .chain(view.cached.iter().map(|cached| cached.view.as_ref()));
   let mut matches = queue

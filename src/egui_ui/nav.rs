@@ -615,4 +615,15 @@ mod tests {
     // It is remembered as the last page like any other.
     assert_eq!(Page::LocalFiles.remembered(), Page::LocalFiles);
   }
+
+  #[test]
+  fn turning_local_files_off_takes_its_page_out_of_the_history() {
+    let mut history = History::default();
+    history.push(Page::Library);
+    history.push(Page::LocalFiles);
+    assert!(history.forget_local_files(), "the open page changed");
+    assert_eq!(*history.current(), Page::Library);
+    assert!(!history.can_forward());
+    assert!(!history.forget_local_files(), "nothing left to forget");
+  }
 }

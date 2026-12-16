@@ -79,6 +79,13 @@ pub fn set_adding_local(on: bool) {
   ADDING_LOCAL.with(|cell| cell.set(on));
 }
 
+/// Whether `uri` may be ADDED to a playlist now: [`can_join_playlist`], and a local entry only
+/// with "Allow adding local songs" ([`adding_local`]). Removing and moving a row use
+/// `can_join_playlist`, so a local song already in a playlist can still be taken out and moved.
+pub fn can_add_to_playlist(uri: &str) -> bool {
+  can_join_playlist(uri) && (adding_local() || !crate::core::local_entry::is_local_uri(uri))
+}
+
 /// The one place a song becomes "what a Spotify playlist takes": its `spotify:track:` uri for a
 /// Spotify track, and for a song file of the Local files list (a `file://` uri) the
 /// `spotify:local:<artist>:<album>:<title>:<seconds>` entry built from its tags, which is Spotify's
@@ -1727,6 +1734,7 @@ mod tests {
   fn the_local_status_line_names_each_state() {
     let line = |state, songs| {
       LocalStatus {
+        enabled: true,
         folder: "/m".into(),
         state,
         songs,

@@ -229,6 +229,7 @@ mod tests {
 
   fn status(state: LocalState, folder: &str, songs: usize) -> LocalStatus {
     LocalStatus {
+      enabled: true,
       folder: folder.to_owned(),
       state,
       songs,

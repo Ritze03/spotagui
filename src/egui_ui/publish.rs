@@ -2843,6 +2843,41 @@ mod local_row_tests {
   }
 
   #[test]
+  fn with_local_files_off_the_open_playlist_has_no_local_rows_as_before_the_feature() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut publisher, shared) = publisher(dir.path());
+    let mut app = app_with_local_rows();
+    record_entries(&mut app);
+    publisher.set_matcher(Matcher::off());
+    publisher.publish(&app, Instant::now());
+    let view = playlist(&shared);
+    assert!(view.locals.is_empty(), "no row is resolved");
+    assert!(view.local(1).is_none());
+    // Switched on, the same rows resolve.
+    publisher.set_matcher(Matcher::build(&files()));
+    publisher.publish(&app, Instant::now());
+    assert!(playlist(&shared).local(1).is_some());
+  }
+
+  #[test]
+  fn with_play_local_songs_off_the_rows_keep_their_entries_but_name_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut publisher, shared) = publisher(dir.path());
+    let mut app = app_with_local_rows();
+    record_entries(&mut app);
+    publisher.set_matcher(Matcher::build(&files()).with_playing(false));
+    publisher.publish(&app, Instant::now());
+    let view = playlist(&shared);
+    let row = view.local(1).expect("the row keeps its entry");
+    assert_eq!(row.file, None);
+    assert_eq!(row.why, LocalWhy::PlayingOff);
+    assert!(
+      view.playlist_uri(1).is_some(),
+      "it can still be removed and moved"
+    );
+  }
+
+  #[test]
   fn a_finished_rescan_resolves_the_open_playlist_again_without_any_engine_change() {
     let dir = tempfile::tempdir().unwrap();
     let (mut publisher, shared) = publisher(dir.path());

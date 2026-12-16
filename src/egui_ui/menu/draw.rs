@@ -193,7 +193,7 @@ fn tracks_of(subject: &Subject) -> Vec<String> {
     subject
       .playlist_uri
       .clone()
-      .filter(|uri| crate::egui_ui::model::can_join_playlist(uri))
+      .filter(|uri| crate::egui_ui::model::can_add_to_playlist(uri))
   };
   if subject.group.is_empty() {
     one(subject).into_iter().collect()

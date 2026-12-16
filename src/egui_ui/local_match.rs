@@ -260,4 +260,22 @@ mod tests {
     let row = matcher.resolve("spotify:local:::Some+Song.mp3:100");
     assert!(row.file.is_some(), "{row:?}");
   }
+
+  #[test]
+  fn an_off_matcher_has_no_files_and_a_silent_one_keeps_them_but_resolves_none() {
+    let songs = [song("Found", "Band", "Album", 200, "found.mp3")];
+    let uri = entry(&songs[0]);
+    let built = Matcher::build(&songs);
+    assert!(built.has_files() && !built.is_off());
+    assert!(built.resolve(&uri).file.is_some());
+    let silent = built.with_playing(false);
+    assert!(!silent.has_files(), "no mixed session may start");
+    let row = silent.resolve(&uri);
+    assert_eq!((row.file, row.why), (None, LocalWhy::PlayingOff));
+    assert!(!silent.same_as(&built));
+    assert!(silent.with_playing(true).same_as(&built));
+    let off = Matcher::off();
+    assert!(off.is_off() && !off.has_files());
+    assert!(!off.same_as(&Matcher::default()));
+  }
 }

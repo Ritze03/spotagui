@@ -577,4 +577,168 @@ mod tests {
     });
     assert_eq!(why(&lib), (None, LocalWhy::Unreadable));
   }
+
+  fn switches(enabled: bool, scan_at_start: bool) -> LocalSwitches {
+    LocalSwitches {
+      enabled,
+      scan_at_start,
+      ..LocalSwitches::default()
+    }
+  }
+
+  /// A folder with one song file in it (unreadable as audio, which a scan lists by its name).
+  fn folder_with_a_song() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.mp3"), b"nope").unwrap();
+    dir
+  }
+
+  fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+      .enable_all()
+      .build()
+      .unwrap()
+  }
+
+  /// Everything a scan reported, waiting up to a second for its end.
+  async fn until_done(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Event>, lib: &mut Library) {
+    loop {
+      let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .expect("the scan answers")
+        .unwrap();
+      let done = matches!(event, Event::Done { .. });
+      lib.on_event(event);
+      if done {
+        return;
+      }
+    }
+  }
+
+  #[test]
+  fn with_the_defaults_nothing_is_scanned_not_at_start_not_on_a_folder_change_not_on_rescan() {
+    let dir = folder_with_a_song();
+    let other = folder_with_a_song();
+    runtime().block_on(async {
+      let (tx, mut rx) = unbounded_channel();
+      let mut lib = Library::new(tx, None);
+      let off = LocalSwitches::default();
+      assert!(!off.enabled, "the feature is off by default");
+      lib.tick(Some(&dir.path().to_string_lossy()), off);
+      lib.rescan();
+      lib.tick(Some(&other.path().to_string_lossy()), off);
+      lib.rescan();
+      tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+      assert!(rx.try_recv().is_err(), "no scan ran, so nothing was read");
+      assert_eq!(
+        lib.generation.load(Ordering::SeqCst),
+        0,
+        "no scan was begun"
+      );
+      assert!(!lib.status().enabled);
+      assert_eq!(lib.songs(), 0);
+      assert!(lib.matcher().is_off());
+      assert!(!lib.matcher().has_files());
+    });
+  }
+
+  #[test]
+  fn scan_at_start_off_reads_nothing_until_rescan_and_says_so_and_a_folder_change_scans() {
+    let dir = folder_with_a_song();
+    let other = folder_with_a_song();
+    runtime().block_on(async {
+      let (tx, mut rx) = unbounded_channel();
+      let mut lib = Library::new(tx, None);
+      let held = dir.path().to_string_lossy().into_owned();
+      lib.tick(Some(&held), switches(true, false));
+      lib.tick(Some(&held), switches(true, false));
+      tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+      assert!(rx.try_recv().is_err(), "no walk at launch");
+      assert_eq!(lib.status().state, LocalState::NotScanned);
+      assert_eq!(lib.status().line(), "Not scanned yet");
+      assert_eq!(
+        lib.matcher().resolve("spotify:local:::a:1").why,
+        LocalWhy::NotScanned
+      );
+      lib.rescan();
+      until_done(&mut rx, &mut lib).await;
+      assert_eq!(lib.status().state, LocalState::Ready);
+      assert_eq!(lib.songs(), 1);
+      // A changed folder scans too.
+      lib.tick(Some(&other.path().to_string_lossy()), switches(true, false));
+      until_done(&mut rx, &mut lib).await;
+      assert_eq!(lib.status().state, LocalState::Ready);
+    });
+  }
+
+  #[test]
+  fn turning_the_feature_on_at_runtime_scans_at_once_whatever_scan_at_start_says() {
+    let dir = folder_with_a_song();
+    runtime().block_on(async {
+      let (tx, mut rx) = unbounded_channel();
+      let mut lib = Library::new(tx, None);
+      let held = dir.path().to_string_lossy().into_owned();
+      lib.tick(Some(&held), switches(false, false));
+      lib.tick(Some(&held), switches(true, false));
+      until_done(&mut rx, &mut lib).await;
+      assert_eq!(lib.songs(), 1);
+    });
+  }
+
+  #[test]
+  fn turning_the_feature_off_stops_a_running_scan_empties_the_list_and_drops_its_answer() {
+    let mut lib = library();
+    let job = lib.begin(Some("/music".into()), true).unwrap();
+    lib.active = true;
+    lib.on_event(Event::Done {
+      generation: job.generation,
+      songs: Some(vec![song("a")]),
+      matcher: None,
+    });
+    assert_eq!(lib.songs(), 1);
+    let running = lib.begin(Some("/music".into()), false).unwrap();
+    lib.tick(Some("/music"), switches(false, true));
+    assert_eq!(lib.songs(), 0, "the list is emptied");
+    assert!(lib.matcher().is_off());
+    assert!(!lib.status().enabled);
+    assert!(
+      !lib.on_event(Event::Done {
+        generation: running.generation,
+        songs: Some(vec![song("late")]),
+        matcher: None,
+      }),
+      "the answer of the scan that was running is dropped"
+    );
+    assert_eq!(lib.songs(), 0);
+  }
+
+  #[test]
+  fn play_local_songs_off_keeps_the_files_but_the_matcher_resolves_none_of_them() {
+    let mut lib = library();
+    let job = lib.begin(Some("/music".into()), true).unwrap();
+    lib.active = true;
+    let songs = vec![song("a")];
+    let entry = entry_of(&songs[0]);
+    lib.on_event(Event::Done {
+      generation: job.generation,
+      songs: Some(songs),
+      matcher: None,
+    });
+    assert!(lib.matcher().has_files());
+    lib.tick(
+      Some("/music"),
+      LocalSwitches {
+        play_mixed: false,
+        ..switches(true, true)
+      },
+    );
+    let matcher = lib.matcher();
+    assert!(!matcher.has_files(), "no mixed session can start");
+    assert_eq!(matcher.resolve(&entry).why, LocalWhy::PlayingOff);
+    assert_eq!(
+      lib.songs(),
+      1,
+      "the Local files page still lists and plays them"
+    );
+  }
 }

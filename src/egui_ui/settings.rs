@@ -860,4 +860,43 @@ mod tests {
     handle.wait_saved();
     assert!(!dir.path().join(FILE).exists());
   }
+
+  #[test]
+  fn the_local_files_switches_default_to_off_on_on_on_and_a_damaged_value_reads_as_its_default() {
+    let defaults = Settings::default().local_switches();
+    assert_eq!(
+      (
+        defaults.enabled,
+        defaults.scan_at_start,
+        defaults.play_mixed,
+        defaults.allow_adding
+      ),
+      (false, true, true, true)
+    );
+    assert!(
+      !defaults.mixes() && !defaults.adds(),
+      "nothing works while the feature is off"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+      dir.path().join(FILE),
+      "use_local_files: maybe\nlocal_scan_at_start: 7\nlocal_play_mixed: false\nviz_style: glow\n",
+    )
+    .unwrap();
+    let loaded = load(dir.path());
+    assert!(!loaded.use_local_files);
+    assert!(loaded.local_scan_at_start);
+    assert!(!loaded.local_play_mixed);
+    assert_eq!(
+      loaded.viz_style,
+      VizStyle::Glow,
+      "one bad value resets nothing else"
+    );
+    assert!(!dir.path().join("settings.yml.bad").exists());
+    let on = LocalSwitches {
+      enabled: true,
+      ..defaults
+    };
+    assert!(on.mixes() && on.adds());
+  }
 }
