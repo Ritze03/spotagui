@@ -19,8 +19,11 @@ pub const KEY: &str = "behavior.soloist_api_key";
 pub const QUALITY: &str = "behavior.soloist_audio_quality";
 pub const BITRATE: &str = "behavior.streaming_bitrate";
 
-/// The widest the panel's column gets.
-const COLUMN: f32 = 640.0;
+/// The widest a line of running text gets (the notice, the steps); rows fill the pane.
+const TEXT: f32 = 640.0;
+/// The key row's control (field, Save, Clear), at most this wide, and the gap between them.
+const KEY_CONTROL: f32 = 420.0;
+const KEY_GAP: f32 = 8.0;
 
 /// The quality row that applies to the engine the config names: Soloist's audio quality, or
 /// librespot's bitrate. Without the Soloist rows (no build for this system) it is librespot.
@@ -167,7 +170,6 @@ pub fn show(ui: &mut Ui, view: &Snapshot, palette: &Palette, state: &mut State) 
   let mut commands = Vec::new();
   let settings = &*view.settings;
   ui.vertical(|ui| {
-    ui.set_max_width(ui.available_width().min(COLUMN));
     explanation(ui, palette, settings);
     if !settings.has_soloist {
       ui.add_space(14.0);
@@ -188,11 +190,15 @@ pub fn show(ui: &mut Ui, view: &Snapshot, palette: &Palette, state: &mut State) 
 }
 
 fn quiet(ui: &mut Ui, palette: &Palette, text: &str) {
-  ui.label(
-    RichText::new(text)
-      .font(style::regular(13.0))
-      .color(palette.text_2),
-  );
+  // Running text stays readable: a line wraps at `TEXT` even when the pane is wider.
+  ui.scope(|ui| {
+    ui.set_max_width(ui.available_width().min(TEXT));
+    ui.label(
+      RichText::new(text)
+        .font(style::regular(13.0))
+        .color(palette.text_2),
+    );
+  });
 }
 
 /// Step one: what Soloist is and when it is needed, and the three setup steps: the web GUI's offer text.
@@ -372,9 +378,12 @@ fn key_section(
       }
     },
   );
-  let width = (ui.available_width().min(COLUMN) - 110.0).max(200.0);
+  let width = ui.available_width().min(KEY_CONTROL);
   prefs::row(ui, palette, "Paste the key", "", &[], width, |ui| {
-    // Right to left: Clear, Save, then the field takes the rest.
+    // Right to left: Clear, Save, then the field takes the rest. The row's own room under the
+    // control (a stacked control would otherwise sit 2 points above the hairline).
+    ui.set_min_height(prefs::ROW_MIN);
+    ui.spacing_mut().item_spacing.x = KEY_GAP;
     if prefs::pill_button(ui, palette, "Clear", row.enabled && set, Pill::Quiet).clicked() {
       commands.push(state.clear_key());
     }
