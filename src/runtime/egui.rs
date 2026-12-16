@@ -599,7 +599,11 @@ async fn serve_until_quit(
       }
       Some(read) = mixed_rx.recv() => {
         let mut app = app.lock().await;
-        app.mixed_order_read(read.playlist, read.entries);
+        if read.refused {
+          app.mixed_order_refused(read.playlist);
+        } else {
+          app.mixed_order_read(read.playlist, read.entries);
+        }
         mixed_read::kick(&mut app, &local.matcher(), &mixed_tx);
         publisher.publish(&app, Instant::now());
       }
@@ -646,15 +650,16 @@ async fn serve_until_quit(
             step,
             cap,
           );
-          // A whole-playlist Play of a playlist that may hold local songs starts through the mixed
-          // session (the first entry may be local, and the player would skip it).
+          // A whole-playlist Play of a playlist the engine knows holds local songs starts through
+          // the mixed session (the first entry may be local, and the player would skip it). Any
+          // other playlist starts plainly at once (no wait for an order): the tick adopts the
+          // session when the order has been read.
           match &action {
             Action::SetShuffle(on) => shuffle_hint = Some((*on, Instant::now())),
             Action::PlayContext { uri, offset: None }
               if uri.starts_with("spotify:playlist:")
                 && app.spotify_connected
-                && app.mixed_library_ready()
-                && !app.mixed_known_without_local(uri) =>
+                && app.mixed_known_with_local(uri) =>
             {
               let shuffle = shuffle_hint
                 .filter(|(_, at)| at.elapsed() < Duration::from_secs(2))

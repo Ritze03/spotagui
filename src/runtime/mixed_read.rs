@@ -16,6 +16,8 @@ pub struct Read {
   pub playlist: String,
   /// `None` when the playlist could not be read.
   pub entries: Option<Vec<Entry>>,
+  /// The service refused the read for good (403, 404): not asked again until an edit.
+  pub refused: bool,
 }
 
 /// Every uri of a playlist as the playlist holds it, each local one resolved to its file (or
@@ -43,11 +45,15 @@ pub fn kick(app: &mut App, matcher: &Matcher, tx: &UnboundedSender<Read>) {
   let matcher = matcher.clone();
   let tx = tx.clone();
   tokio::spawn(async move {
-    let entries = super::read_uris(&playlist)
-      .await
-      .ok()
-      .map(|uris| resolve(&matcher, uris));
-    let _ = tx.send(Read { playlist, entries });
+    let read = super::read_uris(&playlist).await;
+    // `Skip` is the funnel's answer for a playlist that is closed to us (403/404).
+    let refused = matches!(read, Err(super::Outcome::Skip));
+    let entries = read.ok().map(|uris| resolve(&matcher, uris));
+    let _ = tx.send(Read {
+      playlist,
+      entries,
+      refused,
+    });
   });
 }
 

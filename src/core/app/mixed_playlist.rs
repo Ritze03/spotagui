@@ -20,6 +20,9 @@ const START_PATIENCE: Duration = Duration::from_secs(10);
 const FILE_PATIENCE: Duration = Duration::from_secs(6);
 /// How long a window start waits for the playlist's order before it falls back to a plain start.
 const READ_PATIENCE: Duration = Duration::from_millis(2_500);
+/// How long a read may stay unanswered before it counts as lost (its task died): a later read is
+/// then asked for again instead of waiting for ever behind `reading`.
+const READ_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long after an edit of the playlist its order is read again.
 const REFRESH_DELAY: Duration = Duration::from_millis(2_500);
 /// How many playlists' orders are kept.
@@ -93,6 +96,9 @@ enum Phase {
     /// The Spotify song that was playing when the file was started (to tell, at the end, whether
     /// the player moved on by itself).
     from_uri: Option<String>,
+    /// How many failed local starts had been reported when this file was asked for: a higher
+    /// count means this start (or one after it) was refused or could not decode.
+    failures: u64,
   },
 }
 
@@ -151,6 +157,9 @@ struct Orders {
   at: Instant,
   /// A read that failed: no entries, remembered for [`FAILURE_MEMORY`] only.
   failed: bool,
+  /// A read the service refused for good (403/404): remembered until the library changes or the
+  /// playlist is edited, never retried on a timer.
+  refused: bool,
 }
 
 impl Orders {
@@ -162,6 +171,7 @@ impl Orders {
       has_local,
       at: Instant::now(),
       failed: false,
+      refused: false,
     }
   }
 
@@ -172,9 +182,17 @@ impl Orders {
     }
   }
 
-  /// A failure is forgotten after a while; a read order stays until it is replaced.
+  fn refused(playlist: String) -> Self {
+    Self {
+      refused: true,
+      ..Self::failed(playlist)
+    }
+  }
+
+  /// A failure is forgotten after a while (a refusal is not); a read order stays until it is
+  /// replaced.
   fn usable(&self) -> bool {
-    !self.failed || self.at.elapsed() < FAILURE_MEMORY
+    !self.failed || self.refused || self.at.elapsed() < FAILURE_MEMORY
   }
 }
 
@@ -299,6 +317,19 @@ pub(super) struct MixedState {
   want_read: Option<String>,
   /// The playlist being read.
   reading: Option<String>,
+  /// When that read was asked for, and how many edits had been noted by then: a read that
+  /// finishes after a later edit of its playlist is stale and dropped.
+  reading_since: Option<Instant>,
+  reading_edits: u64,
+  /// The last edit's number per playlist (`edit_count` at the time).
+  edited: std::collections::HashMap<String, u64>,
+  edit_count: u64,
+  /// The page's own `decoded_repeat`, kept while a file of the session plays with the session's
+  /// repeat laid over it, and put back when the file is gone.
+  saved_decoded_repeat: Option<RepeatMode>,
+  /// How many local starts failed (refused before the sink was claimed, or not decodable): the
+  /// signal that tells a waiting file start it will never play.
+  local_failures: u64,
   pending: Option<Pending>,
   /// A playlist was edited: its order is read again once the service has taken the edit in.
   refresh_after: Option<(String, Instant)>,
@@ -347,6 +378,12 @@ impl Default for MixedState {
       session: None,
       want_read: None,
       reading: None,
+      reading_since: None,
+      reading_edits: 0,
+      edited: std::collections::HashMap::new(),
+      edit_count: 0,
+      saved_decoded_repeat: None,
+      local_failures: 0,
       pending: None,
       refresh_after: None,
       own_dispatch: false,
@@ -380,6 +417,8 @@ pub(super) struct Observation {
   pub(super) local: Option<LocalObservation>,
   /// The decoded repeat mode (what the bar shows while a file plays).
   pub(super) decoded_repeat: Repeat,
+  /// How many local starts have failed so far (`App::local_start_failures`).
+  pub(super) local_failures: u64,
   /// Soloist's reported song and the polled one agree (or there is no Soloist report).
   pub(super) agree: bool,
   /// The position came from Soloist's own anchor, not the tick's clock.
@@ -472,17 +511,8 @@ impl App {
       self.mixed.pending = None;
       self.mixed.want_read = None;
       self.mixed.refresh_after = None;
-      // A file the session was playing is stopped with it: left alone, its latched session
-      // would never advance and nobody would end it.
-      let on_file = self
-        .mixed
-        .session
-        .as_ref()
-        .is_some_and(|s| matches!(s.phase, Phase::Local { .. }));
+      // A file the session was playing is stopped with it (`mixed_end` releases the sink).
       self.mixed_end("no local library");
-      if on_file {
-        self.mixed_drop_local();
-      }
     }
     if let Some(session) = self.mixed.session.as_ref() {
       if ready && session.shown.is_none() {
@@ -498,6 +528,12 @@ impl App {
   pub fn mixed_playlist_edited(&mut self, playlist: &str) {
     self.mixed.forget(playlist);
     if self.mixed.library_ready {
+      // A read that started before this edit may still be on its way: its answer is stale.
+      self.mixed.edit_count += 1;
+      self
+        .mixed
+        .edited
+        .insert(playlist.to_owned(), self.mixed.edit_count);
       self.mixed.refresh_after = Some((playlist.to_owned(), Instant::now() + REFRESH_DELAY));
     }
   }
@@ -505,20 +541,69 @@ impl App {
   /// The playlist the runtime should read the order of now, once.
   #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
   pub fn mixed_take_read(&mut self) -> Option<String> {
-    if self.mixed.reading.is_some() {
+    if self.mixed_reading() {
       return None;
     }
     let playlist = self.mixed.want_read.take()?;
     self.mixed.reading = Some(playlist.clone());
+    self.mixed.reading_since = Some(Instant::now());
+    self.mixed.reading_edits = self.mixed.edit_count;
     log::info!("[mixed] order requested");
     Some(playlist)
   }
 
-  /// The runtime read `playlist` and resolved its local entries (`None`: it could not be read).
+  /// Whether a read is on its way. One that never reports (its task died) stops counting after
+  /// [`READ_TIMEOUT`], so it cannot hold every later read back.
+  fn mixed_reading(&self) -> bool {
+    self.mixed.reading.is_some()
+      && self
+        .mixed
+        .reading_since
+        .is_none_or(|at| at.elapsed() < READ_TIMEOUT)
+  }
+
+  fn mixed_read_done(&mut self, playlist: &str) {
+    if self.mixed.reading.as_deref() == Some(playlist) {
+      self.mixed.reading = None;
+      self.mixed.reading_since = None;
+    }
+  }
+
+  /// The service refused the read of `playlist` for good (403 or 404): remembered until the
+  /// library changes or the playlist is edited, not asked again on a timer.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn mixed_order_refused(&mut self, playlist: String) {
+    self.mixed_read_done(&playlist);
+    log::info!("[mixed] order refused for good, not asked again until an edit");
+    self.mixed.keep(Orders::refused(playlist.clone()));
+    if let Some(pending) = self.mixed.pending.take_if(|p| p.play.playlist == playlist) {
+      self.mixed_plain_start(&pending.play);
+    }
+  }
+
+  /// The runtime read `playlist` and resolved its local entries (`None`: it could not be read,
+  /// asked again after [`FAILURE_MEMORY`]).
   #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
   pub fn mixed_order_read(&mut self, playlist: String, entries: Option<Vec<Entry>>) {
-    if self.mixed.reading.as_deref() == Some(playlist.as_str()) {
-      self.mixed.reading = None;
+    self.mixed_read_done(&playlist);
+    // An edit after the read began: what it saw is out of date (the edit also forgot the order).
+    if entries.is_some()
+      && self
+        .mixed
+        .edited
+        .get(&playlist)
+        .is_some_and(|&edit| edit > self.mixed.reading_edits)
+    {
+      log::info!("[mixed] order read dropped: the playlist was edited meanwhile");
+      if self
+        .mixed
+        .pending
+        .as_ref()
+        .is_some_and(|p| p.play.playlist == playlist)
+      {
+        self.mixed.want_read = Some(playlist);
+      }
+      return;
     }
     let Some(entries) = entries else {
       log::info!("[mixed] order not read, falling back to a plain start where one waits");
@@ -614,6 +699,22 @@ impl App {
   /// `refresh`: read the order again behind the start when it came from the window's page or from
   /// a kept order that may be out of date (never delaying the start).
   fn mixed_play_inner(&mut self, play: MixedPlay, refresh: bool) {
+    if !self.mixed_active() {
+      // No library to match against, or the engine is not Soloist: nothing waits and nothing is
+      // read. A click on a local row has nothing to play it with.
+      self.mixed.pending = None;
+      if let Target::Entry { file: Some(_), .. } = &play.target {
+        let message = if self.mixed.library_ready {
+          "Local songs in a playlist play with Soloist only"
+        } else {
+          "Local songs in a playlist are off (Preferences, Local files)"
+        };
+        self.set_status_message(message.to_owned(), 4);
+        return;
+      }
+      self.mixed_plain_start(&play);
+      return;
+    }
     let mut stale = false;
     let order: Option<Arc<Vec<Entry>>> = match (&play.order, play.shown.is_some()) {
       (Some(order), shown) => {
@@ -632,7 +733,7 @@ impl App {
         Arc::clone(&c.entries)
       }),
     };
-    if refresh && stale && self.mixed.library_ready && self.mixed.reading.is_none() {
+    if refresh && stale && self.mixed.library_ready && !self.mixed_reading() {
       self.mixed.want_read = Some(play.playlist.clone());
     }
     let Some(order) = order else {
@@ -669,7 +770,8 @@ impl App {
       self.mixed_plain_start(&play);
       return;
     };
-    self.mixed_end("a new start");
+    // The queued files stay: the session that starts now carries them to its next boundary.
+    self.mixed_finish("a new start", true, true);
     // The window's start is the user's own: it drops a pending context switch like any start.
     self.cancel_context_switch();
     let shuffle = play.shuffle.unwrap_or_else(|| self.mixed_shuffle_now());
@@ -770,24 +872,87 @@ impl App {
     self.mixed.session.as_ref().map(|s| s.playlist.as_str())
   }
 
-  /// Whether the runtime has a local library (the window asks before it waits for a read).
+  /// Whether mixed playlists can run at all: a local library exists and Soloist is the engine.
+  /// With either missing every hook is a no-op, nothing is read and no start waits.
   #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
   pub fn mixed_library_ready(&self) -> bool {
-    self.mixed.library_ready
+    self.mixed_active()
   }
 
-  /// The order of `playlist` when it is already known (a start then needs no read).
+  /// Whether the engine already knows `playlist` holds a playable local song: only then does a
+  /// whole-playlist Play go through the session (its first entry may be a file the player would
+  /// skip). A playlist whose order is unknown starts plainly at once and the tick adopts the
+  /// session when the order arrives; the cost is that a *first* entry that is a local song is
+  /// then skipped (the player starts at the first Spotify song).
   #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn mixed_known_with_local(&self, playlist: &str) -> bool {
+    self.mixed_active() && self.mixed.cached(playlist).is_some_and(|c| c.has_local)
+  }
+
+  /// The order of `playlist` is known and holds no local song (a start needs no session).
+  #[allow(dead_code)]
   pub fn mixed_known_without_local(&self, playlist: &str) -> bool {
     self.mixed.cached(playlist).is_some_and(|c| !c.has_local)
   }
 
+  fn mixed_active(&self) -> bool {
+    self.mixed.library_ready && self.mixed_engine_selected()
+  }
+
+  /// Soloist is the engine the settings name and it runs. Stable while a file plays (unlike
+  /// `soloist_is_target`, which needs the Spotify side to own the sound).
+  fn mixed_engine_selected(&self) -> bool {
+    #[cfg(test)]
+    if self.mixed.soloist_for_test {
+      return true;
+    }
+    #[cfg(feature = "soloist")]
+    {
+      self.soloist_link.is_some() && self.soloist_engine_selected()
+    }
+    #[cfg(not(feature = "soloist"))]
+    {
+      false
+    }
+  }
+
+  /// The session ends. Every end releases a file that holds the sink (the session's own file,
+  /// playing, latched or finished), so no caller can leave silence behind by forgetting to; what
+  /// plays next is the caller's decision (see the callers).
   fn mixed_end(&mut self, why: &str) {
+    self.mixed_finish(why, true, false);
+  }
+
+  /// `release_sink`: take the decoded session of the file down. False only where the file's
+  /// session is already gone and the claim is meant to stay (a user's stop). `keep_queue`: a new
+  /// session follows at once, so queued files wait for it instead of being dropped.
+  fn mixed_finish(&mut self, why: &str, release_sink: bool, keep_queue: bool) {
     self.mixed_carry_at_end();
-    if self.mixed.session.take().is_some() {
-      log::info!("[mixed] session ended: {why}");
+    let Some(session) = self.mixed.session.take() else {
+      return;
+    };
+    log::info!("[mixed] session ended: {why}");
+    if release_sink && matches!(session.phase, Phase::Local { .. }) {
+      self.mixed_drop_local();
+    }
+    self.mixed_restore_decoded_repeat();
+    if !keep_queue {
       self.mixed_drop_orphan_files();
     }
+  }
+
+  /// The Local files page's own repeat mode, put back when no file of the session plays.
+  fn mixed_restore_decoded_repeat(&mut self) {
+    if let Some(mode) = self.mixed.saved_decoded_repeat.take() {
+      self.decoded_repeat = mode;
+    }
+  }
+
+  /// A local start failed (refused before the sink was claimed, or not decodable): a file of the
+  /// session that waits for it stops waiting.
+  #[cfg_attr(not(feature = "local-files"), allow(dead_code))]
+  pub(crate) fn mixed_note_local_start_failed(&mut self) {
+    self.mixed.local_failures += 1;
   }
 
   /// Takes the first entry of the own queue out (a file the session starts) and tells the Queue
@@ -805,6 +970,7 @@ impl App {
     uri
   }
 
+  /// Soloist's own player is the Spotify side that plays now (a Spotify device of ours).
   fn mixed_soloist_plays(&self) -> bool {
     #[cfg(test)]
     if self.mixed.soloist_for_test {
@@ -814,12 +980,15 @@ impl App {
   }
 
   /// Queued files the session would have started are left at the front of the own queue when it
-  /// ends. Under Soloist nothing else starts them, and Spotify songs queued behind them would
-  /// wait for ever (the hand-over stops at the first non-Spotify entry), so they are dropped, with
-  /// a plain message. Why dropped and not played at the next boundary: without a session nothing
+  /// ends for good. Under Soloist they can no longer play: only a session starts a file (at a
+  /// boundary), `queue_track` accepts a file only while one runs, and Spotify songs queued
+  /// behind a file would wait for ever (the hand-over stops at the first non-Spotify entry). So
+  /// they are dropped, with a plain message. They are kept when the session ends into a new one
+  /// (`mixed_finish` with `keep_queue`), and under any other engine (the own queue plays files
+  /// itself there). Why dropped and not played at the next boundary: without a session nothing
   /// watches boundaries, and a second watcher for one queued file is not worth building.
   fn mixed_drop_orphan_files(&mut self) {
-    if !self.mixed_soloist_plays() {
+    if !self.mixed_engine_selected() {
       return;
     }
     let before = self.native_queue.len();
@@ -921,7 +1090,17 @@ impl App {
         }
       }
     }
-    if self.mixed.session.is_none() && !self.mixed.library_ready {
+    if !self.mixed_active() {
+      // No library, or the engine is not (or no longer) Soloist: nothing waits, nothing is read,
+      // and a session that outlived the engine ends here (its file, if one plays, is released).
+      if let Some(pending) = self.mixed.pending.take() {
+        self.mixed_plain_start(&pending.play);
+      }
+      self.mixed.want_read = None;
+      self.mixed.refresh_after = None;
+      if self.mixed.session.is_some() {
+        self.mixed_end("Soloist is not the engine");
+      }
       self.mixed_note_preview();
       return;
     }
@@ -1049,7 +1228,7 @@ impl App {
     let snapshot = crate::infra::media_metadata::raw_playback_snapshot(self);
     let owner = self.playback_owner();
     let spotify_side = matches!(owner, PlaybackOwner::Spotify | PlaybackOwner::NativeSpotify);
-    let ours = spotify_side && self.mixed_engine_is_ours();
+    let ours = spotify_side && self.mixed_soloist_plays();
     let (polled, context, playing, shuffle, repeat, duration, progress) = match snapshot.as_ref() {
       Some(s) if ours => (
         s.item_uri.clone(),
@@ -1087,22 +1266,10 @@ impl App {
       lead_ms: LEAD_MS + self.user_config.behavior.tick_rate_milliseconds,
       local: self.mixed_local_observation(),
       decoded_repeat: repeat_of_mode(self.decoded_repeat),
+      local_failures: self.mixed.local_failures,
       agree: consistent,
       position_live: live_position.is_some(),
     }
-  }
-
-  /// Whether the Spotify side that plays is spotagui's own (Soloist, or the native player), not
-  /// another device.
-  fn mixed_engine_is_ours(&self) -> bool {
-    if self.soloist_is_target() {
-      return true;
-    }
-    #[cfg(feature = "streaming")]
-    if self.is_native_streaming_active_for_playback() {
-      return true;
-    }
-    false
   }
 
   #[cfg(feature = "local-files")]
@@ -1138,6 +1305,7 @@ impl App {
       std::sync::Arc::clone(&local.player).stop_detached_holding(local);
     }
     self.release_decoded_sink_claim();
+    self.mixed_restore_decoded_repeat();
   }
 
   /// The decisions of one tick.
@@ -1168,7 +1336,7 @@ impl App {
     if !context.starts_with("spotify:playlist:") || !uri.starts_with("spotify:") {
       return;
     }
-    if self.mixed.reading.is_some()
+    if self.mixed_reading()
       || self.mixed.want_read.is_some()
       || self.mixed.pending.is_some()
       || self.mixed.refresh_after.is_some()
@@ -1450,7 +1618,14 @@ impl App {
       (None, Some(at)) => match session.order.get(at).and_then(|e| e.file.clone()) {
         Some(file) => file,
         None => {
+          // After a file the player holds nothing: the playlist goes on at once. At a boundary
+          // the Spotify song still plays and stays.
+          let on_file = matches!(session.phase, Phase::Local { .. });
+          let playlist = session.playlist.clone();
           self.mixed_end("a local entry has no file");
+          if on_file {
+            self.start_playback_context(playlist, None);
+          }
           return;
         }
       },
@@ -1467,6 +1642,7 @@ impl App {
       since: Instant::now(),
       confirmed: false,
       from_uri,
+      failures: self.mixed.local_failures,
     };
     session.expect = None;
     // A change told to the player before the file is its own: nothing waits for an echo now.
@@ -1475,6 +1651,10 @@ impl App {
     log::info!("[mixed] local start ({why})");
     // The file's own end is ours to judge: latch the old session while the new one decodes.
     self.mixed_latch_local();
+    // The session's repeat is laid over the Local files page's own while a file plays.
+    if self.mixed.saved_decoded_repeat.is_none() {
+      self.mixed.saved_decoded_repeat = Some(self.decoded_repeat);
+    }
     self.decoded_repeat = mode_of_repeat(repeat);
     self.mixed_dispatch_own(IoEvent::StartPlayback(None, Some(vec![file]), Some(0)));
   }
@@ -1619,12 +1799,6 @@ impl App {
     if self.mixed_soloist_send_shuffle(on) {
       return;
     }
-    #[cfg(feature = "streaming")]
-    if self.is_native_streaming_active_for_playback() && self.streaming_player.is_some() {
-      self.set_native_recovery_shuffle(on);
-      self.dispatch(IoEvent::ToggleNativeShuffleSession(on));
-      return;
-    }
     self.dispatch(IoEvent::Shuffle(on));
   }
 
@@ -1718,6 +1892,8 @@ impl App {
       file,
       since,
       confirmed,
+      from_uri,
+      failures,
       ..
     } = session.phase.clone()
     else {
@@ -1725,7 +1901,13 @@ impl App {
     };
     let mut seen = confirmed;
     let mut ended = false;
-    match obs.local.as_ref() {
+    // A start that was refused or could not decode reports it: no waiting out the patience.
+    let refused = !confirmed && obs.local_failures > failures;
+    if refused {
+      log::info!("[mixed] a local start failed (reported): moving on");
+      ended = true;
+    }
+    match obs.local.as_ref().filter(|_| !refused) {
       Some(local) => {
         if !local.advancing && local.file.as_deref() == Some(file.as_str()) {
           seen = true;
@@ -1738,12 +1920,14 @@ impl App {
         }
       }
       None => {
-        if seen {
-          // The session was taken down by someone else (a lost device, a user's stop).
-          self.mixed_end("the local session is gone");
+        if refused {
+          // Reported above.
+        } else if seen {
+          // The session was taken down by someone else (a lost device, a user's stop): the
+          // sink's claim stays, so no media key resumes the Spotify player under it.
+          self.mixed_finish("the local session is gone", false, false);
           return;
-        }
-        if now.duration_since(since) > FILE_PATIENCE {
+        } else if now.duration_since(since) > FILE_PATIENCE {
           log::info!("[mixed] a local start failed: moving on");
           ended = true;
         }
@@ -1758,9 +1942,52 @@ impl App {
     }
     if ended {
       let repeat = obs.decoded_repeat;
+      if !seen && self.mixed_spotify_plays_on(obs, from_uri) {
+        return;
+      }
       self.mixed_latch_local();
       self.mixed_continue_after_local(entry, false, repeat);
     }
+  }
+
+  /// A file that never started (refused, or it did not show in time) while the Spotify player
+  /// still plays the playlist (a refused start leaves it untouched): the session goes back to
+  /// watching it, and the song that plays is never started again. The player steps over the
+  /// file by itself; the entries after it are judged as at any track change. Returns whether the
+  /// session went back (false: nothing plays, the caller continues with the next entry).
+  fn mixed_spotify_plays_on(&mut self, obs: &Observation, from_uri: Option<String>) -> bool {
+    let Some(session) = self.mixed.session.as_mut() else {
+      return false;
+    };
+    let playing_here = obs.ours
+      && obs.playing
+      && obs.uri.is_some()
+      && obs.context.as_deref() == Some(session.playlist.as_str());
+    if !playing_here {
+      return false;
+    }
+    let same = obs.uri == from_uri;
+    log::info!(
+      "[mixed] the file did not start: the playlist plays on, {}",
+      if same {
+        "the same song"
+      } else {
+        "a later song, judged as a track change"
+      }
+    );
+    session.phase = Phase::Spotify;
+    session.expect = None;
+    // The song before the file is the one the next change is judged against: if the player is
+    // still on it nothing changed; if it moved on, the next tick sees a natural change.
+    session.last_uri = from_uri;
+    session.last_remaining = if same { obs.remaining_ms } else { Some(0) };
+    if same {
+      session.acted_seq = Some(session.seq);
+    }
+    session.queued_uri = None;
+    session.on_queued = false;
+    self.mixed_drop_local();
+    true
   }
 
   /// What follows a local song, at its end or when Next is pressed.
@@ -1775,7 +2002,12 @@ impl App {
         Some(uri) if uri.starts_with("spotify:track:") => {
           self.mixed_play_queue_head(uri.to_owned())
         }
-        _ => self.mixed_end("another source is queued"),
+        _ => {
+          // Another source is queued: the session is over and the queue goes on with it (the
+          // file is released by the end, so nothing is left holding the sink).
+          self.mixed_end("another source is queued");
+          self.dispatch(IoEvent::AdvanceNativeQueue);
+        }
       }
       return;
     }
@@ -1811,8 +2043,10 @@ impl App {
       Step::Same => {
         if let Some(entry) = entry {
           self.mixed_start_local(Some(entry), None, "repeat one");
-        } else {
-          self.mixed_end("a queued file ended under repeat one");
+        } else if let Phase::Local { file, .. } = &session.phase {
+          // A queued file under repeat one plays again, as a queued Spotify song does.
+          let file = file.clone();
+          self.mixed_start_local(None, Some(file), "repeat one");
         }
       }
       Step::End => {
@@ -1820,7 +2054,6 @@ impl App {
           // A press at the last entry changes nothing.
           return;
         }
-        self.mixed_drop_local();
         self.mixed_end("the playlist is over");
       }
     }
@@ -2114,6 +2347,12 @@ impl App {
     self.mixed_resume_shuffled();
   }
 
+  /// A test of another module says Soloist is the engine.
+  #[cfg(test)]
+  pub(crate) fn mixed_soloist_for_test(&mut self) {
+    self.mixed.soloist_for_test = true;
+  }
+
   /// A hook for `start_queue_head`: the corrective start is spotagui's own.
   pub(super) fn mixed_enter_own(&mut self) -> bool {
     std::mem::replace(&mut self.mixed.own_dispatch, true)
@@ -2161,6 +2400,8 @@ mod tests {
     let (mut app, rx) = session_free_app();
     app.spotify_connected = true;
     app.enable_queue_delegation();
+    // The engine is Soloist: the session exists with no other.
+    app.mixed.soloist_for_test = true;
     app.mixed_set_library(true);
     (app, rx)
   }
@@ -3353,6 +3594,8 @@ mod tests {
   #[test]
   fn a_queued_file_stays_when_the_session_ends_under_another_engine() {
     let (mut app, _rx) = adopted(two_in_a_row(), "r1");
+    // The engine changed to librespot meanwhile: the own queue plays files itself there.
+    app.mixed.soloist_for_test = false;
     app.native_queue.push(queued_track(&file("q"), "q"));
     app.dispatch(IoEvent::StartPlayback(
       Some("spotify:playlist:other".into()),
@@ -4121,5 +4364,288 @@ mod tests {
       app.mixed_upcoming(&track_uris(&["r6"])).unwrap(),
       [MixedNext::Spotify(0)]
     );
+  }
+
+  // ---- row 125: playback review fixes ----
+
+  fn first_of(order: Option<Vec<Entry>>) -> MixedPlay {
+    MixedPlay {
+      playlist: LIST.to_owned(),
+      order,
+      shown: None,
+      shuffle: Some(false),
+      target: Target::First,
+    }
+  }
+
+  /// A session of two_in_a_row() with the file r3 started at the boundary of r2.
+  fn on_file_r3() -> (App, Receiver<IoEvent>) {
+    let (mut app, rx) = adopted(two_in_a_row(), "r2");
+    at(&mut app, spotify_obs("r2", 300));
+    assert!(is_file_start(&drain(&rx)[0], "r3"));
+    (app, rx)
+  }
+
+  #[test]
+  fn a_playlist_whose_order_is_unknown_is_not_known_to_hold_local_songs_and_adoption_starts_nothing(
+  ) {
+    let (mut app, rx) = mixed_app();
+    // The runtime starts such a playlist plainly (it waits only for a known one).
+    assert!(!app.mixed_known_with_local(LIST));
+    // It plays; the tick asks for the order, the answer adopts the session, and nothing is sent.
+    at(&mut app, spotify_obs("r1", 120_000));
+    assert_eq!(app.mixed_take_read().as_deref(), Some(LIST));
+    app.mixed_order_read(LIST.to_owned(), Some(two_in_a_row()));
+    at(&mut app, spotify_obs("r1", 119_000));
+    assert_eq!(app.mixed_context(), Some(LIST));
+    assert!(
+      drain(&rx).is_empty(),
+      "the song that plays is not started again"
+    );
+    assert!(app.mixed_known_with_local(LIST));
+    // A playlist read with no local song is known not to need the wait.
+    app.mixed_order_read("spotify:playlist:plain".to_owned(), Some(vec![sp("a")]));
+    assert!(!app.mixed_known_with_local("spotify:playlist:plain"));
+  }
+
+  #[test]
+  fn nothing_waits_or_is_read_when_soloist_is_not_the_engine() {
+    let (mut app, rx) = mixed_app();
+    app.mixed.soloist_for_test = false;
+    assert!(!app.mixed_library_ready());
+    assert!(!app.mixed_known_with_local(LIST));
+    app.mixed_play(first_of(None));
+    assert!(app.mixed.pending.is_none(), "no start waits");
+    assert_eq!(app.mixed_take_read(), None, "no order is read");
+    assert!(matches!(
+      drain(&rx)[0],
+      IoEvent::StartPlayback(Some(ref context), None, None) if context == LIST
+    ));
+    // The tick adopts nothing and asks for nothing.
+    app.mixed_tick();
+    assert_eq!(app.mixed_take_read(), None);
+    assert_eq!(app.mixed_context(), None);
+    // A click on a local row has nothing to play it with: it says so and starts nothing.
+    app.mixed_play(MixedPlay {
+      order: Some(two_in_a_row()),
+      target: Target::Entry {
+        uri: "spotify:local:r3".to_owned(),
+        position: Some(2),
+        file: Some(file("r3")),
+      },
+      ..first_of(None)
+    });
+    assert!(drain(&rx).is_empty());
+    assert!(app.status_message().is_some_and(|m| m.contains("Soloist")));
+  }
+
+  #[test]
+  fn a_session_ends_cleanly_when_the_engine_stops_being_soloist() {
+    let (mut app, _rx) = on_file_r3();
+    app.claim_decoded_sink(Source::Local);
+    app.mixed.soloist_for_test = false;
+    app.mixed_tick();
+    assert_eq!(app.mixed_context(), None);
+    assert!(!app.decoded_sink_claimed(), "the file is released");
+    assert_eq!(app.mixed_take_read(), None);
+  }
+
+  #[test]
+  fn ending_the_session_during_a_file_releases_the_sink() {
+    let (mut app, _rx) = on_file_r3();
+    app.claim_decoded_sink(Source::Local);
+    app.mixed_set_library(false);
+    assert_eq!(app.mixed_context(), None);
+    assert!(!app.decoded_sink_claimed());
+    // Any other end does the same: another start, here.
+    let (mut app, _rx) = on_file_r3();
+    app.claim_decoded_sink(Source::Local);
+    app.dispatch(IoEvent::StartPlayback(
+      Some("spotify:playlist:other".into()),
+      None,
+      None,
+    ));
+    assert_eq!(app.mixed_context(), None);
+    assert!(!app.decoded_sink_claimed());
+  }
+
+  #[test]
+  fn another_source_in_the_queue_after_a_file_ends_the_session_and_the_queue_goes_on() {
+    let (mut app, rx) = on_file_r3();
+    app.claim_decoded_sink(Source::Local);
+    app
+      .native_queue
+      .push(queued_track("spotify:episode:e", "e"));
+    at(&mut app, file_obs("r3", false, false));
+    at(&mut app, file_obs("r3", false, true));
+    assert_eq!(app.mixed_context(), None);
+    assert!(!app.decoded_sink_claimed());
+    assert!(drain(&rx)
+      .iter()
+      .any(|event| matches!(event, IoEvent::AdvanceNativeQueue)));
+  }
+
+  #[test]
+  fn a_queued_file_under_repeat_one_plays_again_and_the_session_stays() {
+    let (mut app, rx) = adopted(two_in_a_row(), "r1");
+    app.native_queue.push(queued_track(&file("q"), "q"));
+    at(&mut app, spotify_obs("r1", 300));
+    assert!(is_file_start(&drain(&rx)[0], "q"));
+    at(&mut app, file_obs("q", false, false));
+    let mut ended = file_obs("q", false, true);
+    ended.decoded_repeat = Repeat::One;
+    at(&mut app, ended);
+    let events = drain(&rx);
+    assert_eq!(events.len(), 1);
+    assert!(is_file_start(&events[0], "q"));
+    assert_eq!(app.mixed_context(), Some(LIST));
+  }
+
+  #[test]
+  fn a_refused_start_file_does_not_make_the_playlist_restart_a_song_that_plays() {
+    let (mut app, rx) = on_file_r3();
+    // The start was refused at once: the player was never paused and plays r2's last moment.
+    let mut refused = spotify_obs("r2", 100);
+    refused.local_failures = 1;
+    at(&mut app, refused);
+    assert!(drain(&rx).is_empty(), "no restart, no waiting 6 s");
+    // The player steps on to r5 by itself: the entries after the refused file are judged as at
+    // any change (r4 is due and starts), nothing replays r2.
+    at(&mut app, spotify_obs("r5", 100_000));
+    let events = drain(&rx);
+    assert_eq!(events.len(), 1);
+    assert!(is_file_start(&events[0], "r4"));
+  }
+
+  #[test]
+  fn a_start_file_that_failed_after_the_claim_goes_on_with_the_next_entry_at_once() {
+    let (mut app, rx) = on_file_r3();
+    // Nothing of ours plays (the Spotify side was parked for the file): the report is enough.
+    let mut failed = Observation::default();
+    failed.local_failures = 1;
+    at(&mut app, failed);
+    assert!(is_file_start(&drain(&rx)[0], "r4"));
+  }
+
+  #[test]
+  fn a_refused_read_is_remembered_until_an_edit_or_a_library_change() {
+    let (mut app, rx) = mixed_app();
+    app.mixed_play(first_of(None));
+    assert_eq!(app.mixed_take_read().as_deref(), Some(LIST));
+    app.mixed_order_refused(LIST.to_owned());
+    assert!(matches!(
+      drain(&rx)[0],
+      IoEvent::StartPlayback(Some(_), None, None)
+    ));
+    // Long after the failure memory, nothing is read again.
+    if let Some(orders) = app.mixed.cache.iter_mut().find(|o| o.playlist == LIST) {
+      orders.at = Instant::now()
+        .checked_sub(FAILURE_MEMORY * 4)
+        .expect("a clock far enough in");
+    }
+    at(&mut app, spotify_obs("r1", 100_000));
+    assert_eq!(app.mixed_take_read(), None);
+    // An edit lifts it.
+    app.mixed_playlist_edited(LIST);
+    // (The edit's own delayed re-read is for a running session; the tick clears it when due.)
+    app.mixed.refresh_after = None;
+    at(&mut app, spotify_obs("r1", 100_000));
+    assert_eq!(app.mixed_take_read().as_deref(), Some(LIST));
+    // So does a library change.
+    app.mixed_order_refused(LIST.to_owned());
+    app.mixed_set_library(true);
+    at(&mut app, spotify_obs("r1", 100_000));
+    assert_eq!(app.mixed_take_read().as_deref(), Some(LIST));
+  }
+
+  #[test]
+  fn any_other_failed_read_is_asked_again_after_the_failure_memory() {
+    let (mut app, _rx) = mixed_app();
+    at(&mut app, spotify_obs("r1", 100_000));
+    assert_eq!(app.mixed_take_read().as_deref(), Some(LIST));
+    app.mixed_order_read(LIST.to_owned(), None);
+    if let Some(orders) = app.mixed.cache.iter_mut().find(|o| o.playlist == LIST) {
+      orders.at = Instant::now()
+        .checked_sub(FAILURE_MEMORY * 2)
+        .expect("a clock far enough in");
+    }
+    at(&mut app, spotify_obs("r1", 100_000));
+    assert_eq!(app.mixed_take_read().as_deref(), Some(LIST));
+  }
+
+  #[test]
+  fn a_read_that_began_before_an_edit_does_not_overwrite_what_the_edit_taught() {
+    let (mut app, rx) = mixed_app();
+    app.mixed_play(first_of(None));
+    assert_eq!(app.mixed_take_read().as_deref(), Some(LIST));
+    app.mixed_playlist_edited(LIST);
+    // The old list arrives: it is dropped, the waiting start asks again.
+    app.mixed_order_read(LIST.to_owned(), Some(vec![sp("a"), lo("x")]));
+    assert!(app.mixed.cached(LIST).is_none());
+    assert!(
+      drain(&rx).is_empty(),
+      "the start still waits for a fresh order"
+    );
+    assert_eq!(app.mixed_take_read().as_deref(), Some(LIST));
+    app.mixed_order_read(LIST.to_owned(), Some(vec![sp("a"), sp("b")]));
+    assert!(app.mixed.cached(LIST).is_some());
+    assert!(matches!(
+      drain(&rx)[0],
+      IoEvent::StartPlayback(Some(_), None, None)
+    ));
+  }
+
+  #[test]
+  fn a_read_that_never_reports_stops_holding_later_reads_back() {
+    let (mut app, _rx) = mixed_app();
+    app.mixed.want_read = Some(LIST.to_owned());
+    assert_eq!(app.mixed_take_read().as_deref(), Some(LIST));
+    app.mixed.want_read = Some("spotify:playlist:other".to_owned());
+    assert_eq!(app.mixed_take_read(), None, "one read at a time");
+    app.mixed.reading_since = Instant::now().checked_sub(READ_TIMEOUT * 2);
+    assert_eq!(
+      app.mixed_take_read().as_deref(),
+      Some("spotify:playlist:other")
+    );
+  }
+
+  #[test]
+  fn a_session_lays_its_repeat_over_the_local_files_pages_and_gives_it_back() {
+    let (mut app, _rx) = adopted(two_in_a_row(), "r2");
+    app.decoded_repeat = RepeatMode::Context;
+    at(&mut app, spotify_obs("r2", 300));
+    assert_eq!(
+      app.decoded_repeat,
+      RepeatMode::Off,
+      "the session's repeat while the file plays"
+    );
+    // The playlist goes on with Spotify: the page's mode is back.
+    at(&mut app, file_obs("r3", false, false));
+    at(&mut app, file_obs("r3", false, true));
+    at(&mut app, file_obs("r4", false, false));
+    at(&mut app, file_obs("r4", false, true));
+    assert_eq!(app.decoded_repeat, RepeatMode::Context);
+    // And when the session ends during a file.
+    let (mut app, _rx) = adopted(two_in_a_row(), "r2");
+    app.decoded_repeat = RepeatMode::Track;
+    at(&mut app, spotify_obs("r2", 300));
+    app.mixed_set_library(false);
+    assert_eq!(app.decoded_repeat, RepeatMode::Track);
+  }
+
+  #[test]
+  fn queued_files_wait_for_the_session_that_replaces_the_old_one() {
+    let (mut app, _rx) = adopted(two_in_a_row(), "r1");
+    app.native_queue.push(queued_track(&file("q"), "q"));
+    app.mixed_play(first_of(Some(vec![sp("a"), lo("x"), sp("b")])));
+    assert_eq!(app.mixed_context(), Some(LIST));
+    assert_eq!(app.native_queue.len(), 1, "the new session carries it");
+    // A start that ends the session for good drops it (nothing can play it any more).
+    app.dispatch(IoEvent::StartPlayback(
+      Some("spotify:playlist:z".into()),
+      None,
+      None,
+    ));
+    assert!(app.native_queue.is_empty());
   }
 }

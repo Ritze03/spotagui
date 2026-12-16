@@ -96,6 +96,11 @@ pub fn set_soloist(soloist: bool) {
   }
 }
 
+/// Whether Soloist is the selected engine, as of the last tick.
+pub fn soloist_selected() -> bool {
+  SOLOIST.load(Ordering::Relaxed)
+}
+
 /// How the cap is applied, for the Preferences row's text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {

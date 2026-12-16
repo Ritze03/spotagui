@@ -80,6 +80,17 @@ fn save_enabled(typed: &str, status: &LocalStatus) -> bool {
   !typed.is_empty() && typed != status.folder
 }
 
+/// The quiet note on "Play local songs" when it has no effect: a mixed playlist runs only with
+/// Soloist as the engine (`core/app/mixed_playlist.rs`). *Why:* with librespot the switch would
+/// otherwise look on and do nothing.
+fn play_note(soloist: bool) -> Vec<Note> {
+  if soloist {
+    Vec::new()
+  } else {
+    vec![Note::new("Needs Soloist.", Tone::Quiet)]
+  }
+}
+
 /// One of the page's switches: the row, greyed out when `enabled` is false, sending
 /// `Command::LocalSwitch(which, next)` on a click.
 fn switch_row(
@@ -88,10 +99,11 @@ fn switch_row(
   (name, description): (&str, &str),
   (which, on): (LocalSwitch, bool),
   enabled: bool,
+  notes: &[Note],
   commands: &mut Vec<Command>,
 ) {
   ui.add_enabled_ui(enabled, |ui| {
-    prefs::row(ui, palette, name, description, &[], 40.0, |ui| {
+    prefs::row(ui, palette, name, description, notes, 40.0, |ui| {
       if let Some(next) = prefs::switch(
         ui,
         palette,
@@ -134,6 +146,7 @@ pub fn rows(
     ),
     (LocalSwitch::Use, on),
     true,
+    &[],
     &mut out.commands,
   );
   // The folder: one row, the scan's state as its note, the path field and Save as the control.
@@ -188,6 +201,7 @@ pub fn rows(
     ),
     (LocalSwitch::ScanAtStart, switches.scan_at_start),
     on,
+    &[],
     &mut out.commands,
   );
   let scanning = status.is_scanning();
@@ -217,6 +231,7 @@ pub fn rows(
     ),
     (LocalSwitch::PlayMixed, switches.play_mixed),
     on,
+    &play_note(crate::egui_ui::volume::soloist_selected()),
     &mut out.commands,
   );
   switch_row(
@@ -228,6 +243,7 @@ pub fn rows(
     ),
     (LocalSwitch::AllowAdding, switches.allow_adding),
     on,
+    &[],
     &mut out.commands,
   );
 }
@@ -244,6 +260,17 @@ mod tests {
       state,
       songs,
     }
+  }
+
+  #[test]
+  fn play_local_songs_says_it_needs_soloist_unless_soloist_is_the_engine() {
+    let note = play_note(false);
+    assert_eq!(note.len(), 1);
+    assert_eq!(
+      (note[0].text.as_str(), note[0].tone),
+      ("Needs Soloist.", Tone::Quiet)
+    );
+    assert!(play_note(true).is_empty());
   }
 
   #[test]

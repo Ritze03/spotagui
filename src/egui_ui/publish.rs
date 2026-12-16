@@ -2773,6 +2773,7 @@ mod local_row_tests {
   fn app_in_a_mixed_session() -> App {
     use crate::core::mixed_plan::Entry;
     let mut app = App::default();
+    app.mixed_soloist_for_test();
     app.mixed_set_library(true);
     app.queue = Some(crate::core::app::QueueState {
       currently_playing: None,

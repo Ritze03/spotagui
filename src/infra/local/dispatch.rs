@@ -313,6 +313,7 @@ async fn start_local_queue(app: &Arc<Mutex<App>>, queue: Vec<String>, start_idx:
           .local_uri_invalid(&e.to_string()),
       )
       .await;
+      app.lock().await.mixed_note_local_start_failed();
       return;
     }
   };
@@ -342,6 +343,8 @@ async fn start_local_queue(app: &Arc<Mutex<App>>, queue: Vec<String>, start_idx:
   };
   if let Some(message) = refusal {
     set_error(app, message).await;
+    // A file of a mixed playlist that waits for this start stops waiting.
+    app.lock().await.mixed_note_local_start_failed();
     return;
   }
 
@@ -361,7 +364,11 @@ async fn start_local_queue(app: &Arc<Mutex<App>>, queue: Vec<String>, start_idx:
 
   let player = match acquire_player(app).await {
     Some(player) => player,
-    None => return, // error already surfaced
+    None => {
+      // Error already surfaced.
+      app.lock().await.mixed_note_local_start_failed();
+      return;
+    }
   };
 
   // Tag reading and decoder construction are blocking file I/O — keep them off
@@ -408,6 +415,7 @@ async fn start_local_queue(app: &Arc<Mutex<App>>, queue: Vec<String>, start_idx:
       app.set_status_message(format!("\u{266a} {display_name}"), 4);
     }
     Ok(Err(e)) => {
+      app.lock().await.mixed_note_local_start_failed();
       set_error(
         app,
         crate::infra::app_strings(app)
@@ -419,6 +427,7 @@ async fn start_local_queue(app: &Arc<Mutex<App>>, queue: Vec<String>, start_idx:
       .await
     }
     Err(e) => {
+      app.lock().await.mixed_note_local_start_failed();
       set_error(
         app,
         crate::infra::app_strings(app)

@@ -59,7 +59,7 @@ queued head starts as the corrective start does (`StartPlayback(None, [head, fol
 songs of the playlist])`, `mixed_play_queue_head`), because `play_queued_spotify` needs librespot
 and used to skip the song under Soloist ("Native streaming isn't connected"). `queue_track`
 accepts a `file:` item under Soloist while a session runs; the session starts it at the next
-boundary and pops it. `start_queue_head` and the session's starts are the app's own
+boundary and pops it; they are kept when a new session replaces the old and dropped (with a status message) when a session ends for good under Soloist. `start_queue_head` and the session's starts are the app's own
 (`own_dispatch`), so they do not end the session.
 
 ### Context switch (`core/app/context_switch.rs`)
