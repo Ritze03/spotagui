@@ -305,6 +305,7 @@ impl Window {
     shell.content.pages.seed_party_name(&saved.party_name);
     shell.content.pages.library.folders_first = saved.folders_first;
     shell.content.pages.library.seed_sort(saved.library_sort);
+    shell.content.pages.library.tab = saved.playlists_tab();
     shell
       .content
       .pages
@@ -537,6 +538,18 @@ impl Window {
           self.settings.update(|settings| settings.folders_first = on);
           ctx.request_repaint();
         }
+        Command::PlaylistsTabOrder(order) => {
+          self
+            .settings
+            .update(|settings| settings.playlists_tab_order = order);
+          ctx.request_repaint();
+        }
+        Command::PlaylistsPinnedFirst(on) => {
+          self
+            .settings
+            .update(|settings| settings.playlists_pinned_first = on);
+          ctx.request_repaint();
+        }
         Command::LibrarySort(sort) => {
           self
             .settings
@@ -696,6 +709,7 @@ impl eframe::App for Window {
     let settings = self.settings.get();
     // The settings hold the value; the Library page reads it from its own state.
     self.shell.content.pages.library.folders_first = settings.folders_first;
+    self.shell.content.pages.library.tab = settings.playlists_tab();
     self
       .shell
       .content

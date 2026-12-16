@@ -576,6 +576,7 @@ pub fn show(
     let top = bar.response.rect;
     ui.painter().hline(top.x_range(), top.top() + 0.5, hairline);
     let order = state.content.pages.library.order();
+    state.now.playlists_tab = state.content.pages.library.tab;
     let column = Panel::left("now")
       .exact_size(left_width(ui.ctx().content_rect().width()))
       .resizable(false)
@@ -645,6 +646,7 @@ pub fn show(
       glow_style: viz.glow,
       page: state.content.pages.nav.current(),
       folders_first: state.content.pages.library.folders_first,
+      tab: state.content.pages.library.tab,
       resolved: theme.resolved,
       amount: theme.amount,
     };

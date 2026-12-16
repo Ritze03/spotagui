@@ -14,7 +14,7 @@ use super::keys::Cmd;
 use super::link::Command;
 use super::model::{RowValue, SettingRow, Snapshot};
 use super::nav::Page;
-use super::pages::{lyrics_sync, lyrics_timing};
+use super::pages::{lyrics_sync, lyrics_timing, PlaylistsTab, TabOrder};
 use super::settings::{ColourAmount, Colouring, GlowStyle, VizSmoothing, VizStyle};
 use super::soloist;
 use super::style::{self, Palette};
@@ -125,6 +125,8 @@ pub struct Env<'a> {
   pub page: &'a Page,
   /// The Library lists folders first.
   pub folders_first: bool,
+  /// How the left column's Playlists tab is ordered.
+  pub tab: PlaylistsTab,
   /// Which sources the theme had a palette for this frame.
   pub resolved: Resolved,
 }
@@ -463,7 +465,13 @@ fn leaf_content(
         &mut out.commands,
       );
     }
-    Leaf::Playlists => folders_row(ui, palette, env, &mut out.commands),
+    Leaf::Playlists => {
+      prefs::heading_after(ui, palette, "Playlists tab", 0.0);
+      tab_order_row(ui, palette, env, &mut out.commands);
+      pinned_first_row(ui, palette, env, &mut out.commands);
+      prefs::heading(ui, palette, "Library page");
+      folders_row(ui, palette, env, &mut out.commands);
+    }
     Leaf::Colours => colour_rows(ui, view, palette, env, &mut out.commands),
     Leaf::Visualizer => {
       viz_row(ui, palette, env, &mut out.commands);
@@ -889,6 +897,65 @@ fn max_volume_row(ui: &mut Ui, palette: &Palette, soloist: bool, commands: &mut 
     "max-volume",
     |percent| Command::MaxVolume(percent as u8),
     commands,
+  );
+}
+
+/// How the left column's Playlists tab is ordered: like the Library page, or the last listened
+/// playlist first.
+fn tab_order_row(ui: &mut Ui, palette: &Palette, env: &Env, commands: &mut Vec<Command>) {
+  let options = [
+    (LIBRARY_ORDER.to_owned(), "Library order".to_owned()),
+    (LAST_LISTENED.to_owned(), "Last listened".to_owned()),
+  ];
+  let (value, description) = match env.tab.order {
+    TabOrder::Library => (LIBRARY_ORDER, "The same order as the Library page."),
+    TabOrder::LastListened => (
+      LAST_LISTENED,
+      "The playlist you played most recently is at the top. Liked Songs stays first.",
+    ),
+  };
+  let width = prefs::segmented_width(ui, &options);
+  prefs::row(ui, palette, "Order", description, &[], width, |ui| {
+    let picked = prefs::segmented(
+      ui,
+      palette,
+      &options,
+      value,
+      true,
+      Id::unique("prefs-tab-order"),
+    );
+    match picked.as_deref() {
+      Some(LIBRARY_ORDER) => commands.push(Command::PlaylistsTabOrder(TabOrder::Library)),
+      Some(LAST_LISTENED) => commands.push(Command::PlaylistsTabOrder(TabOrder::LastListened)),
+      _ => {}
+    }
+  });
+}
+
+const LIBRARY_ORDER: &str = "library";
+const LAST_LISTENED: &str = "last-listened";
+
+/// Pinned playlists above the others in the Playlists tab; only "Last listened" has a use for it,
+/// so the switch is greyed out with "Library order" (which follows the Library page's pins).
+fn pinned_first_row(ui: &mut Ui, palette: &Palette, env: &Env, commands: &mut Vec<Command>) {
+  prefs::row(
+    ui,
+    palette,
+    "Pinned playlists first",
+    "Keeps pinned playlists above the others.",
+    &[],
+    40.0,
+    |ui| {
+      if let Some(next) = prefs::switch(
+        ui,
+        palette,
+        env.tab.pinned_first,
+        env.tab.order == TabOrder::LastListened,
+        Id::unique("prefs-pinned-first"),
+      ) {
+        commands.push(Command::PlaylistsPinnedFirst(next));
+      }
+    },
   );
 }
 

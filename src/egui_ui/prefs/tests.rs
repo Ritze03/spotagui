@@ -1,6 +1,7 @@
 use super::*;
 use crate::egui_ui::model::{ChoiceOption, Phase};
 use crate::egui_ui::offline;
+use crate::egui_ui::pages::{PlaylistsTab, TabOrder};
 use crate::egui_ui::settings::{Colouring, GlowStyle, VizSmoothing, VizStyle};
 use eframe::egui::epaint::Shape;
 use eframe::egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
@@ -38,6 +39,8 @@ struct Harness {
   rects: Vec<Rect>,
   /// Frames in which the sheet asked to be closed.
   closes: u32,
+  /// How the Playlists tab is ordered, as the settings hold it.
+  tab: PlaylistsTab,
   /// Clicks that reached the 100 x 50 button drawn under the sheet at the window's top left.
   under_clicks: u32,
   /// The clock the frames run on.
@@ -66,6 +69,7 @@ impl Harness {
       smoothing: VizSmoothing::Medium,
       glow_style: GlowStyle::Smooth,
       page: Page::Home,
+      tab: PlaylistsTab::default(),
       resolved: Resolved::default(),
       texts: Vec::new(),
       rects: Vec::new(),
@@ -108,6 +112,7 @@ impl Harness {
         glow_style: self.glow_style,
         page: &self.page,
         folders_first: true,
+        tab: self.tab,
         resolved: self.resolved,
       };
       let draw = if self.modal { show } else { show_stacked };
@@ -212,6 +217,8 @@ fn placement(view: &Snapshot) -> Vec<(String, Leaf)> {
     ("Glow style".into(), Leaf::Visualizer),
     ("Lyrics timing".into(), Leaf::Lyrics),
     ("Scroll speed".into(), Leaf::Keys),
+    ("Order".into(), Leaf::Playlists),
+    ("Pinned playlists first".into(), Leaf::Playlists),
     ("Folders first".into(), Leaf::Playlists),
     ("Keyboard shortcuts".into(), Leaf::Keys),
     ("Covers".into(), Leaf::Storage),
@@ -1044,6 +1051,7 @@ fn space_still_asks_for_play_pause_with_the_sheet_open_even_after_a_click_on_its
       glow_style: h.glow_style,
       page: &h.page,
       folders_first: true,
+      tab: h.tab,
       resolved: h.resolved,
     };
     let mut output = h.ctx.run_ui(input, |ui| {
@@ -1379,4 +1387,88 @@ fn the_key_field_save_and_clear_have_an_8_point_gap_and_the_row_has_room_under_i
       );
     }
   }
+}
+
+/// The modal open on Library > Playlists, with `tab` as the settings hold it.
+fn playlists_page(tab: PlaylistsTab) -> Harness {
+  let mut h = Harness::modal(snapshot(&[]), WINDOW);
+  h.tab = tab;
+  h.settle();
+  let at = h.text("Library").unwrap().center();
+  h.click(at);
+  assert_eq!(h.state.leaf, Leaf::Playlists);
+  h
+}
+
+#[test]
+fn the_playlists_page_has_the_tab_order_row_and_the_pinned_switch_under_their_headings() {
+  let mut h = playlists_page(PlaylistsTab::default());
+  for text in [
+    "Playlists tab",
+    "Order",
+    "Pinned playlists first",
+    "Keeps pinned playlists above the others.",
+    "Library page",
+    "Folders first",
+    "The same order as the Library page.",
+  ] {
+    assert!(h.has(text), "{text}");
+  }
+  let at = |h: &Harness, text: &str| h.text(text).unwrap().top();
+  assert!(at(&h, "Playlists tab") < at(&h, "Order"));
+  assert!(at(&h, "Pinned playlists first") < at(&h, "Library page"));
+  assert!(at(&h, "Library page") < at(&h, "Folders first"));
+  h.tab.order = TabOrder::LastListened;
+  h.settle();
+  assert!(h.has("The playlist you played most recently is at the top. Liked Songs stays first."));
+  assert!(!h.has("The same order as the Library page."));
+}
+
+#[test]
+fn picking_an_order_sends_the_command_for_it() {
+  let mut h = playlists_page(PlaylistsTab::default());
+  let at = h.text("Last listened").unwrap().center();
+  let sent = h.click(at);
+  assert!(sent
+    .iter()
+    .any(|c| matches!(c, Command::PlaylistsTabOrder(TabOrder::LastListened))));
+  h.tab.order = TabOrder::LastListened;
+  h.settle();
+  let at = h.text("Library order").unwrap().center();
+  let sent = h.click(at);
+  assert!(sent
+    .iter()
+    .any(|c| matches!(c, Command::PlaylistsTabOrder(TabOrder::Library))));
+}
+
+/// Where the pinned switch is: the control at the right end of the row's line.
+fn pinned_switch(h: &Harness) -> Pos2 {
+  let text = h.text("Pinned playlists first").unwrap();
+  let right = h
+    .rects
+    .iter()
+    .filter(|r| r.height() < 30.0 && (r.center().y - text.center().y).abs() < 25.0)
+    .map(|r| r.right())
+    .fold(f32::MIN, f32::max);
+  Pos2::new(right - 12.0, text.center().y)
+}
+
+#[test]
+fn the_pinned_switch_is_greyed_out_with_library_order_and_works_with_last_listened() {
+  let mut h = playlists_page(PlaylistsTab::default());
+  let at = pinned_switch(&h);
+  let sent = h.click(at);
+  assert!(
+    !sent
+      .iter()
+      .any(|c| matches!(c, Command::PlaylistsPinnedFirst(_))),
+    "disabled with Library order"
+  );
+  h.tab.order = TabOrder::LastListened;
+  h.settle();
+  let at = pinned_switch(&h);
+  let sent = h.click(at);
+  assert!(sent
+    .iter()
+    .any(|c| matches!(c, Command::PlaylistsPinnedFirst(false))));
 }
