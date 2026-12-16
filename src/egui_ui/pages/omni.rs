@@ -800,6 +800,7 @@ fn context_uri(page: &Page) -> Option<String> {
     Page::Home
     | Page::Library
     | Page::LikedSongs
+    | Page::LocalFiles
     | Page::Lyrics
     | Page::Visualizer
     | Page::Party

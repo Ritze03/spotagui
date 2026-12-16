@@ -13,6 +13,8 @@ A cover hero, an action row, then the [track table](track-table.md). One code pa
 - Hero (`hero_ui`, `hero_text`): below `STACK_BELOW = 440` px of area width (a window of about 480) the picture sits above a full-width title block for every kind (`hero_stacked`), so a long title wraps over the whole width instead of three lines beside the picture. Otherwise: 200 px cover (150 below `NARROW = 720` px of area width), kind label, serif title (61.6 px, 44.8 narrow), meta line, on a wash of the highlight colour. Title and line come from the engine's facts once there are some, else from the `Target`. `meta_line`: playlists "N tracks · duration · by owner", albums "N tracks · duration · artists · year", artists "N releases · N similar artists · N top tracks" ([artist.md](artist.md)), liked "N songs · duration", shows "publisher · N episodes". The duration only appears once every row is loaded (`!has_more`).
 - Artist: `State.popular_more` and `State.shelves_open` drive the Popular list (5 or 10 rows) and the shelves that `pages/artist.rs` draws under the table; the round picture is `Hero.round`. See [artist.md](artist.md).
 
+The Local files page (`Page::LocalFiles`, `Kind::Local`, key `local`) is the same code path with its content from the runtime's list, no engine call to open it and no saved snapshot; see [local-files](local-files.md).
+
 ## Using it
 
 Action row (`actions`, wrapped, filter pushed to the right edge when 262 px (`FILTER_WIDTH`) remain):

@@ -206,7 +206,7 @@ impl Covers {
   /// of a mosaic), fetched now: it blocks, so call it from a thread of its own.
   pub fn bytes(&self, url: &str) -> Result<Vec<u8>, String> {
     let (inner, _) = self.0.as_ref().ok_or("no cover cache")?;
-    inner.fetcher.bytes(url).map_err(|e| format!("{e:?}"))
+    inner.fetcher.bytes(url).map_err(|e| e.plain())
   }
 
   /// The texture for `url` at `size` when it is ready. Otherwise `None`, and the load starts;

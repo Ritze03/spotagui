@@ -265,7 +265,9 @@ impl App {
     // The own queue hands Spotify tracks to Soloist's queue as a mirror and checks every
     // boundary (`queue_own.rs`), so those are accepted; a foreign item still is not.
     let spotify_item = uri.starts_with("spotify:track:");
-    if self.soloist_is_target() && !(self.queue_delegation && spotify_item) {
+    // A mixed playlist session starts a queued file at the next boundary, so it can carry one.
+    let carried_file = uri.starts_with("file:") && self.mixed_carries_queued_files();
+    if self.soloist_is_target() && !(self.queue_delegation && spotify_item) && !carried_file {
       self.set_status_message(self.strings().status.infra.soloist_queue_refused, 4);
       return false;
     }

@@ -97,6 +97,8 @@ Check a test filter ran: a filter that matches nothing still exits 0, so read th
 
 ## Environment switches
 
+The Local files scenario `SPOTAGUI_OFFLINE_LOCAL` (`ready`, `scanning`, `missing`, `empty`, `nofolder`) is read by the offline window like the others; see [local-files](../features/pages/local-files.md). The `spotagui` feature carries the engine's `local-files` feature (the `Cargo.toml` comment above it says why): the real window scans the music folder from `behavior.local_music_path`, so a test window must point the XDG folders at private ones and never at a real music folder.
+
 The `SPOTAGUI_OFFLINE_*` scenario variables (stale pages, lyrics, visualizer, party, Soloist,
 Preferences) and `SPOTAGUI_TRACE_STARTUP` are read only by the offline window and the first-frame
 trace. They are listed with their values in [offline-demo.md](../features/shell/offline-demo.md),

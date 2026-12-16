@@ -128,6 +128,10 @@ impl App {
   /// context is not what the user is listening to.
   #[cfg(all(feature = "mpris", target_os = "linux", feature = "audio-decode",))]
   pub fn set_decoded_shuffle(&mut self, on: bool) -> bool {
+    // A file of a mixed playlist: the playlist's one shuffle state changes, not the decoded flag.
+    if self.mixed_set_shuffle(Some(on)) {
+      return true;
+    }
     if !self.active_queueable_decoded_source() {
       return false;
     }
@@ -151,6 +155,11 @@ impl App {
   }
 
   pub fn shuffle(&mut self) {
+    // A file of a mixed playlist plays: the shuffle belongs to the playlist, whatever kind of
+    // song is on, so it is not the decoded flag that toggles.
+    if self.mixed_set_shuffle(None) {
+      return;
+    }
     // Decoded (non-Spotify) sources: toggle the player-global decoded shuffle and
     // reorder the owning source's queue in place (the current track stays at the
     // front, so playback continues uninterrupted).
@@ -181,11 +190,13 @@ impl App {
       return;
     }
 
-    if let Some(shuffle_state) = self
-      .current_playback_context
-      .as_ref()
-      .map(|context| context.shuffle_state)
-    {
+    // A change the player has not echoed yet (a mixed session holds it) counts as the state.
+    if let Some(shuffle_state) = self.mixed_shuffle_shown().or_else(|| {
+      self
+        .current_playback_context
+        .as_ref()
+        .map(|context| context.shuffle_state)
+    }) {
       let new_shuffle_state = !shuffle_state;
       info!("toggling shuffle: {}", new_shuffle_state);
 

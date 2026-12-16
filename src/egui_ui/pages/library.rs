@@ -12,6 +12,7 @@ use crate::core::action::{Action, ListTarget};
 use crate::egui_ui::cache::Covers;
 use crate::egui_ui::link::Command;
 use crate::egui_ui::model::{Card, CardKind, LibraryView, Node, Snapshot};
+use crate::egui_ui::settings::LocalSwitches;
 use crate::egui_ui::style::Palette;
 use crate::egui_ui::widgets::Icon;
 use crate::egui_ui::widgets::{dnd, prefs};
@@ -129,6 +130,9 @@ pub struct State {
   pub folders_first: bool,
   /// How the left column's Playlists tab is ordered; the window copies it from the settings.
   pub tab: PlaylistsTab,
+  /// The Local files switches; the window copies them from the settings. The Local files card is
+  /// there only with "Use local files" on.
+  pub local: LocalSwitches,
   /// The folders opened, outermost first (their URIs).
   folders: Vec<String>,
   /// The folders the history last knew about: what `follow` and `changed` compare with.
@@ -168,6 +172,7 @@ impl Default for State {
       sort: Sort::default(),
       folders_first: true,
       tab: PlaylistsTab::default(),
+      local: LocalSwitches::default(),
       folders: Vec::new(),
       synced: Vec::new(),
       asked_at: 0,
@@ -398,6 +403,12 @@ pub fn show(
         });
         ui.add_space(10.0);
       });
+  }
+  if state.local.enabled && shows_local_card(state.section, &state.folders, &state.filter) {
+    egui::Frame::new()
+      .inner_margin(Margin::symmetric(SIDE, 0))
+      .show(ui, |ui| local(ui, palette, covers, view, picks));
+    ui.add_space(14.0);
   }
   if cards.is_empty() {
     egui::Frame::new()
@@ -897,6 +908,32 @@ fn liked(
   let out = card::wide(ui, palette, covers, &card, width, Some(Icon::HeartFilled));
   push_pick(out, &card, picks);
 }
+
+/// The Local files card: one wide card above the playlists, with the scan's state under its
+/// name. It stands outside the playlists grid (it is no playlist of the user's account, so the
+/// grid's drag, sort and folders never see it); `Pick::page` turns it into the Local files page.
+fn local(ui: &mut Ui, palette: &Palette, covers: &Covers, view: &Snapshot, picks: &mut Vec<Pick>) {
+  let card = Card {
+    kind: CardKind::Playlist,
+    uri: LOCAL_URI.into(),
+    name: "Local files".into(),
+    sub: view.local.line(),
+    image_url: None,
+    pinned: false,
+  };
+  let width = ui.available_width().min(420.0);
+  let out = card::wide(ui, palette, covers, &card, width, Some(Icon::Folder));
+  push_pick(out, &card, picks);
+}
+
+/// Whether the page shows the Local files card: at the top level of the Playlists section, and
+/// while no filter is typed (a filter looks for playlists).
+pub fn shows_local_card(section: Section, folders: &[String], filter: &str) -> bool {
+  section == Section::Playlists && folders.is_empty() && filter.trim().is_empty()
+}
+
+/// A stand-in URI for the Local files card; `Pick::page` turns it into the Local files page.
+pub const LOCAL_URI: &str = "local:files";
 
 /// A stand-in URI for the liked songs card; `Pick::page` turns it into the liked songs page.
 pub const LIKED_URI: &str = "spotify:collection:tracks";

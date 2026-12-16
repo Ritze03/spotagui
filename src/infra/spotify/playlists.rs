@@ -225,6 +225,9 @@ fn local_track(uri: &str) -> Value {
   json!({
     "id": null,
     "uri": uri,
+    // The typed track model has no free `uri` field and a null `id`; `href` is how the local
+    // uri reaches `infra/network/track_info.rs:local_row_uri`.
+    "href": uri,
     "type": "track",
     "name": part(4),
     "artists": [{ "name": part(2), "external_urls": {} }],
@@ -1142,6 +1145,27 @@ mod library_order_tests {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_local_row_keeps_its_uri_through_the_typed_page() {
+    use rspotify::model::{page::Page, playlist::PlaylistItem, PlayableItem};
+    let uri = "spotify:local:Some+Artist:An+Album:A+Song%3A+Two:187";
+    let mut page = json::page(
+      vec![json!({ "item": local_track(uri), "is_local": true })],
+      0,
+      100,
+      1,
+    );
+    crate::infra::network::requests::normalize_spotify_payload(&mut page);
+    let page: Page<PlaylistItem> = serde_json::from_value(page).unwrap();
+    let Some(PlayableItem::Track(track)) = page.items[0].item.as_ref() else {
+      panic!("a local row is a track");
+    };
+    assert!(track.is_local && track.id.is_none());
+    assert_eq!(track.href.as_deref(), Some(uri));
+    assert_eq!(track.name, "A Song: Two");
+    assert_eq!(track.duration.num_seconds(), 187);
+  }
 
   #[test]
   fn removals_run_from_the_last_position() {

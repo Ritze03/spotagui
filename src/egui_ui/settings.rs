@@ -205,7 +205,46 @@ pub fn scroll_percent() -> u16 {
   SCROLL_PERCENT.load(Ordering::Relaxed)
 }
 
+/// The four Local files switches, as both threads read them: the window from its settings, the
+/// engine from [`super::link::Shared`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalSwitches {
+  pub enabled: bool,
+  pub scan_at_start: bool,
+  pub play_mixed: bool,
+  pub allow_adding: bool,
+}
+
+impl Default for LocalSwitches {
+  /// What a settings file with none of the keys means.
+  fn default() -> Self {
+    Settings::default().local_switches()
+  }
+}
+
+impl LocalSwitches {
+  /// Local songs may start inside a Spotify playlist (needs the feature on).
+  pub fn mixes(self) -> bool {
+    self.enabled && self.play_mixed
+  }
+
+  /// Local songs may be added to Spotify playlists (needs the feature on).
+  pub fn adds(self) -> bool {
+    self.enabled && self.allow_adding
+  }
+}
+
 impl Settings {
+  /// The Local files switches.
+  pub fn local_switches(&self) -> LocalSwitches {
+    LocalSwitches {
+      enabled: self.use_local_files,
+      scan_at_start: self.local_scan_at_start,
+      play_mixed: self.local_play_mixed,
+      allow_adding: self.local_allow_adding,
+    }
+  }
+
   /// The Playlists tab's order as the window uses it.
   pub fn playlists_tab(&self) -> super::pages::PlaylistsTab {
     super::pages::PlaylistsTab {
@@ -295,6 +334,20 @@ settings! {
   /// With "Last listened", pinned playlists stay above the others (on by default).
   #[serde(deserialize_with = "lenient_true")]
   playlists_pinned_first: bool = true,
+  /// Local files, off by default so an update changes nothing: the music folder is read, the
+  /// Library shows its card and local rows of Spotify playlists are matched only when this is on.
+  /// The three below mean nothing while it is off.
+  #[serde(deserialize_with = "lenient")]
+  use_local_files: bool = false,
+  /// Read the music folder when spotagui starts (a Rescan or a folder change always reads it).
+  #[serde(deserialize_with = "lenient_true")]
+  local_scan_at_start: bool = true,
+  /// Local songs in a Spotify playlist play at their place between the Spotify songs.
+  #[serde(deserialize_with = "lenient_true")]
+  local_play_mixed: bool = true,
+  /// Local songs can be added to Spotify playlists (their tags go to Spotify, never the file).
+  #[serde(deserialize_with = "lenient_true")]
+  local_allow_adding: bool = true,
   /// The sort each collection page was left in (a playlist sorted by Added, newest first, say),
   /// keyed by `collection::sort_key` (`playlist:<uri>`, `liked`, ...). Only the window's view is
   /// ordered: the playlist on Spotify keeps its own order. A page in its own order has no entry;

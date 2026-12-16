@@ -17,13 +17,20 @@ pub use draw::{
 use crate::core::action::Action;
 use crate::core::plugin_api::{EpisodeInfo, TrackInfo};
 use crate::egui_ui::link::{Call, Command};
-use crate::egui_ui::model::{Card, CardKind, TrackRow};
+use crate::egui_ui::model::{
+  can_join_playlist, playlist_uri_of, Card, CardKind, LocalRow, TrackRow, LOCAL_COVER_PREFIX,
+};
 use crate::egui_ui::widgets::{middle_click_command, Icon};
 
 /// What the menu is for: the row's item, and whether it is among the liked songs.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Subject {
+  /// What plays or queues: a Spotify uri, or the `file://` uri of a song file.
   pub uri: Option<String>,
+  /// What a Spotify playlist takes for this song (`model::playlist_uri_of`, or the entry of a
+  /// local row of a playlist): the one value the add, the removal and the copy send. `None` when
+  /// no playlist can hold it. Never a `file://` uri.
+  pub playlist_uri: Option<String>,
   pub title: String,
   /// The track itself; an episode has none.
   pub track: Option<TrackInfo>,
@@ -59,9 +66,28 @@ impl Subject {
     (self.group.len() > 1).then(|| self.title.clone())
   }
 
+  /// A local row of a Spotify playlist: it plays and queues as its matched file (when there is
+  /// one) and goes into playlists as its entry.
+  pub fn of_local_row(track: &TrackInfo, local: &LocalRow) -> Subject {
+    let mut shown = track.clone();
+    if let Some(file) = &local.file {
+      shown.uri = Some(file.clone());
+      shown.image_url = local.cover.clone();
+    }
+    Subject {
+      uri: local.file.clone(),
+      playlist_uri: Some(local.uri.clone()),
+      title: track.name.clone(),
+      track: Some(shown),
+      liked: false,
+      group: Vec::new(),
+    }
+  }
+
   pub fn of_track(track: &TrackInfo, liked: bool) -> Subject {
     Subject {
       uri: track.uri.clone(),
+      playlist_uri: playlist_uri_of(track),
       title: track.name.clone(),
       track: Some(track.clone()),
       liked,
@@ -69,9 +95,18 @@ impl Subject {
     }
   }
 
+  /// A subject that is only a uri a playlist takes (a dragged row): the add is all it does.
+  pub fn of_playlist_uri(uri: &str) -> Subject {
+    Subject {
+      playlist_uri: Some(uri.to_owned()),
+      ..Subject::default()
+    }
+  }
+
   pub fn of_episode(episode: &EpisodeInfo) -> Subject {
     Subject {
       uri: episode.uri.clone(),
+      playlist_uri: None,
       title: episode.name.clone(),
       track: None,
       liked: false,
@@ -83,6 +118,7 @@ impl Subject {
   pub fn of_row(row: &TrackRow, liked: bool) -> Subject {
     Subject {
       uri: row.uri.clone(),
+      playlist_uri: row.playlist_uri(),
       title: row.title.clone(),
       track: row.track.clone(),
       liked,
@@ -90,10 +126,25 @@ impl Subject {
     }
   }
 
-  /// A Spotify track: it may go to a playlist and to the liked songs.
+  /// A Spotify track: it may be liked, show its details and be taken out of a Spotify playlist.
   fn is_spotify_track(&self) -> bool {
     self
       .uri
+      .as_deref()
+      .is_some_and(|uri| uri.starts_with("spotify:track:"))
+  }
+
+  /// The song may be added to a playlist: it has what a playlist takes (`model::playlist_uri_of`).
+  fn can_join_playlist(&self) -> bool {
+    self.playlist_uri.as_deref().is_some_and(can_join_playlist)
+  }
+
+  /// "New playlist with this song" can hold it: only a Spotify track. The engine builds the new
+  /// playlist from bare track ids and would drop a local entry without a word, so a local song
+  /// is not offered it.
+  pub fn offers_new_playlist(&self) -> bool {
+    self
+      .playlist_uri
       .as_deref()
       .is_some_and(|uri| uri.starts_with("spotify:track:"))
   }
@@ -141,6 +192,8 @@ pub enum Place {
   /// An album's page, by its id.
   Album(String),
   Liked,
+  /// The Local files page.
+  Local,
   /// An artist's page (the top tracks).
   Artist,
   /// A show's page.
@@ -268,8 +321,10 @@ pub fn entries(subject: &Subject, place: &Place) -> Vec<Entry> {
   }
   let mut list = Vec::new();
   let track = subject.is_spotify_track();
-  if track {
+  if subject.can_join_playlist() {
     list.push(Entry::AddToPlaylist);
+  }
+  if track {
     list.push(Entry::Like {
       liked: subject.liked,
     });
@@ -281,7 +336,7 @@ pub fn entries(subject: &Subject, place: &Place) -> Vec<Entry> {
   if subject.uri.is_some() {
     list.push(Entry::AddToQueue);
   }
-  if track
+  if subject.can_join_playlist()
     && matches!(
       place,
       Place::Playlist {
@@ -320,7 +375,8 @@ pub fn entries(subject: &Subject, place: &Place) -> Vec<Entry> {
     .track
     .as_ref()
     .and_then(|track| track.image_url.clone())
-    .filter(|url| !url.is_empty())
+    // A local song's picture is read from its file, if it has one: a miss would show nothing.
+    .filter(|url| !url.is_empty() && !url.starts_with(LOCAL_COVER_PREFIX))
   {
     list.push(Entry::ShowCover {
       url,
@@ -341,8 +397,13 @@ fn group_entries(members: &[Member], place: &Place) -> Vec<Entry> {
     .filter(|member| member.subject.is_spotify_track())
     .collect();
   let mut list = Vec::new();
-  if !spotify.is_empty() {
+  if members
+    .iter()
+    .any(|member| member.subject.can_join_playlist())
+  {
     list.push(Entry::AddToPlaylist);
+  }
+  if !spotify.is_empty() {
     list.push(Entry::Like {
       liked: spotify.iter().all(|member| member.subject.liked),
     });
@@ -357,7 +418,9 @@ fn group_entries(members: &[Member], place: &Place) -> Vec<Entry> {
     list.push(Entry::AddToQueue);
   }
   if matches!(place, Place::Playlist { editable: true, .. })
-    && spotify.iter().any(|member| member.position.is_some())
+    && members
+      .iter()
+      .any(|member| member.position.is_some() && member.subject.can_join_playlist())
   {
     list.push(Entry::RemoveFromPlaylist);
   }
@@ -440,38 +503,61 @@ pub fn run(act: &Act, subject: &Subject, place: &Place) -> Outcome {
   let uri = subject.uri.clone();
   match act {
     Act::AddTo(playlist) => {
-      out.commands.extend(uri.map(|track| {
-        Command::act(Action::AddTrackToPlaylist {
-          playlist: playlist.clone(),
-          track,
-        })
-      }));
+      out.commands.extend(
+        subject
+          .playlist_uri
+          .clone()
+          .filter(|uri| can_join_playlist(uri))
+          .map(|track| {
+            Command::act(Action::AddTrackToPlaylist {
+              playlist: playlist.clone(),
+              track,
+            })
+          }),
+      );
     }
     Act::NewPlaylist => {
-      out.commands.extend(uri.map(|track| {
-        Command::act(Action::CreatePlaylist {
-          name: crate::egui_ui::pages::name_dialog::clean(&subject.title)
-            .unwrap_or_else(|| subject.title.clone()),
-          track_uris: vec![track],
-        })
-      }));
+      out.commands.extend(
+        subject
+          .playlist_uri
+          .clone()
+          .filter(|_| subject.offers_new_playlist())
+          .map(|track| {
+            Command::act(Action::CreatePlaylist {
+              name: crate::egui_ui::pages::name_dialog::clean(&subject.title)
+                .unwrap_or_else(|| subject.title.clone()),
+              track_uris: vec![track],
+            })
+          }),
+      );
     }
     Act::AddNew { playlist, uris } => {
-      out.commands.extend(uris.iter().map(|track| {
-        Command::act(Action::AddTrackToPlaylist {
-          playlist: playlist.clone(),
-          track: track.clone(),
-        })
-      }));
+      out.commands.extend(
+        uris
+          .iter()
+          .filter(|uri| can_join_playlist(uri))
+          .map(|track| {
+            Command::act(Action::AddTrackToPlaylist {
+              playlist: playlist.clone(),
+              track: track.clone(),
+            })
+          }),
+      );
     }
     Act::RemoveFrom { playlist, name } => {
-      out.commands.extend(uri.map(|track| {
-        Command::Call(Call::RemoveFromPlaylist {
-          playlist: playlist.clone(),
-          name: name.clone(),
-          uris: vec![track],
-        })
-      }));
+      out.commands.extend(
+        subject
+          .playlist_uri
+          .clone()
+          .filter(|uri| can_join_playlist(uri))
+          .map(|track| {
+            Command::Call(Call::RemoveFromPlaylist {
+              playlist: playlist.clone(),
+              name: name.clone(),
+              uris: vec![track],
+            })
+          }),
+      );
     }
     Act::Like => {
       out
@@ -490,15 +576,12 @@ pub fn run(act: &Act, subject: &Subject, place: &Place) -> Outcome {
           editable: true,
           position: Some(position),
         },
-      ) = (uri, place)
+      ) = (subject.playlist_uri.clone(), place)
       {
-        out
-          .commands
-          .push(Command::act(Action::RemoveTrackFromPlaylist {
-            playlist: playlist.clone(),
-            track,
-            position: *position,
-          }));
+        out.commands.extend(crate::egui_ui::edit::removal_commands(
+          playlist,
+          &[(track, *position)],
+        ));
       }
     }
     Act::RemoveFromQueue => {
@@ -581,8 +664,8 @@ fn run_group(act: &Act, members: &[Member], place: &Place) -> Outcome {
     Act::RemoveFrom { playlist, name } => {
       let uris: Vec<String> = members
         .iter()
-        .filter(|member| member.subject.is_spotify_track())
-        .filter_map(|member| member.subject.uri.clone())
+        .filter(|member| member.subject.can_join_playlist())
+        .filter_map(|member| member.subject.playlist_uri.clone())
         .collect();
       if !uris.is_empty() {
         out.commands.push(Command::Call(Call::RemoveFromPlaylist {
@@ -625,10 +708,17 @@ fn run_group(act: &Act, members: &[Member], place: &Place) -> Outcome {
       }
     }
     Act::NewPlaylist => {
+      // A local song would be lost by the new playlist (bare track ids): none is created then.
+      if members
+        .iter()
+        .any(|member| member.subject.can_join_playlist() && !member.subject.offers_new_playlist())
+      {
+        return out;
+      }
       let uris: Vec<String> = members
         .iter()
-        .filter(|member| member.subject.is_spotify_track())
-        .filter_map(|member| member.subject.uri.clone())
+        .filter(|member| member.subject.offers_new_playlist())
+        .filter_map(|member| member.subject.playlist_uri.clone())
         .collect();
       if let Some(first) = members.first() {
         out.commands.push(Command::act(Action::CreatePlaylist {
@@ -642,16 +732,16 @@ fn run_group(act: &Act, members: &[Member], place: &Place) -> Outcome {
       let Place::Playlist { uri, editable, .. } = place else {
         return out;
       };
-      let mut rows: Vec<&Member> = members.iter().filter(|m| m.position.is_some()).collect();
-      rows.sort_by_key(|member| std::cmp::Reverse(member.position));
-      for member in rows {
-        let at = Place::Playlist {
-          uri: uri.clone(),
-          editable: *editable,
-          position: member.position,
-        };
-        out.commands.extend(one(member, &at));
+      if !editable {
+        return out;
       }
+      let items: Vec<(String, usize)> = members
+        .iter()
+        .filter_map(|member| Some((member.subject.playlist_uri.clone()?, member.position?)))
+        .collect();
+      out
+        .commands
+        .extend(crate::egui_ui::edit::removal_commands(uri, &items));
     }
     Act::RemoveFromQueue => {
       let mut rows: Vec<&Member> = members

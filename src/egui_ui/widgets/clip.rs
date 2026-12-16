@@ -104,14 +104,23 @@ pub fn pasted(held: &Held, text: &str) -> Vec<String> {
   parse(text)
 }
 
-/// `https://open.spotify.com/track/<id>` for each Spotify track uri, one per line.
+/// The text of the copied uris, one per line: `https://open.spotify.com/track/<id>` for a Spotify
+/// track, and for a local song its own `spotify:local:...` entry (it has no link; the entry is
+/// what pastes back into a playlist, here or in a text a person can read).
 pub fn links_of(uris: &[String]) -> String {
   uris
     .iter()
-    .filter_map(|uri| track_id(uri))
-    .map(|id| format!("https://open.spotify.com/track/{id}"))
+    .filter_map(|uri| match track_id(uri) {
+      Some(id) => Some(format!("https://open.spotify.com/track/{id}")),
+      None => local_entry(uri).map(str::to_owned),
+    })
     .collect::<Vec<_>>()
     .join("\n")
+}
+
+/// `uri` when it is a well-formed local entry.
+fn local_entry(uri: &str) -> Option<&str> {
+  crate::core::local_entry::parse_uri(uri).map(|_| uri)
 }
 
 fn track_id(uri: &str) -> Option<&str> {
@@ -124,7 +133,8 @@ fn valid_id(id: &str) -> bool {
 }
 
 /// The track uris written in `text`: `open.spotify.com/track/<id>` links (any scheme, any
-/// `intl-xx/` part or `?si=` query) and `spotify:track:<id>` uris, in the order they appear.
+/// `intl-xx/` part or `?si=` query), `spotify:track:<id>` uris and `spotify:local:...` entries,
+/// in the order they appear.
 pub fn parse(text: &str) -> Vec<String> {
   text
     .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
@@ -132,6 +142,9 @@ pub fn parse(text: &str) -> Vec<String> {
       let word = word.trim_matches(|c: char| matches!(c, '<' | '>' | '"' | '\'' | '(' | ')'));
       if let Some(id) = word.strip_prefix("spotify:track:") {
         return valid_id(id).then(|| format!("spotify:track:{id}"));
+      }
+      if word.starts_with("spotify:local:") {
+        return local_entry(word).map(str::to_owned);
       }
       let (_, after) = word.split_once("open.spotify.com/")?;
       let mut parts = after.split('/');
@@ -188,13 +201,16 @@ mod tests {
   }
 
   #[test]
-  fn links_are_built_for_spotify_tracks_only_one_per_line() {
+  fn links_are_built_for_spotify_tracks_and_local_entries_only_one_per_line() {
     let mut list = uris(&["abc123", "def456"]);
     list.push("spotify:episode:ep1".into());
     list.push("spotify:local:x:y:z:1".into());
+    list.push("file:///music/a.mp3".into());
+    list.push("spotify:local:broken".into());
     assert_eq!(
       links_of(&list),
-      "https://open.spotify.com/track/abc123\nhttps://open.spotify.com/track/def456"
+      "https://open.spotify.com/track/abc123\nhttps://open.spotify.com/track/def456\n\
+       spotify:local:x:y:z:1"
     );
     assert_eq!(links_of(&[]), "");
   }
@@ -205,6 +221,13 @@ mod tests {
       <https://open.spotify.com/intl-de/track/def456>, spotify:track:ghi789 and\n\
       http://open.spotify.com/track/jkl000/";
     assert_eq!(parse(text), uris(&["abc123", "def456", "ghi789", "jkl000"]));
+  }
+
+  #[test]
+  fn a_local_entry_in_a_text_is_read_back_whole_and_never_a_file_uri() {
+    let entry = "spotify:local:The+Band%2C+Guest:Live+Album:Song+One:187";
+    let text = format!("copied: {entry}, file:///music/a.mp3 spotify:local:broken");
+    assert_eq!(parse(&text), vec![entry.to_owned()]);
   }
 
   #[test]

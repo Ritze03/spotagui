@@ -203,8 +203,9 @@ gui = ["dep:httparse"]
 # The native egui frontend (`spotagui` bin, `src/egui_ui/`, `runtime/egui.rs`). Implies `gui`
 # so every existing `feature = "gui"` gate in the engine (display revisions, the `pub(crate)`
 # view getters, `startup`, `instance`) applies without a cfg edit. `soloist` lets the engine run
-# Spotify's own player where librespot gets no audio keys. Linux only.
-spotagui = ["gui", "telemetry", "streaming", "mpris", "discord-rpc", "audio-viz", "audio-viz-cpal", "art-decode", "soloist", "dep:eframe", "dep:epaint", "dep:memmap2"]
+# Spotify's own player where librespot gets no audio keys. `local-files` is the Local files
+# playlist of music in a folder. Linux only.
+spotagui = ["gui", "telemetry", "streaming", "local-files", "mpris", "discord-rpc", "audio-viz", "audio-viz-cpal", "art-decode", "soloist", "dep:eframe", "dep:epaint", "dep:memmap2"]
 self-update = ["dep:self_update"]
 # The librespot session without playback: browse, library, search and remote
 # control over Spotify's internal API. `streaming` adds native playback on top.

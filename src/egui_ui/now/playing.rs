@@ -6,8 +6,10 @@
 use crate::core::plugin_api::TrackInfo;
 use crate::egui_ui::link::Command;
 use crate::egui_ui::menu::{self, Act, Place, Subject};
-use crate::egui_ui::model::{Card, CardKind, NowPlaying, Snapshot};
-use crate::egui_ui::pages::LIKED_URI;
+use crate::egui_ui::model::{
+  can_join_playlist, is_local_uri, playlist_uri_of, Card, CardKind, NowPlaying, Snapshot,
+};
+use crate::egui_ui::pages::{LIKED_URI, LOCAL_URI};
 use crate::egui_ui::style::Palette;
 use crate::egui_ui::widgets::dnd;
 use eframe::egui::{CursorIcon, Id, Rect, Response, Sense, Ui};
@@ -43,6 +45,7 @@ pub(crate) fn known(view: &Snapshot, uri: &str) -> Option<TrackInfo> {
     .chain(&view.collections.album)
     .chain(&view.collections.artist)
     .chain(&view.collections.liked)
+    .chain(&view.collections.local)
     .map(|page| page.as_ref())
     .chain(view.cached.iter().map(|cached| cached.view.as_ref()));
   let mut matches = queue
@@ -90,7 +93,7 @@ fn of_item(item: &NowPlaying) -> TrackInfo {
     album_id: item.album_id.clone(),
     artist_refs: item.artist_refs.clone(),
     is_playable: true,
-    is_local: false,
+    is_local: item.uri.as_deref().is_some_and(is_local_uri),
     track_number: 0,
     explicit: false,
     image_url: item.image_url.clone(),
@@ -123,16 +126,14 @@ pub fn context_cover(view: &Snapshot) -> Option<&str> {
     })
 }
 
-/// What dragging the cover or the title carries: the playing track (a Spotify track: an episode
-/// cannot go into a playlist).
+/// What dragging the cover or the title carries: the playing track, when a playlist may take it
+/// (`model::playlist_uri_of`: a Spotify track as it is, a local song as its `spotify:local:`
+/// entry; an episode cannot go into a playlist).
 pub fn tracks(view: &Snapshot) -> Option<dnd::Tracks> {
   let item = view.playback.item.as_ref()?;
-  let uri = item
-    .uri
-    .as_deref()
-    .filter(|uri| uri.starts_with("spotify:track:"))?;
+  let uri = playlist_uri_of(&track(view)?).filter(|uri| can_join_playlist(uri))?;
   Some(dnd::Tracks::one(
-    uri,
+    &uri,
     &item.title,
     item.image_url.as_deref(),
   ))
@@ -162,7 +163,9 @@ pub struct PlayingFrom {
 /// named from the library, else from the name the engine published. `None` when there is no
 /// context or no name for it.
 pub fn playing_from(view: &Snapshot) -> Option<PlayingFrom> {
-  let uri = view.playback.context_uri.as_deref()?;
+  let Some(uri) = view.playback.context_uri.as_deref() else {
+    return local_files_context(view);
+  };
   let library = &view.library;
   let label = view
     .playback
@@ -193,6 +196,20 @@ pub fn playing_from(view: &Snapshot) -> Option<PlayingFrom> {
     "user" if uri.ends_with(":collection") => liked(),
     _ => None,
   }?;
+  Some(PlayingFrom {
+    name: card.name.clone(),
+    card,
+  })
+}
+
+/// A song file plays from the Local files list (the engine has no context for it): the line
+/// names that list and opens its page.
+fn local_files_context(view: &Snapshot) -> Option<PlayingFrom> {
+  let playing = view.playback.item.as_ref()?.uri.as_deref()?;
+  if !is_local_uri(playing) {
+    return None;
+  }
+  let card = named(CardKind::Playlist, LOCAL_URI, Some("Local files"))?;
   Some(PlayingFrom {
     name: card.name.clone(),
     card,
@@ -508,5 +525,69 @@ mod tests {
       playing_from(&playing(Some("spotify:station:x"), None)),
       None
     );
+  }
+
+  fn playing_file(uri: &str) -> Snapshot {
+    let mut view = playing(None, None);
+    Arc::make_mut(&mut view.playback).item.as_mut().unwrap().uri = Some(uri.into());
+    view
+  }
+
+  #[test]
+  fn a_playing_song_file_plays_from_the_local_files_list_and_drags_as_its_playlist_entry() {
+    let view = playing_file("file:///music/a.mp3");
+    let from = playing_from(&view).unwrap();
+    assert_eq!(from.name, "Local files");
+    assert_eq!(from.card.uri, LOCAL_URI);
+    let dragged = tracks(&view).unwrap();
+    assert_eq!(dragged.uris.len(), 1);
+    assert!(
+      dragged.uris[0].starts_with("spotify:local:"),
+      "never the file: {:?}",
+      dragged.uris
+    );
+    // A Spotify track with no context still has no "Playing from" line.
+    assert_eq!(playing_from(&playing(None, None)), None);
+    // A context the engine names wins over the guess.
+    let mut named = playing_file("file:///music/a.mp3");
+    Arc::make_mut(&mut named.playback).context_uri = Some("spotify:playlist:p".into());
+    Arc::make_mut(&mut named.playback).context_label = Some(("playlist".into(), "Mine".into()));
+    assert_eq!(playing_from(&named).unwrap().name, "Mine");
+  }
+
+  #[test]
+  fn the_playing_song_file_is_found_in_the_local_list_and_its_menu_has_the_playlist_but_no_like() {
+    use crate::egui_ui::model::Collections;
+    let page = crate::egui_ui::demo::local_page();
+    let song = page.tracks[7].clone();
+    let mut view = playing_file(song.uri.as_deref().unwrap());
+    view.collections = Arc::new(Collections {
+      local: Some(Arc::new(page)),
+      ..Collections::default()
+    });
+    let found = track(&view).unwrap();
+    assert_eq!(found.name, song.name);
+    assert!(found.is_local);
+    let list = menu::entries(&subject(&view).unwrap(), &Place::Playing);
+    let labels: Vec<_> = list.iter().map(menu::Entry::label).collect();
+    assert_eq!(labels, vec!["Add to playlist", "Add to queue"]);
+    let entry = subject(&view).unwrap().playlist_uri.unwrap();
+    assert_eq!(
+      entry,
+      crate::core::local_entry::build_uri(
+        &crate::core::local_entry::join_artists(&song.artists),
+        &song.album,
+        &song.name,
+        song.duration_ms,
+      )
+    );
+  }
+
+  #[test]
+  fn a_song_file_known_only_from_the_playback_view_is_still_marked_local() {
+    let view = playing_file("file:///music/a.mp3");
+    let found = track(&view).unwrap();
+    assert!(found.is_local);
+    assert_eq!(found.id, None);
   }
 }

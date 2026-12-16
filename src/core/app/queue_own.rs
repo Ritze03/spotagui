@@ -120,6 +120,8 @@ impl App {
         }
         // The next head goes to Spotify now (nothing when the queue is empty).
         self.queue_push_pending = true;
+        // A mixed playlist keeps its place while the queued song plays.
+        self.mixed_note_queued_start(uri);
         #[cfg(feature = "ai-dj")]
         self.dj.reset_refill_backoff();
         self
@@ -173,7 +175,9 @@ impl App {
     self.queue_start_muted_until = Some(Instant::now() + START_MUTE);
     // Our own start is no hand-made one: it must not cancel a pending context switch.
     let pending = self.context_switch.take();
+    let own = self.mixed_enter_own();
     self.dispatch(IoEvent::StartPlayback(None, Some(uris), Some(0)));
+    self.mixed_leave_own(own);
     self.context_switch = pending;
     // The new context dropped the cluster's queue group: hand the next head once it settles.
     self.queue_pushed.clear();
@@ -249,6 +253,8 @@ impl App {
 
   /// Marks the next track change as one spotagui asked for (called from `dispatch`).
   pub(super) fn mute_queue_check_for(&mut self, event: &IoEvent) {
+    // A start that is not spotagui's own ends a mixed playlist session.
+    self.mixed_note_dispatch(event);
     let starts = match event {
       IoEvent::StartPlayback(context, uris, _) => context.is_some() || uris.is_some(),
       IoEvent::PreviousTrack

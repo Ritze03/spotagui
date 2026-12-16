@@ -648,6 +648,16 @@ mod tests {
   }
 
   #[test]
+  fn a_local_songs_cover_key_is_saved_by_its_own_key_and_a_miss_says_so_plainly() {
+    let key = "localcover:file:///music/a%20b.mp3";
+    assert_eq!(largest_url(key), key, "no Spotify size form applies to it");
+    assert_eq!(
+      saved_text(&Err("this song has no embedded picture".to_owned())),
+      "Could not save the image: this song has no embedded picture"
+    );
+  }
+
+  #[test]
   fn the_big_view_opens_and_escape_closes_it() {
     let ctx = Context::default();
     style::install(&ctx);

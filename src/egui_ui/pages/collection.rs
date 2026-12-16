@@ -18,7 +18,7 @@ use crate::egui_ui::collections::page_key;
 use crate::egui_ui::glyphs;
 use crate::egui_ui::link::{Call, Command};
 use crate::egui_ui::menu;
-use crate::egui_ui::model::{Card, CollectionView, Kind, Snapshot};
+use crate::egui_ui::model::{Card, CollectionView, Kind, LocalState, Snapshot};
 use crate::egui_ui::nav::Page;
 use crate::egui_ui::style::{self, mix, Palette};
 use crate::egui_ui::toast::Notice;
@@ -61,6 +61,7 @@ pub fn key_of(page: &Page) -> Option<(Kind, String)> {
     Page::Artist(t) => Some((Kind::Artist, t.id.clone())),
     Page::Podcast(t) => Some((Kind::Podcast, t.id.clone())),
     Page::LikedSongs => Some((Kind::Liked, "liked".to_owned())),
+    Page::LocalFiles => Some((Kind::Local, crate::egui_ui::model::LOCAL_KEY.to_owned())),
     Page::Home
     | Page::Library
     | Page::Lyrics
@@ -80,6 +81,7 @@ pub fn sort_key(page: &Page) -> Option<String> {
     Kind::Artist => "artist",
     Kind::Podcast => "podcast",
     Kind::Liked => return Some("liked".to_owned()),
+    Kind::Local => return Some("local".to_owned()),
   };
   Some(format!("{kind}:{key}"))
 }
@@ -115,7 +117,7 @@ pub fn content_of<'a>(page: &Page, view: &'a Snapshot) -> Content<'a> {
 /// The command that reads the page's snapshot from disk.
 pub fn restore_command(page: &Page) -> Option<Command> {
   let (kind, key) = key_of(page)?;
-  Some(Command::Restore(page_key(kind, &key)))
+  page_key(kind, &key).map(Command::Restore)
 }
 
 /// What the page remembers between frames.
@@ -327,7 +329,7 @@ pub fn meta_line(view: &CollectionView) -> String {
       (!view.tracks.is_empty())
         .then(|| count_label(view.tracks.len() as u32, "top track", "top tracks")),
     ],
-    Kind::Liked => vec![Some(count_label(n, "song", "songs")), time],
+    Kind::Liked | Kind::Local => vec![Some(count_label(n, "song", "songs")), time],
     Kind::Podcast => vec![
       (!view.owner.is_empty()).then(|| view.owner.clone()),
       Some(count_label(n, "episode", "episodes")),
@@ -352,6 +354,20 @@ pub fn hero(page: &Page, content: &Content, snapshot: &Snapshot) -> Hero {
       glyph: Some(Icon::HeartFilled),
       round: false,
       description: String::new(),
+    },
+    Page::LocalFiles => Hero {
+      kind: page.kind(),
+      title: "Local files".to_owned(),
+      // Once the list is complete the line counts songs and time; until then it says what the
+      // scan is doing (or why there is nothing).
+      line: match (snapshot.local.state, view) {
+        (LocalState::Ready, Some(view)) => meta_line(view),
+        _ => snapshot.local.line(),
+      },
+      image_url: None,
+      glyph: Some(Icon::Folder),
+      round: false,
+      description: snapshot.local.folder.clone(),
     },
     other => {
       let target = other.target();
@@ -382,10 +398,27 @@ pub fn hero(page: &Page, content: &Content, snapshot: &Snapshot) -> Hero {
 
 /// The commands behind the Play and Shuffle buttons: the whole page plays from its start, and
 /// shuffle is switched on first.
+///
+/// The Local files list shuffles itself instead: `SetShuffle` reaches Spotify's shuffle when no
+/// local song is playing yet, and a decoded queue is only shuffled by the engine when its own
+/// shuffle was already on (the first song would still be the list's first). So the window sends
+/// the songs in a random order and leaves every shuffle switch alone.
 pub fn play_all(view: &CollectionView, shuffle: bool) -> Vec<Command> {
+  play_all_seeded(view, shuffle, clock_seed())
+}
+
+fn play_all_seeded(view: &CollectionView, shuffle: bool, seed: u64) -> Vec<Command> {
+  if view.kind == Kind::Local && shuffle {
+    let uris = shuffled(table::uris_of(view), seed);
+    return vec![Command::act(Action::PlayUris { uris, offset: None })];
+  }
   let mut commands = Vec::new();
   if shuffle {
     commands.push(Command::act(Action::SetShuffle(true)));
+  }
+  if let Some(mixed) = table::mixed_first(view, shuffle) {
+    commands.push(mixed);
+    return commands;
   }
   match view.context_uri() {
     Some(uri) => commands.push(Command::act(Action::PlayContext { uri, offset: None })),
@@ -395,6 +428,55 @@ pub fn play_all(view: &CollectionView, shuffle: bool) -> Vec<Command> {
     }
   }
   commands
+}
+
+/// What the empty Local files page says, by how the scan stands.
+pub fn local_empty_text(status: &crate::egui_ui::model::LocalStatus) -> String {
+  match status.state {
+    LocalState::NoFolder => {
+      "No music folder is set. Choose one in Preferences, under Library.".to_owned()
+    }
+    LocalState::NotScanned => {
+      "The music folder has not been scanned yet. Press Rescan in Preferences, under Library, \
+       Local files."
+        .to_owned()
+    }
+    LocalState::Scanning { .. } => "Looking for songs…".to_owned(),
+    LocalState::Missing => format!(
+      "The folder {} was not found. Choose another in Preferences, under Library.",
+      status.folder
+    ),
+    LocalState::Empty => format!(
+      "No songs found in {}. Supported files: mp3, flac, ogg, m4a, aac, wav.",
+      status.folder
+    ),
+    LocalState::Ready => "Nothing here yet.".to_owned(),
+  }
+}
+
+/// A seed from the clock, for a shuffle that should differ every time.
+fn clock_seed() -> u64 {
+  std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map_or(0x9e37_79b9_7f4a_7c15, |since| {
+      since.as_nanos() as u64 ^ (since.as_secs() << 32)
+    })
+}
+
+/// `items` in a random order for `seed` (Fisher-Yates over a small xorshift generator: the order
+/// only has to look random, and a fixed seed makes it testable).
+fn shuffled(mut items: Vec<String>, seed: u64) -> Vec<String> {
+  let mut state = seed | 1;
+  let mut next = move || {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    state
+  };
+  for at in (1..items.len()).rev() {
+    items.swap(at, (next() % (at as u64 + 1)) as usize);
+  }
+  items
 }
 
 /// The room above the table: the action row (18 above a 40 point pill, 14 below).
@@ -473,7 +555,7 @@ pub fn next_page(
     Kind::Playlist => ListTarget::PlaylistTracks,
     Kind::Liked => ListTarget::SavedTracks,
     Kind::Podcast => ListTarget::ShowEpisodes,
-    Kind::Album | Kind::Artist => return None,
+    Kind::Album | Kind::Artist | Kind::Local => return None,
   };
   let len = view.len();
   if !view.has_more || built_to + 10 < shown || *asked_at == len {
@@ -543,7 +625,11 @@ pub fn show(
       let nothing = !artist || filtering || (view.albums.is_empty() && view.related.is_empty());
       if nothing {
         let text = if !filtering {
-          "Nothing here yet.".to_owned()
+          if view.kind == Kind::Local {
+            local_empty_text(&snapshot.local)
+          } else {
+            "Nothing here yet.".to_owned()
+          }
         } else {
           format!("No track matches “{}”.", state.filter.trim())
         };
@@ -1181,10 +1267,9 @@ pub fn drop_commands(
       .map(Command::Call)
       .collect();
   }
-  let held: std::collections::HashSet<&str> = view
-    .tracks
-    .iter()
-    .filter_map(|track| track.uri.as_deref())
+  // What the playlist holds, by what a playlist takes (a local row counts by its entry).
+  let held: std::collections::HashSet<String> = (0..view.tracks.len())
+    .filter_map(|row| view.playlist_uri(row))
     .collect();
   let (already, new): (Vec<String>, Vec<String>) = tracks
     .uris
@@ -1353,7 +1438,13 @@ fn popups(
                 more_row(ui, item.icon(), item.label())
               });
             }
-            if more_row(ui, Icon::Copy, "Copy link") {
+            if view.kind == Kind::Local {
+              // A folder on this computer has no link to copy; it can be read again instead.
+              if more_row(ui, Icon::Repeat, "Rescan music folder") {
+                commands.push(Command::Load(crate::egui_ui::link::Load::LocalFiles));
+                close = true;
+              }
+            } else if more_row(ui, Icon::Copy, "Copy link") {
               ui.ctx().copy_text(link_of(view));
               close = true;
             }
@@ -1412,6 +1503,8 @@ pub fn link_of(view: &CollectionView) -> String {
     Kind::Artist => "artist",
     Kind::Podcast => "show",
     Kind::Liked => return "https://open.spotify.com/collection/tracks".to_owned(),
+    // A folder on this computer has no address; the page offers no link.
+    Kind::Local => return String::new(),
   };
   let id = view.key.rsplit(':').next().unwrap_or(&view.key);
   format!("https://open.spotify.com/{kind}/{id}")
@@ -1469,7 +1562,7 @@ fn picker(
     );
     return None;
   }
-  let track = view.tracks.get(index).and_then(|line| line.uri.clone());
+  let track = view.playlist_uri(index);
   let tracks: Vec<String> = track.iter().cloned().collect();
   let record = crate::egui_ui::cache::membership_of(ui.ctx());
   let listed: Vec<String> = choices.iter().map(|card| card.uri.clone()).collect();
@@ -1504,7 +1597,7 @@ fn picker(
     }
   }
   let subject = menu::Subject {
-    uri: track,
+    playlist_uri: track,
     ..menu::Subject::default()
   };
   let place = menu::Place::Playlist {
@@ -1977,6 +2070,146 @@ mod tests {
     ));
   }
 
+  fn local_view(rows: usize) -> CollectionView {
+    let mut view = demo::local_page();
+    view.tracks.truncate(rows);
+    view.total = rows as u32;
+    view
+  }
+
+  #[test]
+  fn the_local_page_plays_its_songs_by_uri_and_never_as_a_context() {
+    let view = local_view(4);
+    let all: Vec<String> = view
+      .tracks
+      .iter()
+      .filter_map(|track| track.uri.clone())
+      .collect();
+    assert_eq!(view.context_uri(), None);
+    assert_eq!(
+      play_all(&view, false),
+      vec![Command::act(Action::PlayUris {
+        uris: all.clone(),
+        offset: Some(0)
+      })]
+    );
+  }
+
+  #[test]
+  fn shuffle_on_the_local_page_sends_every_song_in_a_random_order_and_touches_no_shuffle_switch() {
+    let view = local_view(30);
+    let all = table::uris_of(&view);
+    let commands = play_all_seeded(&view, true, 7);
+    let [Command::Act(action)] = commands.as_slice() else {
+      panic!("one command, no SetShuffle: {commands:?}");
+    };
+    let Action::PlayUris { uris, offset } = &**action else {
+      panic!("{action:?}");
+    };
+    assert_eq!(*offset, None);
+    assert_ne!(uris, &all, "the order changed");
+    let mut sorted = uris.clone();
+    sorted.sort();
+    let mut expected = all.clone();
+    expected.sort();
+    assert_eq!(sorted, expected, "every song once");
+    // Another seed, another order; the same seed, the same one.
+    assert_ne!(&shuffled(all.clone(), 8), uris);
+    assert_eq!(&shuffled(all, 7), uris);
+  }
+
+  #[test]
+  fn a_row_of_the_local_page_plays_the_shown_songs_from_that_row() {
+    let view = local_view(5);
+    // Sorted or filtered: the shown order is what plays, from the clicked row.
+    let shown = [3, 1, 4];
+    let commands = table::play(&view, &shown, 1, true, Sort::default());
+    let expected: Vec<String> = shown
+      .iter()
+      .filter_map(|&at| view.tracks[at].uri.clone())
+      .collect();
+    assert_eq!(
+      commands,
+      vec![Command::act(Action::PlayUris {
+        uris: expected,
+        offset: Some(1)
+      })]
+    );
+    // Untouched, too: a folder is no context, so never `PlayTrackInContext`.
+    let all: Vec<usize> = (0..5).collect();
+    let plain = table::play(&view, &all, 2, false, Sort::default());
+    assert!(matches!(
+      plain.as_slice(),
+      [Command::Act(action)] if matches!(**action, Action::PlayUris { offset: Some(2), .. })
+    ));
+  }
+
+  #[test]
+  fn the_local_page_has_its_own_key_a_live_slot_and_no_saved_snapshot() {
+    assert_eq!(
+      key_of(&Page::LocalFiles),
+      Some((Kind::Local, "local".to_owned()))
+    );
+    assert_eq!(restore_command(&Page::LocalFiles), None);
+    assert_eq!(page_key(Kind::Local, "local"), None);
+    let live = snapshot(Some(local_view(3)), None);
+    assert!(matches!(
+      content_of(&Page::LocalFiles, &live),
+      Content::Live(view) if view.len() == 3
+    ));
+    // An emptied folder shows no rows, not the rows of an older snapshot.
+    let empty = snapshot(Some(local_view(0)), None);
+    assert!(matches!(
+      content_of(&Page::LocalFiles, &empty),
+      Content::Live(view) if view.len() == 0
+    ));
+  }
+
+  #[test]
+  fn the_local_hero_says_what_the_scan_does_until_the_list_is_complete() {
+    use crate::egui_ui::model::LocalStatus;
+    let mut snapshot = snapshot(Some(local_view(3)), None);
+    snapshot.local = Arc::new(LocalStatus {
+      folder: "/music".into(),
+      state: LocalState::Scanning { done: 1, total: 3 },
+      songs: 3,
+    });
+    let content = content_of(&Page::LocalFiles, &snapshot);
+    let hero = hero(&Page::LocalFiles, &content, &snapshot);
+    assert_eq!(hero.title, "Local files");
+    assert_eq!(hero.line, "Reading 1 of 3 songs…");
+    assert_eq!(hero.description, "/music");
+    snapshot.local = Arc::new(LocalStatus {
+      state: LocalState::Ready,
+      ..(*snapshot.local).clone()
+    });
+    let content = content_of(&Page::LocalFiles, &snapshot);
+    assert!(hero_line(&content, &snapshot).starts_with("3 songs"));
+  }
+
+  fn hero_line(content: &Content, snapshot: &Snapshot) -> String {
+    hero(&Page::LocalFiles, content, snapshot).line
+  }
+
+  #[test]
+  fn the_empty_local_page_says_why_it_is_empty() {
+    use crate::egui_ui::model::LocalStatus;
+    let say = |state, folder: &str| {
+      local_empty_text(&LocalStatus {
+        folder: folder.into(),
+        state,
+        songs: 0,
+      })
+    };
+    assert!(say(LocalState::NoFolder, "").contains("Preferences"));
+    assert!(say(LocalState::Missing, "/gone").contains("/gone was not found"));
+    assert!(say(LocalState::Empty, "/bare").contains("No songs found in /bare"));
+    assert_eq!(
+      say(LocalState::Scanning { done: 0, total: 0 }, "/m"),
+      "Looking for songs…"
+    );
+  }
+
   #[test]
   fn the_keep_button_saves_or_removes_an_album_follows_an_artist_and_saves_a_show() {
     let mut album = view_of(Kind::Album, "alb", 1);
@@ -2156,6 +2389,87 @@ mod tests {
       // The picture (150) over the title block: taller than the side by side hero, which is
       // as tall as its picture.
       assert!(height > 14.0 + 150.0 + 16.0 + 40.0, "{height}");
+    }
+  }
+
+  /// The texts the Local files page paints at window width `width` for the scan in `scenario`,
+  /// and how far right anything reached.
+  fn local_page_texts(scenario: &str, width: f32) -> (Vec<String>, f32) {
+    let mut snapshot = Snapshot::default();
+    crate::egui_ui::offline::seed_local(&mut snapshot, scenario);
+    let ctx = egui::Context::default();
+    style::install(&ctx);
+    let mut state = State::default();
+    let (mut texts, mut right) = (Vec::new(), 0.0f32);
+    for _ in 0..3 {
+      let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 700.0))),
+        ..Default::default()
+      };
+      let mut commands = Vec::new();
+      let mut output = ctx.run_ui(input, |ui| {
+        let mut picks = Vec::new();
+        show(
+          ui,
+          &Page::LocalFiles,
+          &snapshot,
+          &mut state,
+          &Covers::off(),
+          &Palette::NEUTRAL,
+          &mut picks,
+          &mut commands,
+        );
+        right = ui.min_rect().right();
+      });
+      texts.clear();
+      fn walk(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {
+        match shape {
+          egui::epaint::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+          egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, texts)),
+          _ => {}
+        }
+      }
+      for clipped in &output.shapes {
+        walk(&clipped.shape, &mut texts);
+      }
+      output.textures_delta.clear();
+    }
+    (texts, right)
+  }
+
+  #[test]
+  fn the_local_page_draws_its_hero_and_rows_at_a_narrow_and_a_wide_window() {
+    for width in [360.0, 1000.0] {
+      let (texts, right) = local_page_texts("ready", width);
+      assert!(right <= width + 0.5, "{width}: {right}");
+      for wanted in ["Local files", "Play", "Shuffle", "/demo/Music"] {
+        assert!(
+          texts.iter().any(|t| t == wanted),
+          "{width}: {wanted:?} in {texts:?}"
+        );
+      }
+      assert!(
+        texts.iter().any(|t| t.starts_with("120 songs")),
+        "{width}: {texts:?}"
+      );
+      // A folder is no album, artist or show: no follow control on the page.
+      assert!(!texts.iter().any(|t| t == "Follow" || t == "Following"));
+    }
+  }
+
+  #[test]
+  fn each_empty_state_of_the_local_page_draws_its_reason() {
+    for (scenario, words) in [
+      ("scanning", "Looking for songs…"),
+      ("missing", "was not found"),
+      ("empty", "No songs found in"),
+      ("nofolder", "No music folder is set"),
+    ] {
+      let (texts, _) = local_page_texts(scenario, 700.0);
+      assert!(
+        texts.iter().any(|t| t.contains(words)),
+        "{scenario}: {texts:?}"
+      );
     }
   }
 

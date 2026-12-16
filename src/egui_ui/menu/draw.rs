@@ -186,13 +186,14 @@ pub fn note_added(added: &mut Vec<String>, playlist: &str) -> bool {
   first
 }
 
-/// The Spotify track URIs the menu acts on: the one row's, or each selected row's in order.
+/// What a playlist takes for the songs the menu acts on (`Subject::playlist_uri`): the one row's,
+/// or each selected row's in order. A song file is its `spotify:local:` entry here, never `file://`.
 fn tracks_of(subject: &Subject) -> Vec<String> {
   let one = |subject: &Subject| {
     subject
-      .uri
+      .playlist_uri
       .clone()
-      .filter(|uri| uri.starts_with("spotify:track:"))
+      .filter(|uri| crate::egui_ui::model::can_join_playlist(uri))
   };
   if subject.group.is_empty() {
     one(subject).into_iter().collect()
@@ -545,16 +546,23 @@ fn playlists(
   ui.data_mut(|data| data.insert_temp(filter_id, filter.clone()));
   ui.add_space(6.0);
   let mut act = None;
-  let new = row(
-    ui,
-    palette,
-    ui.scope_id().with("new"),
-    Some((Icon::Plus, palette.text_2)),
-    "New playlist",
-    false,
-  );
-  if new.clicked() {
-    act = Some(Act::NewPlaylist);
+  let tracks: Vec<String> = ui
+    .data(|data| data.get_temp(id.with("tracks")))
+    .unwrap_or_default();
+  // "New playlist" builds from bare track ids: a local song would be lost, so it is not offered
+  // while a local entry is among the songs.
+  if tracks.iter().all(|uri| uri.starts_with("spotify:track:")) {
+    let new = row(
+      ui,
+      palette,
+      ui.scope_id().with("new"),
+      Some((Icon::Plus, palette.text_2)),
+      "New playlist",
+      false,
+    );
+    if new.clicked() {
+      act = Some(Act::NewPlaylist);
+    }
   }
   let terms = filter.trim().to_lowercase();
   let own = match place {
@@ -564,9 +572,6 @@ fn playlists(
   let mut any = false;
   let added: Vec<String> = ui
     .data(|data| data.get_temp(added_id(id)))
-    .unwrap_or_default();
-  let tracks: Vec<String> = ui
-    .data(|data| data.get_temp(id.with("tracks")))
     .unwrap_or_default();
   let record = crate::egui_ui::cache::membership_of(ui.ctx());
   let mut listed: Vec<String> = Vec::new();

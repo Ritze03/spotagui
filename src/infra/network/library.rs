@@ -404,13 +404,16 @@ async fn fetch_playlist_tracks_page(
   match spotify_get_typed_for::<Page<PlaylistItem>>(&path, &query).await {
     Ok(page) => {
       // Additive: keep who added each row and when, which the domain page drops.
+      // The page replaces what earlier reads recorded for its positions (an edit moves rows), and
+      // an empty answer still has to clear them.
       let metas = super::track_info::playlist_item_metas(&page);
-      if !metas.is_empty() {
-        app
-          .lock()
-          .await
-          .record_playlist_item_meta(playlist_id.id(), metas);
-      }
+      app.lock().await.record_playlist_page_meta(
+        playlist_id.id(),
+        page.offset,
+        page.items.len(),
+        page.total,
+        metas,
+      );
       Ok(PlaylistTracksPage::Api(page))
     }
     Err(error) => {
@@ -975,6 +978,7 @@ pub trait LibraryNetwork {
     playlist_id: PlaylistId<'static>,
     track_id: TrackId<'static>,
   );
+  async fn add_local_track_to_playlist(&mut self, playlist_id: PlaylistId<'static>, uri: String);
   async fn remove_track_from_playlist_at_position(
     &mut self,
     playlist_id: PlaylistId<'static>,
@@ -2073,6 +2077,48 @@ impl LibraryNetwork for Network {
             ));
           }
 
+          playlist_name
+            .map(|name| app.strings().status.infra.playlist_added_named(&name))
+            .unwrap_or_else(|| app.strings().status.infra.playlist_added.to_string())
+        };
+        self.show_status_message(status_message, 3).await;
+      }
+      Err(e) => {
+        self.handle_error(anyhow!(e)).await;
+        // The window may already show the row: read the true list back.
+        self
+          .app
+          .lock()
+          .await
+          .reload_playlist_after_add(&playlist_id);
+      }
+    }
+  }
+
+  /// [`Self::add_track_to_playlist`] for a `spotify:local:` uri, which has no track id. The same
+  /// request and the same tail; a refusal from Spotify's service is an error on the error route
+  /// (`handle_error`), never a silent drop, and the open list is read back.
+  async fn add_local_track_to_playlist(&mut self, playlist_id: PlaylistId<'static>, uri: String) {
+    match self.playlist_add_uris(playlist_id.id(), &[uri]).await {
+      Ok(_) => {
+        let status_message = {
+          let mut app = self.app.lock().await;
+          let playlist_name = app
+            .all_playlists()
+            .iter()
+            .find(|playlist| playlist.id.as_deref() == Some(playlist_id.id()))
+            .map(|playlist| playlist.name.clone());
+          // As in `add_track_to_playlist`: the row lands at the end, past every cached page.
+          app.mark_playlist_track_pages_stale(&playlist_id);
+          if app.reload_playlist_after_add(&playlist_id) {
+            // The window's list was read again from its first page.
+          } else if app.is_current_route_playlist_track_table_for(&playlist_id) {
+            let playlist_offset = app.playlist_offset;
+            app.dispatch(IoEvent::GetPlaylistItems(
+              playlist_id.id().to_string(),
+              playlist_offset,
+            ));
+          }
           playlist_name
             .map(|name| app.strings().status.infra.playlist_added_named(&name))
             .unwrap_or_else(|| app.strings().status.infra.playlist_added.to_string())
@@ -3408,6 +3454,129 @@ mod tests {
     assert_eq!(cached.slice_positions(0, 50).len(), 3);
     assert_eq!(cached.slice_positions(50, 50).len(), 0);
     assert!(!cached.has_next(0, 50));
+  }
+
+  /// Answers one request and hands back the whole of it (head and body).
+  async fn serve_one_capturing(
+    status: &'static str,
+    body: &'static str,
+  ) -> (String, tokio::task::JoinHandle<String>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+      let (mut stream, _) = listener.accept().await.unwrap();
+      let mut request = Vec::new();
+      let mut chunk = [0u8; 4096];
+      loop {
+        let n = stream.read(&mut chunk).await.unwrap();
+        request.extend_from_slice(&chunk[..n]);
+        let text = String::from_utf8_lossy(&request).to_string();
+        let Some((head, rest)) = text.split_once("\r\n\r\n") else {
+          continue;
+        };
+        let wanted = head
+          .lines()
+          .find_map(|line| {
+            line
+              .to_ascii_lowercase()
+              .strip_prefix("content-length:")
+              .and_then(|value| value.trim().parse::<usize>().ok())
+          })
+          .unwrap_or(0);
+        if rest.len() >= wanted || n == 0 {
+          break;
+        }
+      }
+      let response = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+      );
+      stream.write_all(response.as_bytes()).await.unwrap();
+      String::from_utf8_lossy(&request).to_string()
+    });
+    (base_url, server)
+  }
+
+  const LOCAL_URI: &str = "spotify:local:Daft+Punk:Random+Access+Memories:Get+Lucky:369";
+
+  #[tokio::test]
+  async fn adding_a_local_uri_to_a_playlist_sends_exactly_that_string() {
+    let (base_url, server) = serve_one_capturing("200 OK", r#"{"snapshot_id":"x"}"#).await;
+    let (mut network, _fake) = read_items_network(base_url);
+
+    tokio::time::timeout(
+      Duration::from_secs(30),
+      network.handle_network_event(IoEvent::AddTrackToPlaylist(
+        search_playlist_id().id().to_string(),
+        LOCAL_URI.to_string(),
+      )),
+    )
+    .await
+    .expect("the add must end");
+
+    let request = server.await.unwrap();
+    assert!(
+      request.starts_with("POST /v1/playlists/37i9dQZF1DX4WYpdgoIcn6/items"),
+      "{request}"
+    );
+    let body = request.split_once("\r\n\r\n").unwrap().1;
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(body, json!({ "uris": [LOCAL_URI] }));
+    let app = network.app.lock().await;
+    assert_eq!(app.api_error(), "");
+    assert!(!app.status_message_is_error());
+    assert!(app.status_message().is_some(), "the success is announced");
+  }
+
+  #[tokio::test]
+  async fn a_refused_local_add_surfaces_as_an_error() {
+    let (base_url, server) = serve_one_capturing(
+      "400 Bad Request",
+      r#"{"error":{"status":400,"message":"Invalid track uri"}}"#,
+    )
+    .await;
+    let (mut network, _fake) = read_items_network(base_url);
+
+    tokio::time::timeout(
+      Duration::from_secs(30),
+      network.add_local_track_to_playlist(search_playlist_id(), LOCAL_URI.to_string()),
+    )
+    .await
+    .expect("the add must end");
+    server.await.unwrap();
+
+    let app = network.app.lock().await;
+    assert!(
+      app.api_error().contains("Invalid track uri"),
+      "the refusal is shown, got {:?}",
+      app.api_error()
+    );
+  }
+
+  #[tokio::test]
+  async fn the_positioned_add_passes_a_local_uri_through_unchanged() {
+    let (base_url, server) = serve_one_capturing("200 OK", r#"{"snapshot_id":"x"}"#).await;
+    let (mut network, _fake) = read_items_network(base_url);
+
+    tokio::time::timeout(
+      Duration::from_secs(30),
+      network.add_tracks_to_playlist_at(
+        search_playlist_id(),
+        vec![LOCAL_URI.to_string(), "spotify:track:abc".to_string()],
+        2,
+      ),
+    )
+    .await
+    .expect("the add must end");
+
+    let request = server.await.unwrap();
+    let body: serde_json::Value =
+      serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(
+      body,
+      json!({ "uris": [LOCAL_URI, "spotify:track:abc"], "position": 2 })
+    );
   }
 }
 

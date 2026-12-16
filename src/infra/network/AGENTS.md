@@ -56,7 +56,18 @@ worth knowing before adding an event:
   `audio-attributes/v1/audio-features`; the first "not there" answer switches it off for the session
   (`audio_features_available`).
 - Added-at / added-by of playlist rows are recorded in `fetch_playlist_tracks_page` (the one funnel
-  every page read goes through) into `App.track_info`, by raw playlist position.
+  every page read goes through) into `App.track_info`, by raw playlist position. The same record
+  carries `local_uri` for a local-file row (`spotify:local:...`): its typed track has a null `id`,
+  so `TrackInfo.uri` stays `None` (consumers read `Some(uri)` as a playable Spotify track) and the
+  router's `local_track` hands the uri through the track's `href`. Each page read replaces what
+  earlier reads recorded for its positions and for everything past `total`
+  (`record_playlist_page_meta`), because an edit moves rows and a stale uri would address the wrong
+  one. Read it with `App::playlist_item_local_uri[_for_row]`; the pure uri build/parse/match is
+  `core/local_entry.rs`.
+- `AddTrackToPlaylist` with a `spotify:local:` uri has its own arm in `handle_network_event`
+  (`add_local_track_to_playlist`): `ids::track_id` cannot read it and the add used to be dropped
+  silently. It posts the uri as it is; the user confirmed in the real app that the service accepts adds and
+  removals of local entries, and a refusal still goes through `handle_error` like any failed add.
 - `MoveLibraryItem(item, before, into_folder)` and `CreateLibraryFolder(name)` edit the rootlist
   (`PUT me/playlists/order`, `POST me/playlists/folders`); both fetch `GetPlaylists` afterwards, a
   failed move too. Addressing is by identity (`spotify:playlist:..`, `spotify:folder:<group id>`);

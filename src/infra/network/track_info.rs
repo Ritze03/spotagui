@@ -206,7 +206,21 @@ pub(super) async fn fetch_track_features(app: Arc<Mutex<App>>, uris: Vec<String>
   app.lock().await.finish_track_features_run(generation);
 }
 
-/// The added-at / added-by of each item of a raw playlist page (`(raw position, meta)`).
+/// The `spotify:local:...` uri of a local-file row. The typed track has no field for it (its `id`
+/// is null), so the router's `local_track` (`infra/spotify/playlists.rs`) puts it in the track's
+/// `href`, which nothing else reads for a playlist row.
+fn local_row_uri(item: &rspotify::model::playlist::PlaylistItem) -> Option<String> {
+  match item.item.as_ref()? {
+    rspotify::model::PlayableItem::Track(track) if track.is_local => track
+      .href
+      .as_deref()
+      .filter(|uri| crate::core::local_entry::is_local_uri(uri))
+      .map(str::to_string),
+    _ => None,
+  }
+}
+
+/// The added-at / added-by (and local uri) of each item of a raw playlist page (`(raw position, meta)`).
 pub(crate) fn playlist_item_metas(
   page: &rspotify::model::page::Page<rspotify::model::playlist::PlaylistItem>,
 ) -> Vec<(u32, PlaylistItemMeta)> {
@@ -223,8 +237,9 @@ pub(crate) fn playlist_item_metas(
           .as_ref()
           .and_then(|user| user.display_name.clone())
           .filter(|name| Some(name.as_str()) != item.added_by.as_ref().map(|user| user.id.id())),
+        local_uri: local_row_uri(item),
       };
-      (meta.added_at.is_some() || meta.added_by.is_some())
+      (meta.added_at.is_some() || meta.added_by.is_some() || meta.local_uri.is_some())
         .then_some((page.offset + index as u32, meta))
     })
     .collect()
@@ -285,5 +300,69 @@ mod tests {
       metas[1].1.added_at.as_deref(),
       Some("2020-01-01T00:00:00+00:00")
     );
+  }
+
+  #[allow(deprecated)]
+  #[test]
+  fn a_playlist_page_with_local_rows_records_their_uris_by_position_and_not_as_track_uris() {
+    use crate::core::test_helpers::full_track;
+    use rspotify::model::PlayableItem;
+    let local_uri = "spotify:local:Some+Artist:An+Album:A+Song:187";
+    let spotify_row = |id: &str| PlaylistItem {
+      item: Some(PlayableItem::Track(full_track(id, "S"))),
+      ..Default::default()
+    };
+    let local_row = |uri: Option<&str>| {
+      let mut track = full_track("0000000000000000000000", "A Song");
+      track.id = None;
+      track.is_local = true;
+      track.href = uri.map(str::to_string);
+      PlaylistItem {
+        item: Some(PlayableItem::Track(track)),
+        is_local: true,
+        ..Default::default()
+      }
+    };
+    let page = Page {
+      href: String::new(),
+      items: vec![
+        spotify_row("0000000000000000000001"),
+        local_row(Some(local_uri)),
+        spotify_row("0000000000000000000002"),
+        local_row(None),
+      ],
+      limit: 4,
+      next: None,
+      offset: 20,
+      previous: None,
+      total: 24,
+    };
+    let metas = playlist_item_metas(&page);
+    assert_eq!(
+      metas.len(),
+      1,
+      "a local row with no uri and a Spotify row are left out"
+    );
+    assert_eq!(metas[0].0, 21);
+    assert_eq!(metas[0].1.local_uri.as_deref(), Some(local_uri));
+    assert_eq!(metas[0].1.added_at, None);
+
+    // The table's own row for it keeps no Spotify uri, so nothing plays it by mistake.
+    let PlayableItem::Track(track) = page.items[1].item.as_ref().unwrap() else {
+      panic!();
+    };
+    assert_eq!(crate::core::plugin_api::TrackInfo::from(track).uri, None);
+
+    let (mut app, _rx) = {
+      let (tx, rx) = std::sync::mpsc::channel();
+      (
+        App::new(tx, crate::core::user_config::UserConfig::new(), None),
+        rx,
+      )
+    };
+    app.record_playlist_page_meta("pl", 20, page.items.len(), page.total, metas);
+    assert_eq!(app.playlist_item_local_uri("pl", 21), Some(local_uri));
+    assert_eq!(app.playlist_item_local_uri("pl", 20), None);
+    assert_eq!(app.playlist_item_local_uri("pl", 23), None);
   }
 }
