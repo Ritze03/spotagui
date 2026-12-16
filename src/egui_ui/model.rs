@@ -338,6 +338,15 @@ pub struct Node {
 pub struct LibraryView {
   /// Playlists and folders as the Spotify rootlist has them, pinned ones first.
   pub playlists: Vec<Node>,
+  /// The same tree in the rootlist's own order: no pinned playlist lifted out of its place, no
+  /// sidebar sort. "Custom order" draws from it, so a drag names real neighbours. Empty in a page
+  /// cache written before it existed (`tree` then falls back to `playlists`).
+  #[serde(default)]
+  pub custom: Vec<Node>,
+  /// The playlists the rootlist does not list (they sit at the end of the root): the engine
+  /// cannot move them or move anything before them.
+  #[serde(default)]
+  pub unlisted: Vec<String>,
   pub albums: Vec<Card>,
   /// More albums, artists or podcasts exist than are loaded.
   pub albums_more: bool,
@@ -377,6 +386,20 @@ fn unique_paths<'a>(paths: Vec<(&'a Card, Vec<&'a str>)>) -> Vec<(&'a Card, Vec<
 }
 
 impl LibraryView {
+  /// The tree a sort draws from: the rootlist's own order for Custom, else the sorted one.
+  pub fn tree(&self, custom: bool) -> &[Node] {
+    if custom && !self.custom.is_empty() {
+      &self.custom
+    } else {
+      &self.playlists
+    }
+  }
+
+  /// Whether the Custom tree is there (not the case for a page cache of an older build).
+  pub fn has_custom(&self) -> bool {
+    !self.custom.is_empty() || self.playlists.is_empty()
+  }
+
   /// Every playlist card with the names of the folders it sits in, outermost first.
   pub fn playlist_paths(&self) -> Vec<(&Card, Vec<&str>)> {
     fn walk<'a>(
@@ -408,6 +431,11 @@ impl LibraryView {
 
   /// Every playlist card, folders flattened (the Home shelf and the open-page lookup).
   pub fn playlist_cards(&self) -> Vec<&Card> {
+    Self::playlist_cards_of(&self.playlists)
+  }
+
+  /// [`Self::playlist_cards`] of the tree `tree` (see [`Self::tree`]).
+  pub fn playlist_cards_of(tree: &[Node]) -> Vec<&Card> {
     fn walk<'a>(nodes: &'a [Node], out: &mut Vec<&'a Card>) {
       for node in nodes {
         if node.card.kind == CardKind::Folder {
@@ -418,7 +446,7 @@ impl LibraryView {
       }
     }
     let mut out = Vec::new();
-    walk(&self.playlists, &mut out);
+    walk(tree, &mut out);
     out
   }
 }

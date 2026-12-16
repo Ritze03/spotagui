@@ -71,6 +71,8 @@ fn drop_node(nodes: &mut Vec<Node>, uri: &str) {
 pub fn forget_playlist(snapshot: &mut Snapshot, uri: &str) {
   let library = Arc::make_mut(&mut snapshot.library);
   drop_node(&mut library.playlists, uri);
+  drop_node(&mut library.custom, uri);
+  library.unlisted.retain(|held| held != uri);
   library.editable.retain(|held| held != uri);
   library.owned.retain(|held| held != uri);
   library.played.remove(uri);
@@ -142,6 +144,7 @@ pub fn optimistic(
     Call::RenamePlaylist { playlist, name } => {
       let library = Arc::make_mut(&mut snapshot.library);
       rename_node(&mut library.playlists, playlist, name);
+      rename_node(&mut library.custom, playlist, name);
       on_playlist(snapshot, playlist, |view| view.title = name.clone());
     }
     Call::DescribePlaylist {
@@ -159,6 +162,13 @@ pub fn optimistic(
     | Call::CancelContextSwitch => {}
     Call::MoveLibraryItem { item, before, into } => {
       let library = Arc::make_mut(&mut snapshot.library);
+      // Both trees: the rootlist's own order (what Custom order draws) and the sorted one.
+      move_node(
+        &mut library.custom,
+        item,
+        before.as_deref(),
+        into.as_deref(),
+      );
       move_node(
         &mut library.playlists,
         item,
@@ -733,5 +743,53 @@ mod move_tests {
       snapshot.collections.playlist.as_ref().unwrap().tracks.len(),
       3
     );
+  }
+}
+
+#[cfg(test)]
+mod custom_move_tests {
+  use super::*;
+  use crate::egui_ui::model::{Card, CardKind, LibraryView, Node};
+
+  fn leaf(uri: &str) -> Node {
+    Node {
+      card: Card {
+        kind: CardKind::Playlist,
+        uri: uri.into(),
+        name: uri.into(),
+        sub: String::new(),
+        image_url: None,
+        pinned: false,
+      },
+      children: Vec::new(),
+    }
+  }
+
+  #[test]
+  fn a_move_changes_the_custom_tree_so_the_dropped_card_stays_where_it_was_dropped() {
+    let mut snapshot = Snapshot::default();
+    let tree = vec![leaf("a"), leaf("b"), leaf("c")];
+    snapshot.library = Arc::new(LibraryView {
+      // The sorted tree has another order (a pin lifted `c`).
+      playlists: vec![leaf("c"), leaf("a"), leaf("b")],
+      custom: tree,
+      ..LibraryView::default()
+    });
+    optimistic(
+      &mut snapshot,
+      &Call::MoveLibraryItem {
+        item: "a".into(),
+        before: None,
+        into: None,
+      },
+      |_, _| None,
+    );
+    let order: Vec<&str> = snapshot
+      .library
+      .tree(true)
+      .iter()
+      .map(|node| node.card.uri.as_str())
+      .collect();
+    assert_eq!(order, ["b", "c", "a"]);
   }
 }

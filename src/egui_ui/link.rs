@@ -48,6 +48,8 @@ pub enum Command {
   ScrollSpeed(u16),
   /// The Library's "Folders first", spotagui's own setting.
   FoldersFirst(bool),
+  /// The Library's sort for the playlists, remembered in `settings.yml`.
+  LibrarySort(super::pages::Sort),
   /// A collection page's sort changed: remember it under the page's key (`settings.yml`,
   /// `collection_sorts`); the page's own order forgets it.
   RememberSort(String, super::pages::TrackSort),
