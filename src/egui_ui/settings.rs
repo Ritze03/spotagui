@@ -8,6 +8,7 @@
 
 use super::nav::Page;
 use super::pages::Sort as LibrarySort;
+use super::pages::TabOrder;
 use super::pages::TrackSort;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -205,6 +206,14 @@ pub fn scroll_percent() -> u16 {
 }
 
 impl Settings {
+  /// The Playlists tab's order as the window uses it.
+  pub fn playlists_tab(&self) -> super::pages::PlaylistsTab {
+    super::pages::PlaylistsTab {
+      order: self.playlists_tab_order,
+      pinned_first: self.playlists_pinned_first,
+    }
+  }
+
   /// The maximum volume, clamped to what Preferences offers.
   pub fn volume_cap(&self) -> u8 {
     self.max_volume.clamp(super::volume::MIN_CAP, 100)
@@ -279,6 +288,13 @@ settings! {
   /// damaged value reads as the default, the library's own order.
   #[serde(deserialize_with = "lenient")]
   library_sort: LibrarySort = LibrarySort::default(),
+  /// How the left column's Playlists tab is ordered: the Library page's order (the default) or the
+  /// last listened playlist first. A damaged value reads as the default.
+  #[serde(deserialize_with = "lenient")]
+  playlists_tab_order: TabOrder = TabOrder::default(),
+  /// With "Last listened", pinned playlists stay above the others (on by default).
+  #[serde(deserialize_with = "lenient_true")]
+  playlists_pinned_first: bool = true,
   /// The sort each collection page was left in (a playlist sorted by Added, newest first, say),
   /// keyed by `collection::sort_key` (`playlist:<uri>`, `liked`, ...). Only the window's view is
   /// ordered: the playlist on Spotify keeps its own order. A page in its own order has no entry;
@@ -555,6 +571,33 @@ mod tests {
     handle.update(|s| s.folders_first = false);
     handle.wait_saved();
     assert!(!load(dir.path()).folders_first);
+  }
+
+  #[test]
+  fn the_playlists_tab_order_defaults_to_the_librarys_survives_a_round_trip_and_reads_damage_as_default(
+  ) {
+    let default = Settings::default().playlists_tab();
+    assert_eq!(default, crate::egui_ui::pages::PlaylistsTab::default());
+    assert_eq!(default.order, TabOrder::Library);
+    assert!(default.pinned_first);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+      dir.path().join(FILE),
+      "playlists_tab_order: sideways\nplaylists_pinned_first: sideways\nfolders_first: false\n",
+    )
+    .unwrap();
+    let loaded = load(dir.path());
+    assert_eq!(loaded.playlists_tab(), default);
+    assert!(!loaded.folders_first, "the other values are kept");
+    let handle = SettingsHandle::new(dir.path().to_path_buf(), loaded);
+    handle.update(|s| {
+      s.playlists_tab_order = TabOrder::LastListened;
+      s.playlists_pinned_first = false;
+    });
+    handle.wait_saved();
+    let again = load(dir.path()).playlists_tab();
+    assert_eq!(again.order, TabOrder::LastListened);
+    assert!(!again.pinned_first);
   }
 
   #[test]

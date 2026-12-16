@@ -48,6 +48,10 @@ pub enum Command {
   ScrollSpeed(u16),
   /// The Library's "Folders first", spotagui's own setting.
   FoldersFirst(bool),
+  /// How the Playlists tab is ordered, spotagui's own setting.
+  PlaylistsTabOrder(super::pages::TabOrder),
+  /// Whether pinned playlists lead the Playlists tab in "Last listened", spotagui's own setting.
+  PlaylistsPinnedFirst(bool),
   /// The Library's sort for the playlists, remembered in `settings.yml`.
   LibrarySort(super::pages::Sort),
   /// A collection page's sort changed: remember it under the page's key (`settings.yml`,

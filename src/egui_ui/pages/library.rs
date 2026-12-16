@@ -73,6 +73,33 @@ pub enum Sort {
   Recent,
 }
 
+/// How the left column's Playlists tab is ordered (Preferences > Library > Playlists).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabOrder {
+  /// The Library page's order, its sort and "Folders first" included.
+  #[default]
+  Library,
+  /// The playlist played most recently first (`now/rail.rs:level_order`); Liked Songs stays first.
+  LastListened,
+}
+
+/// The Playlists tab's order and whether pinned playlists lead it (only "Last listened" reads it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaylistsTab {
+  pub order: TabOrder,
+  pub pinned_first: bool,
+}
+
+impl Default for PlaylistsTab {
+  fn default() -> Self {
+    PlaylistsTab {
+      order: TabOrder::Library,
+      pinned_first: true,
+    }
+  }
+}
+
 /// How the cards of a level are ordered: the sort, and whether folders lead whatever it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Order {
@@ -100,6 +127,8 @@ pub struct State {
   sort: Sort,
   /// "Folders first" (on by default); the window seeds it from the settings and saves a change.
   pub folders_first: bool,
+  /// How the left column's Playlists tab is ordered; the window copies it from the settings.
+  pub tab: PlaylistsTab,
   /// The folders opened, outermost first (their URIs).
   folders: Vec<String>,
   /// The folders the history last knew about: what `follow` and `changed` compare with.
@@ -138,6 +167,7 @@ impl Default for State {
       filter: String::new(),
       sort: Sort::default(),
       folders_first: true,
+      tab: PlaylistsTab::default(),
       folders: Vec::new(),
       synced: Vec::new(),
       asked_at: 0,
@@ -153,8 +183,8 @@ impl State {
     self.sort = sort;
   }
 
-  /// The sort and "Folders first" the page shows its cards in (the left column's Playlists tab
-  /// follows them).
+  /// The sort and "Folders first" the page shows its cards in. The left column's Playlists tab
+  /// follows them in "Library order"; "Last listened" ignores them (`now/rail.rs:level_order`).
   pub fn order(&self) -> Order {
     Order {
       sort: self.sort,

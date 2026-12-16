@@ -24,7 +24,7 @@ pub(crate) mod visualizer;
 #[cfg(test)]
 pub use collection::content_of;
 pub use collection::Content;
-pub use library::{arrange, Order, Sort, LIKED_URI, UNLISTED_NOTICE};
+pub use library::{arrange, Order, PlaylistsTab, Sort, TabOrder, LIKED_URI, UNLISTED_NOTICE};
 pub use lyrics::Env as LyricsEnv;
 pub use lyrics::{sync as lyrics_sync, timing as lyrics_timing};
 pub use table::Sort as TrackSort;
