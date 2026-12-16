@@ -144,6 +144,9 @@ struct Session {
   last_context: Option<String>,
   /// When a Previous was last left to the player: its track change is the user's.
   manual_at: Option<Instant>,
+  /// Local starts in a row that failed with no file confirmed and no Spotify song of the playlist
+  /// playing in between: bounds the walk over broken files (`mixed_failed_out`).
+  failed_starts: usize,
 }
 
 /// The order of one playlist, kept after a session ends so a restart costs no read.
@@ -805,6 +808,7 @@ impl App {
       foreign_ticks: 0,
       last_context: None,
       manual_at: None,
+      failed_starts: 0,
     };
     // A whole-playlist start with shuffle on begins at a random song: nothing to aim at, and no
     // local song comes first.
@@ -1388,6 +1392,7 @@ impl App {
       foreign_ticks: 0,
       last_context: None,
       manual_at: None,
+      failed_starts: 0,
     });
   }
 
@@ -1528,6 +1533,7 @@ impl App {
       }
     }
     session.index = found;
+    session.failed_starts = 0;
     session.played.insert(found);
     plan::remember(&mut session.history, Played::Spotify(uri.to_owned()));
     true
@@ -1901,11 +1907,13 @@ impl App {
     };
     let mut seen = confirmed;
     let mut ended = false;
+    let mut failed = false;
     // A start that was refused or could not decode reports it: no waiting out the patience.
     let refused = !confirmed && obs.local_failures > failures;
     if refused {
       log::info!("[mixed] a local start failed (reported): moving on");
       ended = true;
+      failed = true;
     }
     match obs.local.as_ref().filter(|_| !refused) {
       Some(local) => {
@@ -1917,6 +1925,7 @@ impl App {
         } else if !seen && local.advancing && now.duration_since(since) > FILE_PATIENCE {
           log::info!("[mixed] a local start failed: moving on");
           ended = true;
+          failed = true;
         }
       }
       None => {
@@ -1930,23 +1939,33 @@ impl App {
         } else if now.duration_since(since) > FILE_PATIENCE {
           log::info!("[mixed] a local start failed: moving on");
           ended = true;
+          failed = true;
         }
       }
     }
     if seen && !confirmed {
-      if let Some(Phase::Local { confirmed, .. }) =
-        self.mixed.session.as_mut().map(|s| &mut s.phase)
-      {
-        *confirmed = true;
+      if let Some(session) = self.mixed.session.as_mut() {
+        session.failed_starts = 0;
+        if let Phase::Local { confirmed, .. } = &mut session.phase {
+          *confirmed = true;
+        }
       }
     }
     if ended {
       let repeat = obs.decoded_repeat;
       if !seen && self.mixed_spotify_plays_on(obs, from_uri) {
+        if let Some(session) = self.mixed.session.as_mut() {
+          session.failed_starts = 0;
+        }
         return;
       }
+      if failed {
+        if let Some(session) = self.mixed.session.as_mut() {
+          session.failed_starts += 1;
+        }
+      }
       self.mixed_latch_local();
-      self.mixed_continue_after_local(entry, false, repeat);
+      self.mixed_continue_after_local(entry, false, failed, repeat);
     }
   }
 
@@ -1990,8 +2009,35 @@ impl App {
     true
   }
 
-  /// What follows a local song, at its end or when Next is pressed.
-  fn mixed_continue_after_local(&mut self, entry: Option<usize>, pressed: bool, repeat: Repeat) {
+  /// Whether the walk over broken files is over: as many starts in a row failed as the order has
+  /// local entries, so the next local start would only go round again. The session ends with one
+  /// message. Why only checked before a local start: a Spotify song after the broken files is
+  /// reached first, however many files fail on the way.
+  fn mixed_failed_out(&mut self) -> bool {
+    let Some(session) = self.mixed.session.as_ref() else {
+      return false;
+    };
+    let locals = session.order.iter().filter(|e| e.is_local()).count();
+    if session.failed_starts < locals {
+      return false;
+    }
+    self.mixed_end("every local song failed to start");
+    self.set_status_message(
+      "None of the local songs could be played: the playlist stopped".to_owned(),
+      6,
+    );
+    true
+  }
+
+  /// What follows a local song, at its end or when Next is pressed. `failed`: the file never
+  /// started, so repeat one does not repeat it and the walk is bounded (`mixed_failed_out`).
+  fn mixed_continue_after_local(
+    &mut self,
+    entry: Option<usize>,
+    pressed: bool,
+    failed: bool,
+    repeat: Repeat,
+  ) {
     // The own queue first.
     if let Some(head) = self.native_queue.first().cloned() {
       match head.uri.as_deref() {
@@ -2018,25 +2064,41 @@ impl App {
     let current = entry.unwrap_or(session.index);
     if session.shuffle {
       session.resume_at = None;
+      // The shuffle goes on with Spotify; with no Spotify song in the order there is nothing to
+      // go on with.
+      if failed && !session.order.iter().any(|e| e.kind == Kind::Spotify) {
+        self.mixed_end("every local song failed to start");
+        self.set_status_message(
+          "None of the local songs could be played: the playlist stopped".to_owned(),
+          6,
+        );
+        return;
+      }
       self.mixed_resume_shuffled();
       return;
     }
     // An edit removed the file's own entry while it played: what followed it comes next.
     if let Some(next) = session.resume_at.take() {
       if session.order.get(next).is_some_and(|e| e.is_local()) {
+        if failed && self.mixed_failed_out() {
+          return;
+        }
         self.mixed_start_local(Some(next), None, "after an edit");
       } else if session.order.get(next).is_some() {
         self.mixed_resume_context(next);
       }
       return;
     }
-    let step = if pressed {
+    let step = if pressed || failed {
       plan::step_next_pressed(&session.order, current, repeat)
     } else {
       plan::step_forward(&session.order, current, repeat)
     };
     match step {
       Step::To(next) if session.order[next].is_local() => {
+        if failed && self.mixed_failed_out() {
+          return;
+        }
         self.mixed_start_local(Some(next), None, "after a local song")
       }
       Step::To(next) => self.mixed_resume_context(next),
@@ -2050,7 +2112,7 @@ impl App {
         }
       }
       Step::End => {
-        if pressed {
+        if pressed && !failed {
           // A press at the last entry changes nothing.
           return;
         }
@@ -2202,7 +2264,7 @@ impl App {
         log::info!("[mixed] next pressed during a local song");
         // Not latched here: a press at the last entry changes nothing, and a latched session
         // would never end. Whatever starts next latches (or takes down) the old session itself.
-        self.mixed_continue_after_local(entry, true, repeat);
+        self.mixed_continue_after_local(entry, true, false, repeat);
         true
       }
       Transport::Previous | Transport::ForcePrevious => {
@@ -4647,5 +4709,169 @@ mod tests {
       None,
     ));
     assert!(app.native_queue.is_empty());
+  }
+
+  // ---- failed starts: never repeated, bounded ----
+
+  /// A session of `order` started at its entry `at` (a click), the shuffle as given.
+  fn clicked(order: Vec<Entry>, at: usize, shuffle: bool) -> (App, Receiver<IoEvent>) {
+    let (mut app, rx) = mixed_app();
+    let name = order[at].uri.clone();
+    let file = order[at].file.clone();
+    app.mixed_play(MixedPlay {
+      playlist: LIST.to_owned(),
+      order: Some(order),
+      shown: None,
+      shuffle: Some(shuffle),
+      target: Target::Entry {
+        uri: name,
+        position: Some(at),
+        file,
+      },
+    });
+    app.claim_decoded_sink(Source::Local);
+    (app, rx)
+  }
+
+  /// The file that plays now fails to start (reported), the repeat mode as given.
+  fn fail_start(app: &mut App, repeat: Repeat) {
+    app.mixed_note_local_start_failed();
+    let obs = Observation {
+      local_failures: app.mixed.local_failures,
+      decoded_repeat: repeat,
+      ..Observation::default()
+    };
+    at(app, obs);
+  }
+
+  fn file_starts(events: &[IoEvent]) -> usize {
+    events
+      .iter()
+      .filter(|e| matches!(e, IoEvent::StartPlayback(None, Some(uris), Some(0)) if uris[0].starts_with("file:")))
+      .count()
+  }
+
+  #[test]
+  fn a_failed_file_under_repeat_one_is_stepped_over_to_the_next_song() {
+    let (mut app, rx) = clicked(vec![sp("r1"), lo("r3"), sp("r5")], 1, false);
+    drain(&rx);
+    fail_start(&mut app, Repeat::One);
+    let events = drain(&rx);
+    assert_eq!(
+      file_starts(&events),
+      0,
+      "the broken file is not started again"
+    );
+    assert!(events.iter().any(|e| is_context_start(e, "r5")));
+    assert_eq!(app.mixed_context(), Some(LIST));
+  }
+
+  #[test]
+  fn a_failed_file_that_times_out_under_repeat_one_is_stepped_over_too() {
+    let (mut app, rx) = clicked(vec![sp("r1"), lo("r3"), sp("r5")], 1, false);
+    drain(&rx);
+    let obs = Observation {
+      decoded_repeat: Repeat::One,
+      ..Observation::default()
+    };
+    app.mixed_apply(
+      &obs,
+      Instant::now() + FILE_PATIENCE + Duration::from_secs(1),
+    );
+    let events = drain(&rx);
+    assert_eq!(file_starts(&events), 0);
+    assert!(events.iter().any(|e| is_context_start(e, "r5")));
+  }
+
+  #[test]
+  fn a_failed_last_file_under_repeat_one_ends_the_session_and_releases_the_sink() {
+    let (mut app, rx) = clicked(vec![sp("r1"), lo("r3")], 1, false);
+    drain(&rx);
+    fail_start(&mut app, Repeat::One);
+    assert_eq!(file_starts(&drain(&rx)), 0);
+    assert_eq!(app.mixed_context(), None);
+    assert!(!app.decoded_sink_claimed());
+  }
+
+  #[test]
+  fn a_healthy_file_under_repeat_one_still_repeats() {
+    let (mut app, rx) = clicked(vec![sp("r1"), lo("r3"), sp("r5")], 1, false);
+    drain(&rx);
+    at(&mut app, file_obs("r3", false, false));
+    let mut ended = file_obs("r3", false, true);
+    ended.decoded_repeat = Repeat::One;
+    at(&mut app, ended);
+    let events = drain(&rx);
+    assert_eq!(events.len(), 1);
+    assert!(is_file_start(&events[0], "r3"));
+  }
+
+  #[test]
+  fn repeat_all_over_only_broken_files_ends_after_one_round_with_one_message() {
+    let (mut app, rx) = clicked(vec![lo("a"), lo("b")], 0, false);
+    drain(&rx);
+    fail_start(&mut app, Repeat::All);
+    let events = drain(&rx);
+    assert!(is_file_start(&events[0], "b"));
+    assert_eq!(app.mixed_context(), Some(LIST));
+    fail_start(&mut app, Repeat::All);
+    assert_eq!(file_starts(&drain(&rx)), 0, "no third start");
+    assert_eq!(app.mixed_context(), None);
+    assert!(!app.decoded_sink_claimed());
+    assert!(app
+      .status_message()
+      .is_some_and(|m| m.contains("None of the local songs")));
+    // Later ticks start nothing.
+    fail_start(&mut app, Repeat::All);
+    assert!(drain(&rx).is_empty());
+  }
+
+  #[test]
+  fn broken_files_never_cut_off_a_spotify_song_that_can_be_reached() {
+    let (mut app, rx) = clicked(vec![lo("a"), lo("b"), sp("s")], 0, false);
+    drain(&rx);
+    fail_start(&mut app, Repeat::All);
+    assert!(is_file_start(&drain(&rx)[0], "b"));
+    fail_start(&mut app, Repeat::All);
+    assert!(drain(&rx).iter().any(|e| is_context_start(e, "s")));
+    assert_eq!(app.mixed_context(), Some(LIST));
+  }
+
+  #[test]
+  fn a_shuffle_with_only_broken_files_ends_the_session_and_releases_the_sink() {
+    let (mut app, rx) = clicked(vec![lo("a"), lo("b")], 0, true);
+    drain(&rx);
+    fail_start(&mut app, Repeat::Off);
+    assert_eq!(app.mixed_context(), None);
+    assert!(!app.decoded_sink_claimed());
+    assert!(app
+      .status_message()
+      .is_some_and(|m| m.contains("None of the local songs")));
+    assert!(drain(&rx).is_empty());
+  }
+
+  #[test]
+  fn a_shuffle_with_a_broken_file_and_a_spotify_song_goes_on_with_spotify() {
+    let (mut app, rx) = clicked(vec![lo("a"), sp("s")], 0, true);
+    drain(&rx);
+    fail_start(&mut app, Repeat::Off);
+    assert_eq!(app.mixed_context(), Some(LIST));
+    assert_eq!(file_starts(&drain(&rx)), 0);
+  }
+
+  #[test]
+  fn a_broken_queued_file_under_repeat_one_is_dropped_and_the_playlist_goes_on() {
+    let (mut app, rx) = adopted(two_in_a_row(), "r1");
+    app.native_queue.push(queued_track(&file("q"), "q"));
+    at(&mut app, spotify_obs("r1", 300));
+    assert!(is_file_start(&drain(&rx)[0], "q"));
+    fail_start(&mut app, Repeat::One);
+    let events = drain(&rx);
+    assert_eq!(
+      file_starts(&events),
+      0,
+      "the queued file is not started again"
+    );
+    assert!(events.iter().any(|e| is_context_start(e, "r2")));
   }
 }
