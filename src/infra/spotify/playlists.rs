@@ -891,6 +891,10 @@ pub async fn move_library_item(
     .post_rootlist_changes(&changes)
     .await
     .map_err(upstream_error)?;
+  log::debug!(
+    "library move: accepted, new revision {}",
+    hex(reply.revision())
+  );
   forget_rootlist().await;
   Ok(json!({ "snapshot_id": hex(reply.revision()) }))
 }

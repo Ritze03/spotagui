@@ -304,6 +304,7 @@ impl Window {
     let saved = settings.get();
     shell.content.pages.seed_party_name(&saved.party_name);
     shell.content.pages.library.folders_first = saved.folders_first;
+    shell.content.pages.library.seed_sort(saved.library_sort);
     shell
       .content
       .pages
@@ -535,6 +536,11 @@ impl Window {
         Command::FoldersFirst(on) => {
           self.settings.update(|settings| settings.folders_first = on);
           ctx.request_repaint();
+        }
+        Command::LibrarySort(sort) => {
+          self
+            .settings
+            .update(|settings| settings.library_sort = sort);
         }
         Command::RememberSort(key, sort) => {
           self.settings.update(|settings| {

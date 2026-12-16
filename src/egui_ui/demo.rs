@@ -636,6 +636,8 @@ pub fn library() -> LibraryView {
     ("Small Hours", 11),
   ];
   LibraryView {
+    custom: playlists.clone(),
+    unlisted: Vec::new(),
     playlists,
     albums: albums(),
     albums_more: false,

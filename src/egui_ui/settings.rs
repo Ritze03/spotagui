@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 use super::nav::Page;
+use super::pages::Sort as LibrarySort;
 use super::pages::TrackSort;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -274,6 +275,10 @@ settings! {
   /// menu and Preferences change it).
   #[serde(deserialize_with = "lenient_true")]
   folders_first: bool = true,
+  /// The Library's sort for the playlists (Library order, Custom, Name, Recent); an unknown or
+  /// damaged value reads as the default, the library's own order.
+  #[serde(deserialize_with = "lenient")]
+  library_sort: LibrarySort = LibrarySort::default(),
   /// The sort each collection page was left in (a playlist sorted by Added, newest first, say),
   /// keyed by `collection::sort_key` (`playlist:<uri>`, `liked`, ...). Only the window's view is
   /// ordered: the playlist on Spotify keeps its own order. A page in its own order has no entry;
@@ -550,6 +555,24 @@ mod tests {
     handle.update(|s| s.folders_first = false);
     handle.wait_saved();
     assert!(!load(dir.path()).folders_first);
+  }
+
+  #[test]
+  fn the_librarys_sort_survives_a_round_trip_and_a_damaged_value_reads_as_the_default() {
+    assert_eq!(Settings::default().library_sort, LibrarySort::Library);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+      dir.path().join(FILE),
+      "library_sort: sideways\nfolders_first: false\n",
+    )
+    .unwrap();
+    let loaded = load(dir.path());
+    assert_eq!(loaded.library_sort, LibrarySort::Library);
+    assert!(!loaded.folders_first, "the other values are kept");
+    let handle = SettingsHandle::new(dir.path().to_path_buf(), loaded);
+    handle.update(|s| s.library_sort = LibrarySort::Custom);
+    handle.wait_saved();
+    assert_eq!(load(dir.path()).library_sort, LibrarySort::Custom);
   }
 
   #[test]

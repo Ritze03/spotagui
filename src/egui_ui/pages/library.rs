@@ -58,13 +58,15 @@ impl Section {
   }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Sort {
   /// The engine's order: pinned first, then the sidebar's.
   #[default]
   Library,
-  /// The rootlist's own order, folders where they are (no pinned or folders-first grouping):
-  /// the one order whose cards can be dragged into a new place. Playlists only.
+  /// The rootlist's own order, drawn from `LibraryView::custom` (no pinned lifting, no sidebar
+  /// sort); only "Folders first" still leads each level with its folders. The one order whose
+  /// cards can be dragged into a new place. Playlists only.
   Custom,
   Name,
   /// The playlists played most recently first (only the playlists section has it).
@@ -146,6 +148,11 @@ impl Default for State {
 }
 
 impl State {
+  /// Starts the page in the remembered sort (the window seeds it once, from the settings).
+  pub fn seed_sort(&mut self, sort: Sort) {
+    self.sort = sort;
+  }
+
   /// The sort and "Folders first" the page shows its cards in (the left column's Playlists tab
   /// follows them).
   pub fn order(&self) -> Order {
@@ -194,11 +201,13 @@ pub fn visible<'a>(
 ) -> Vec<&'a Card> {
   let filter = filter.trim().to_lowercase();
   let mut cards: Vec<&Card> = match section {
-    Section::Playlists if filter.is_empty() => level(&library.playlists, folders)
-      .iter()
-      .map(|node| &node.card)
-      .collect(),
-    Section::Playlists => library.playlist_cards(),
+    Section::Playlists if filter.is_empty() => {
+      level(library.tree(order.sort == Sort::Custom), folders)
+        .iter()
+        .map(|node| &node.card)
+        .collect()
+    }
+    Section::Playlists => LibraryView::playlist_cards_of(library.tree(order.sort == Sort::Custom)),
     Section::Albums => library.albums.iter().collect(),
     Section::Artists => library.artists.iter().collect(),
     Section::Podcasts => library.podcasts.iter().collect(),
@@ -221,7 +230,8 @@ pub fn visible<'a>(
 
 /// The order of one level: folders first and alphabetical (when `folders_first`), then the
 /// pinned playlists, then the rest; the chosen sort orders each of the last two groups on its
-/// own. `played` maps a playlist URI to when it was last played here (seconds).
+/// own. Custom order keeps the level as given; with `folders_first` its folders lead, each group
+/// in the given order. `played` maps a playlist URI to when it was last played here (seconds).
 pub fn arrange<'a>(
   mut cards: Vec<&'a Card>,
   order: Order,
@@ -231,7 +241,9 @@ pub fn arrange<'a>(
   // Stable: with the engine's order every key but the group ties.
   cards.sort_by_cached_key(|card| {
     if order.sort == Sort::Custom {
-      return (0u8, Reverse(0u64), String::new());
+      // The rootlist's own order; only the folders may lead (stable, so each group keeps it).
+      let lead = order.folders_first && card.kind == CardKind::Folder;
+      return (u8::from(!lead), Reverse(0u64), String::new());
     }
     let folder = card.kind == CardKind::Folder;
     let name = card.name.to_lowercase();
@@ -372,14 +384,16 @@ pub fn show(
   let mut opened_folder = None;
   // Custom order: the cards can be dragged into a new place (see `library_order`).
   let can_drag = state.section == Section::Playlists && state.filter.trim().is_empty();
-  let reorder = can_drag && state.sort == Sort::Custom;
+  let reorder = can_drag && state.sort == Sort::Custom && library.has_custom();
   let uris: Vec<String> = cards.iter().map(|card| card.uri.clone()).collect();
   let level_uri = state.folders.last().cloned();
   let dragged = reorder
     .then(|| egui::DragAndDrop::payload::<Dragged>(ui.ctx()))
     .flatten();
   let pointer = ui.input(|input| input.pointer.latest_pos());
-  let mut hot: Option<(Spot, usize, egui::Rect)> = None;
+  let mut hot: Hot = None;
+  // The tiles drawn this frame: the insertion line may belong to one the pointer is not over.
+  let mut rects: std::collections::HashMap<usize, egui::Rect> = std::collections::HashMap::new();
   let mut area = ScrollArea::vertical()
     .id_salt(("library-scroll", state.section.label()))
     .auto_shrink([false, false]);
@@ -417,8 +431,16 @@ pub fn show(
                 commands.extend(dnd::add_checked(ui.ctx(), &tracks, &card.uri, &card.name));
               }
             }
+            if let Some(rect) = out.rect {
+              rects.insert(index, rect);
+            }
             if out.drag_started && can_drag && card.kind != CardKind::Album {
-              if reorder {
+              if reorder && library.unlisted.contains(&card.uri) {
+                commands.push(Command::Notice(Box::new(crate::egui_ui::toast::Notice {
+                  text: UNLISTED_NOTICE.to_owned(),
+                  action: None,
+                })));
+              } else if reorder {
                 egui::DragAndDrop::set_payload(
                   ui.ctx(),
                   Dragged {
@@ -426,7 +448,8 @@ pub fn show(
                     name: card.name.clone(),
                   },
                 );
-              } else {
+              } else if state.sort != Sort::Custom {
+                // (In Custom order with a stale cache nothing happens: the tree is not there yet.)
                 commands.push(Command::Notice(Box::new(crate::egui_ui::toast::Notice {
                   text: "Switch to Custom order to rearrange".to_owned(),
                   action: None,
@@ -473,17 +496,43 @@ pub fn show(
     state.folders.push(folder);
   }
   if let Some(item) = dragged {
+    let rules = library_order::Rules::of(library, state.folders_first);
     drag_feedback(
       ui,
       palette,
       &item,
-      hot,
-      &uris,
+      (hot, &rects),
+      (&uris, &rules),
       level_uri.as_deref(),
       commands,
     );
   }
 }
+
+/// The spot under the pointer, the tile it is over and that tile's place.
+type Hot = Option<(Spot, usize, egui::Rect)>;
+
+/// The tile the insertion line of gap `gap` is drawn against, and whether on its left edge
+/// (else its right one): the tile before the gap, else the one after it, else (neither is on
+/// screen) the tile under the pointer.
+fn gap_anchor(
+  gap: usize,
+  rects: &std::collections::HashMap<usize, egui::Rect>,
+  hovered: usize,
+  hovered_rect: egui::Rect,
+) -> (egui::Rect, bool) {
+  if let Some(rect) = gap.checked_sub(1).and_then(|before| rects.get(&before)) {
+    return (*rect, false);
+  }
+  if let Some(rect) = rects.get(&gap) {
+    return (*rect, true);
+  }
+  (hovered_rect, gap <= hovered)
+}
+
+/// The toast for a drag of a playlist the rootlist does not list.
+pub const UNLISTED_NOTICE: &str =
+  "This playlist is not in your Spotify library list, so it cannot be moved";
 
 /// While a card is dragged: the insertion line or the folder highlight at the hot spot, the
 /// label at the pointer, and on release the move.
@@ -491,18 +540,18 @@ fn drag_feedback(
   ui: &mut Ui,
   palette: &Palette,
   item: &Dragged,
-  hot: Option<(Spot, usize, egui::Rect)>,
-  uris: &[String],
+  (hot, rects): (Hot, &std::collections::HashMap<usize, egui::Rect>),
+  (uris, rules): (&[String], &library_order::Rules),
   level: Option<&str>,
   commands: &mut Vec<Command>,
 ) {
   let ctx = ui.ctx().clone();
   let target = hot.and_then(|(spot, index, rect)| {
-    library_order::plan(uris, &item.uri, spot, level).map(|moved| (spot, index, rect, moved))
+    library_order::plan(uris, &item.uri, spot, level, rules).map(|moved| (index, rect, moved))
   });
-  if let Some((spot, index, rect, _)) = &target {
+  if let Some((index, rect, moved)) = &target {
     let painter = ui.painter();
-    match spot {
+    match moved.spot {
       Spot::Into(_) => {
         painter.rect_stroke(
           rect.shrink(2.0),
@@ -512,7 +561,9 @@ fn drag_feedback(
         );
       }
       Spot::Gap(n) => {
-        let x = if n == index {
+        // The line sits at the gap's own neighbour (the pointer may be over the other group).
+        let (rect, left) = gap_anchor(n, rects, *index, *rect);
+        let x = if left {
           rect.left() - 7.0
         } else {
           rect.right() + 7.0
@@ -539,8 +590,8 @@ fn drag_feedback(
       });
   }
   if ctx.input(|input| input.pointer.any_released()) {
-    if let Some((_, _, _, (before, into))) = target {
-      commands.push(library_order::command(&item.uri, before, into));
+    if let Some((_, _, moved)) = target {
+      commands.push(library_order::command(&item.uri, moved.before, moved.into));
     }
     egui::DragAndDrop::clear_payload(&ctx);
   }
@@ -779,10 +830,18 @@ fn sort_select(ui: &mut Ui, palette: &Palette, state: &mut State, commands: &mut
     {
       // The window sets the state and saves the setting when it runs the command.
       Some(FOLDERS_FIRST) => commands.push(Command::FoldersFirst(!state.folders_first)),
-      Some("name") => state.sort = Sort::Name,
-      Some("custom") => state.sort = Sort::Custom,
-      Some("recent") => state.sort = Sort::Recent,
-      Some(_) => state.sort = Sort::Library,
+      Some(choice) => {
+        state.sort = match choice {
+          "name" => Sort::Name,
+          "custom" => Sort::Custom,
+          "recent" => Sort::Recent,
+          _ => Sort::Library,
+        };
+        // Only the playlists' sort is remembered: the other sections have two sorts of their own.
+        if state.section == Section::Playlists {
+          commands.push(Command::LibrarySort(state.sort));
+        }
+      }
       None => {}
     }
   }
@@ -1119,8 +1178,7 @@ mod tests {
     assert!(State::default().folders_first, "on by default");
   }
 
-  #[test]
-  fn custom_order_keeps_the_engines_order_whatever_is_pinned_or_a_folder() {
+  fn custom_cards() -> [Card; 4] {
     let mk = |kind, name: &str, pinned| Card {
       kind,
       uri: name.into(),
@@ -1129,20 +1187,51 @@ mod tests {
       image_url: None,
       pinned,
     };
-    let cards = [
+    [
       mk(CardKind::Playlist, "b", false),
       mk(CardKind::Folder, "a", false),
       mk(CardKind::Playlist, "c", true),
-    ];
+      mk(CardKind::Folder, "d", false),
+    ]
+  }
+
+  #[test]
+  fn custom_order_keeps_the_rootlists_order_whatever_is_pinned() {
+    let cards = custom_cards();
+    let custom = Order {
+      sort: Sort::Custom,
+      folders_first: false,
+    };
+    let out = arrange(cards.iter().collect(), custom, &Default::default());
+    assert_eq!(names(&out), ["b", "a", "c", "d"]);
+  }
+
+  #[test]
+  fn custom_order_with_folders_first_leads_with_the_folders_each_group_in_its_own_order() {
+    let cards = custom_cards();
     let custom = Order {
       sort: Sort::Custom,
       folders_first: true,
     };
     let out = arrange(cards.iter().collect(), custom, &Default::default());
-    assert_eq!(
-      out.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
-      ["b", "a", "c"]
-    );
+    assert_eq!(names(&out), ["a", "d", "b", "c"]);
+  }
+
+  #[test]
+  fn custom_order_draws_from_the_rootlist_tree_not_the_sorted_one() {
+    let mut lib = library();
+    // The sorted tree lifted a pin to the front; the custom tree has the rootlist's own order.
+    lib.custom = vec![lib.playlists[2].clone(), lib.playlists[1].clone()];
+    let custom = Order {
+      sort: Sort::Custom,
+      folders_first: false,
+    };
+    let shown = visible(&lib, Section::Playlists, &[], "", custom);
+    assert_eq!(shown.len(), 2);
+    assert_eq!(shown[0].uri, lib.playlists[2].card.uri);
+    // Any other sort still reads the sorted tree.
+    let other = visible(&lib, Section::Playlists, &[], "", Order::ENGINE);
+    assert_eq!(other.len(), 3);
   }
 
   #[test]
