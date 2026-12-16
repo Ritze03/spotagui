@@ -153,8 +153,8 @@ impl State {
     self.sort = sort;
   }
 
-  /// The sort and "Folders first" the page shows its cards in (the left column's Playlists tab
-  /// follows them).
+  /// The sort and "Folders first" the page shows its cards in. The left column's Playlists tab
+  /// follows them in "Library order"; "Last listened" ignores them (`now/rail.rs:level_order`).
   pub fn order(&self) -> Order {
     Order {
       sort: self.sort,

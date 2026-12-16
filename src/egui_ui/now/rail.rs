@@ -1,6 +1,8 @@
 //! The Playlists tab of the left column: the library tree as a compact list. Liked Songs on top,
-//! then the rootlist in the Library page's own order ([`arrange`], so the sort and "Folders first"
-//! are the page's), folders that open and close in place. A click opens the playlist's page, a
+//! then each level by last listened to ([`level_order`]: pinned playlists first, then the newest
+//! play first, never-played ones after in the library's own order), folders that open and close
+//! in place. The Library page's sort does not apply here, except Custom, which the tab shares so
+//! that its drag can rearrange the library. A click opens the playlist's page, a
 //! double click plays it, a folder's click opens or closes it, and the playlist that plays is in the accent colour.
 //! In the small layout a click plays the playlist at once (there the page would take the window
 //! over from the player), see [`click_of`].
@@ -11,13 +13,14 @@ use crate::egui_ui::cache::{Covers, Size};
 use crate::egui_ui::link::Command;
 use crate::egui_ui::model::{Card, CardKind, LibraryView, Node, Snapshot};
 use crate::egui_ui::pages::library_order::{self, Dragged, Spot};
-use crate::egui_ui::pages::{arrange, Order, Sort, LIKED_URI};
+use crate::egui_ui::pages::{Order, Sort, LIKED_URI};
 use crate::egui_ui::style::{self, mix, Palette};
 use crate::egui_ui::widgets::{
   dnd, image_menu, menu_took_click, paint_cover, Icon, ROW_HEIGHT as HEIGHT,
 };
 use eframe::egui::{self, pos2, vec2, Color32, Id, Rect, Sense, Ui};
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 
 const COVER: f32 = 34.0;
 const GAP: f32 = 10.0;
@@ -50,8 +53,8 @@ impl Row<'_> {
   }
 }
 
-/// The rows of the tab: Liked Songs, then each level in [`arrange`]'s order, the folders in
-/// `open` unfolded in place under their own row.
+/// The rows of the tab: Liked Songs, then each level in [`level_order`], the folders in `open`
+/// unfolded in place under their own row. Only `order.sort == Sort::Custom` is read from `order`.
 pub fn rows<'a>(library: &'a LibraryView, open: &HashSet<String>, order: Order) -> Vec<Row<'a>> {
   let mut out = vec![Row::Liked(library.liked_total)];
   walk(
@@ -73,12 +76,8 @@ fn walk<'a>(
   order: Order,
   out: &mut Vec<Row<'a>>,
 ) {
-  let cards = arrange(
-    nodes.iter().map(|node| &node.card).collect(),
-    order,
-    &library.played,
-  );
-  for card in cards {
+  for node in level_order(nodes, order, &library.played) {
+    let card = &node.card;
     if card.kind != CardKind::Folder {
       out.push(Row::Playlist { card, depth });
       continue;
@@ -89,10 +88,48 @@ fn walk<'a>(
       depth,
       open: unfolded,
     });
-    if let (true, Some(node)) = (unfolded, nodes.iter().find(|n| n.card.uri == card.uri)) {
+    if unfolded {
       walk(&node.children, depth + 1, library, open, order, out);
     }
   }
+}
+
+/// One level of the tab: the pinned playlists first, then the rest, each group with the most
+/// recently listened to first. A folder counts as its newest nested playlist ([`last_played`]),
+/// whatever the page's "Folders first", so a playlist played from inside a folder brings the
+/// folder up. What was never played keeps the library's order (the sort is stable). In Custom
+/// order the level stays as the library has it: the tab's drag rearranges the library only there.
+///
+/// Why: the tab is the quick way back to what was playing, so it orders by listening whatever
+/// the Library page's sort is (the page's sort is not saved, and its default is the library's
+/// own order). Custom is the one page sort the tab keeps, because the drag-to-rearrange there
+/// is meaningless in any other order.
+fn level_order<'a>(
+  nodes: &'a [Node],
+  order: Order,
+  played: &HashMap<String, u64>,
+) -> Vec<&'a Node> {
+  let mut level: Vec<&Node> = nodes.iter().collect();
+  if order.sort != Sort::Custom {
+    level.sort_by_cached_key(|node| {
+      let pinned = node.card.pinned && node.card.kind != CardKind::Folder;
+      (!pinned, Reverse(last_played(node, played)))
+    });
+  } else if order.folders_first {
+    // The rootlist's own order, with only the folders leading (the page's Custom rule, `arrange`).
+    level.sort_by_key(|node| node.card.kind != CardKind::Folder);
+  }
+  level
+}
+
+/// When the node was last played (seconds; 0 for never): a folder's is its newest nested
+/// playlist's, at any depth (a folder has no play time of its own).
+fn last_played(node: &Node, played: &HashMap<String, u64>) -> u64 {
+  node
+    .children
+    .iter()
+    .map(|child| last_played(child, played))
+    .fold(played.get(&node.card.uri).copied().unwrap_or(0), u64::max)
 }
 
 /// Where a row sits among its siblings (the rows of its own folder level): for the drag that
@@ -796,23 +833,92 @@ mod tests {
       .collect()
   }
 
+  /// Any sort but Custom: the tab orders by listening whatever the page's sort is.
   const ORDER: Order = Order {
     sort: Sort::Name,
     folders_first: true,
   };
 
+  const CUSTOM: Order = Order {
+    sort: Sort::Custom,
+    folders_first: true,
+  };
+
+  fn playing_times(times: &[(&str, u64)]) -> LibraryView {
+    LibraryView {
+      played: times
+        .iter()
+        .map(|(uri, at)| ((*uri).to_owned(), *at))
+        .collect(),
+      ..nested()
+    }
+  }
+
+  fn all_open() -> HashSet<String> {
+    ["f:work", "f:deep"].map(String::from).into()
+  }
+
   #[test]
   fn closed_folders_show_only_their_own_row_after_liked_songs() {
     let library = nested();
     let rows = rows(&library, &HashSet::new(), ORDER);
-    assert_eq!(shown(&rows), ["liked", "Work", "Mid", "Zed"]);
+    assert_eq!(shown(&rows), ["liked", "Zed", "Work", "Mid"]);
   }
 
   #[test]
-  fn an_open_folder_unfolds_in_place_with_its_levels_in_the_pages_order() {
+  fn nothing_played_keeps_the_librarys_own_order_at_every_level_not_the_alphabet() {
     let library = nested();
-    let open: HashSet<String> = ["f:work".to_owned(), "f:deep".to_owned()].into();
-    let rows = rows(&library, &open, ORDER);
+    let rows = rows(&library, &all_open(), ORDER);
+    assert_eq!(
+      shown(&rows),
+      [
+        "liked",
+        "Zed",
+        "Work (open)",
+        "-Bravo",
+        "-Deep (open)",
+        "--Delta",
+        "-Alpha",
+        "Mid"
+      ]
+    );
+  }
+
+  #[test]
+  fn the_last_played_playlist_comes_first_whatever_the_pages_sort_or_folders_first() {
+    let library = playing_times(&[("p:mid", 30), ("p:zed", 20)]);
+    for sort in [Sort::Library, Sort::Name, Sort::Recent] {
+      for folders_first in [true, false] {
+        let rows = rows(
+          &library,
+          &HashSet::new(),
+          Order {
+            sort,
+            folders_first,
+          },
+        );
+        // The never played folder sits after the played ones, not before them.
+        assert_eq!(shown(&rows), ["liked", "Mid", "Zed", "Work"], "{sort:?}");
+      }
+    }
+  }
+
+  #[test]
+  fn a_folder_ranks_by_the_newest_playlist_nested_in_it_at_any_depth() {
+    // Delta sits two folders down: it brings Work to the top over a playlist played earlier.
+    let library = playing_times(&[("p:d", 50), ("p:mid", 40), ("p:zed", 10)]);
+    let rows = rows(&library, &HashSet::new(), ORDER);
+    assert_eq!(shown(&rows), ["liked", "Work", "Mid", "Zed"]);
+    // And it mixes among the playlists: a playlist played after it goes above.
+    let library = playing_times(&[("p:d", 50), ("p:mid", 60)]);
+    let again = super::rows(&library, &HashSet::new(), ORDER);
+    assert_eq!(shown(&again), ["liked", "Mid", "Work", "Zed"]);
+  }
+
+  #[test]
+  fn an_open_folders_own_levels_are_ordered_by_listening_too() {
+    let library = playing_times(&[("p:a", 7), ("p:d", 9)]);
+    let rows = rows(&library, &all_open(), ORDER);
     assert_eq!(
       shown(&rows),
       [
@@ -822,10 +928,73 @@ mod tests {
         "--Delta",
         "-Alpha",
         "-Bravo",
-        "Mid",
-        "Zed"
+        "Zed",
+        "Mid"
       ]
     );
+  }
+
+  #[test]
+  fn pinned_playlists_stay_above_newer_ones_and_are_ordered_by_listening_among_themselves() {
+    let mut library = playing_times(&[("p:zed", 90), ("p:mid", 10), ("p:d", 50)]);
+    library.playlists[0].card.pinned = true;
+    library.playlists[2].card.pinned = true;
+    let rows = rows(&library, &HashSet::new(), ORDER);
+    // Work (50) is newer than Mid (10) but not pinned; Zed (90) leads the pinned two.
+    assert_eq!(shown(&rows), ["liked", "Zed", "Mid", "Work"]);
+    library.played.insert("p:mid".into(), 95);
+    let rows = super::rows(&library, &HashSet::new(), ORDER);
+    assert_eq!(shown(&rows), ["liked", "Mid", "Zed", "Work"]);
+  }
+
+  #[test]
+  fn liked_songs_is_always_the_first_row() {
+    let library = playing_times(&[("p:zed", 9)]);
+    assert_eq!(shown(&rows(&library, &HashSet::new(), ORDER))[0], "liked");
+    assert_eq!(shown(&rows(&library, &HashSet::new(), CUSTOM))[0], "liked");
+  }
+
+  #[test]
+  fn custom_order_keeps_the_librarys_order_where_the_drag_rearranges_it() {
+    let library = playing_times(&[("p:mid", 30), ("p:d", 20)]);
+    // "Folders first" off: the rootlist's order untouched (on, the folders lead, see below).
+    let rows = rows(
+      &library,
+      &all_open(),
+      Order {
+        folders_first: false,
+        ..CUSTOM
+      },
+    );
+    assert_eq!(
+      shown(&rows),
+      [
+        "liked",
+        "Zed",
+        "Work (open)",
+        "-Bravo",
+        "-Deep (open)",
+        "--Delta",
+        "-Alpha",
+        "Mid"
+      ]
+    );
+    let tab: Vec<&str> = rows
+      .iter()
+      .filter(|row| {
+        matches!(
+          row,
+          Row::Folder { depth: 0, .. } | Row::Playlist { depth: 0, .. }
+        )
+      })
+      .map(Row::uri)
+      .collect();
+    let own: Vec<&str> = library
+      .playlists
+      .iter()
+      .map(|node| node.card.uri.as_str())
+      .collect();
+    assert_eq!(tab, own, "the top level is the library's own order");
   }
 
   #[test]
@@ -833,17 +1002,6 @@ mod tests {
     let library = nested();
     let open: HashSet<String> = ["f:deep".to_owned()].into();
     let rows = rows(&library, &open, ORDER);
-    assert_eq!(shown(&rows), ["liked", "Work", "Mid", "Zed"]);
-  }
-
-  #[test]
-  fn the_engines_order_without_folders_first_keeps_folders_where_the_rootlist_has_them() {
-    let library = nested();
-    let order = Order {
-      sort: Sort::Library,
-      folders_first: false,
-    };
-    let rows = rows(&library, &HashSet::new(), order);
     assert_eq!(shown(&rows), ["liked", "Zed", "Work", "Mid"]);
   }
 
