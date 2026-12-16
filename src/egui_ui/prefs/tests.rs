@@ -9,7 +9,7 @@ use std::sync::Arc;
 /// The window the stacked harness draws on: tall, so every row is on screen.
 const TALL: egui::Vec2 = egui::vec2(900.0, 3000.0);
 /// The window the modal tests use.
-const WINDOW: egui::Vec2 = egui::vec2(1200.0, 750.0);
+const WINDOW: egui::Vec2 = egui::vec2(1280.0, 860.0);
 
 fn flags(words: &[&str]) -> Vec<String> {
   words.iter().map(|word| (*word).to_owned()).collect()
@@ -182,57 +182,55 @@ fn choice_value(view: &Snapshot, id: &str) -> String {
   }
 }
 
-/// Every row the old single sheet had (its visible names) and the tab it now lives on.
-fn placement(view: &Snapshot) -> Vec<(String, Tab)> {
+/// Every row the old single sheet had (its visible names) and the page it now lives on.
+fn placement(view: &Snapshot) -> Vec<(String, Leaf)> {
   let name = |row: &Option<SettingRow>| row.as_ref().unwrap().name.clone();
   let row = |id: &str| view.settings.row(id).unwrap().name.clone();
   vec![
-    (row(soloist::ENGINE), Tab::Playback),
-    (row(soloist::BITRATE), Tab::Playback),
-    ("Maximum volume".into(), Tab::Audio),
-    (name(&view.prefs.normalize_volume), Tab::Audio),
-    (name(&view.prefs.audio_cache), Tab::Audio),
-    ("Dynamic colouring".into(), Tab::Appearance),
-    ("Colour amount".into(), Tab::Appearance),
-    ("Default visualizer".into(), Tab::Appearance),
-    ("Visualizer smoothing".into(), Tab::Appearance),
-    ("Glow style".into(), Tab::Appearance),
-    ("Lyrics timing".into(), Tab::Appearance),
-    ("Scroll speed".into(), Tab::Appearance),
-    ("Folders first".into(), Tab::Library),
-    ("Keyboard shortcuts".into(), Tab::Keyboard),
-    ("Covers".into(), Tab::Advanced),
-    ("Library data".into(), Tab::Advanced),
-    (name(&view.prefs.song_count), Tab::Advanced),
-    (name(&view.prefs.discord), Tab::Advanced),
-    ("spotagui".into(), Tab::Advanced),
+    (row(soloist::ENGINE), Leaf::Engine),
+    (row(soloist::BITRATE), Leaf::Sound),
+    ("Maximum volume".into(), Leaf::Sound),
+    (name(&view.prefs.normalize_volume), Leaf::Sound),
+    (name(&view.prefs.audio_cache), Leaf::Storage),
+    ("Dynamic colouring".into(), Leaf::Colours),
+    ("Colour amount".into(), Leaf::Colours),
+    ("Default visualizer".into(), Leaf::Visualizer),
+    ("Visualizer smoothing".into(), Leaf::Visualizer),
+    ("Glow style".into(), Leaf::Visualizer),
+    ("Lyrics timing".into(), Leaf::Lyrics),
+    ("Scroll speed".into(), Leaf::Keys),
+    ("Folders first".into(), Leaf::Playlists),
+    ("Keyboard shortcuts".into(), Leaf::Keys),
+    ("Covers".into(), Leaf::Storage),
+    ("Library data".into(), Leaf::Storage),
+    (name(&view.prefs.song_count), Leaf::Sharing),
+    (name(&view.prefs.discord), Leaf::Sharing),
+    ("spotagui".into(), Leaf::Sharing),
   ]
 }
 
 #[test]
-fn every_row_of_the_old_sheet_is_on_exactly_the_tab_it_was_given() {
+fn every_row_of_the_old_sheet_is_on_exactly_the_page_it_was_given() {
   let mut h = Harness::new(snapshot(&[]));
   h.settle();
-  // The tab names stand in the stacked column as "[Name]": a row belongs to the last one above it.
-  let tab_at = |y: f32| {
-    Tab::ALL
-      .into_iter()
-      .filter(|tab| h.text(&format!("[{}]", tab.name())).unwrap().top() <= y)
+  // The page names stand in the stacked column as "[Name]": a row belongs to the last one above it.
+  let leaf_at = |y: f32| {
+    Leaf::all()
+      .filter(|leaf| h.text(&format!("[{}]", leaf.name())).unwrap().top() <= y)
       .last()
       .unwrap()
   };
-  for (name, tab) in placement(&h.view) {
+  for (name, leaf) in placement(&h.view) {
     let at = h
       .text(&name)
-      .unwrap_or_else(|| panic!("{name:?} is on no tab: {:?}", h.texts));
-    assert_eq!(tab_at(at.top()), tab, "{name:?}");
+      .unwrap_or_else(|| panic!("{name:?} is on no page: {:?}", h.texts));
+    assert_eq!(leaf_at(at.top()), leaf, "{name:?}");
   }
   for wanted in [
     "Playlist first",
     "Bars",
     "Glow",
     "Show cheat sheet",
-    "Storage",
     "Sharing",
     "About",
   ] {
@@ -241,45 +239,106 @@ fn every_row_of_the_old_sheet_is_on_exactly_the_tab_it_was_given() {
 }
 
 #[test]
-fn the_modal_shows_the_title_the_tab_list_and_only_the_selected_tabs_rows() {
+fn every_page_knows_its_category_and_is_listed_there_once() {
+  for leaf in Leaf::all() {
+    assert_eq!(
+      leaf
+        .section()
+        .leaves()
+        .iter()
+        .filter(|l| **l == leaf)
+        .count(),
+      1,
+      "{}",
+      leaf.name()
+    );
+  }
+  assert_eq!(Leaf::all().count(), 9);
+}
+
+#[test]
+fn the_modal_shows_the_title_the_category_list_and_only_the_picked_pages_rows() {
   let mut h = Harness::modal(snapshot(&[]), WINDOW);
   h.settle();
   assert!(h.has("Preferences"));
-  for tab in Tab::ALL {
-    assert!(h.has(tab.name()), "the tab list lacks {}", tab.name());
+  for section in Section::ALL {
+    assert!(h.has(section.name()), "the list lacks {}", section.name());
   }
-  assert!(h.has("Player"), "opens on Playback");
+  assert!(h.has("Player"), "opens on Playback > Engine");
   assert!(!h.has("Dynamic colouring"));
   let at = h.text("Appearance").unwrap().center();
   h.click(at);
-  assert_eq!(h.state.tab, Tab::Appearance);
-  assert!(h.has("Dynamic colouring") && h.has("Default visualizer"));
+  assert_eq!(h.state.leaf, Leaf::Colours);
+  assert!(h.has("Dynamic colouring") && !h.has("Default visualizer"));
   assert!(!h.has("Player"));
-  let at = h.text("Advanced").unwrap().center();
+  let at = h.text("System").unwrap().center();
   h.click(at);
   assert!(h.has("Covers") && h.has("Library data"));
 }
 
 #[test]
-fn the_modal_remembers_the_tab_and_each_tabs_scroll_while_closed_and_reopened() {
-  let mut h = Harness::modal(snapshot(&["soloist", "installed", "key", "paired"]), WINDOW);
+fn the_sub_tab_row_exists_only_for_a_category_with_more_than_one_page() {
+  let mut h = Harness::modal(snapshot(&[]), WINDOW);
   h.settle();
-  let at = h.text("Advanced").unwrap().center();
+  for section in Section::ALL {
+    let at = h.text(section.name()).unwrap().center();
+    h.click(at);
+    for leaf in section.leaves() {
+      let shown = h.texts.iter().any(|(t, _)| t == leaf.name());
+      assert_eq!(shown, section.leaves().len() > 1, "{}", leaf.name());
+    }
+  }
+}
+
+#[test]
+fn clicking_a_sub_tab_switches_the_page_and_a_category_returns_to_its_last_page() {
+  let mut h = Harness::modal(snapshot(&[]), WINDOW);
+  h.settle();
+  let at = h.text("Appearance").unwrap().center();
+  h.click(at);
+  let at = h.text("Visualizer").unwrap().center();
+  h.click(at);
+  assert_eq!(h.state.leaf, Leaf::Visualizer);
+  assert!(h.has("Glow style") && !h.has("Dynamic colouring"));
+  let at = h.text("Library").unwrap().center();
+  h.click(at);
+  assert_eq!(h.state.leaf, Leaf::Playlists);
+  assert!(h.has("Folders first"));
+  let at = h.text("Appearance").unwrap().center();
+  h.click(at);
+  assert_eq!(h.state.leaf, Leaf::Visualizer, "back on the page last used");
+  let at = h.text("Playback").unwrap().center();
+  h.click(at);
+  assert_eq!(h.state.leaf, Leaf::Engine, "never visited: the first page");
+  let at = h.text("Sound").unwrap().center();
+  h.click(at);
+  assert_eq!(h.state.leaf, Leaf::Sound);
+  assert!(h.has("Maximum volume"));
+}
+
+#[test]
+fn the_modal_remembers_the_page_and_each_pages_scroll_while_closed_and_reopened() {
+  let mut h = Harness::modal(
+    snapshot(&["soloist", "installed", "key", "paired"]),
+    egui::vec2(704.0, 464.0),
+  );
+  h.settle();
+  let at = h.text("System").unwrap().center();
   h.click(at);
   h.state.close(&h.ctx);
   h.state.open(&h.ctx);
   h.settle();
-  assert_eq!(h.state.tab, Tab::Advanced, "opens on the last tab");
+  assert_eq!(h.state.leaf, Leaf::Storage, "opens on the last page");
   assert!(h.has("Covers"));
-  // Playback is taller than the modal: scroll it, leave and come back.
+  // The engine page is taller than the modal: scroll it, leave and come back.
   let at = h.text("Playback").unwrap().center();
   h.click(at);
   let scrolled = |h: &mut Harness| {
-    h.frame(vec![Event::PointerMoved(Pos2::new(800.0, 400.0))]);
+    h.frame(vec![Event::PointerMoved(Pos2::new(450.0, 300.0))]);
     h.frame(vec![Event::MouseWheel {
       source: eframe::egui::MouseWheelSource::Wheel,
       unit: eframe::egui::MouseWheelUnit::Point,
-      delta: eframe::egui::vec2(0.0, -300.0),
+      delta: eframe::egui::vec2(0.0, -600.0),
       modifiers: Modifiers::NONE,
       phase: eframe::egui::TouchPhase::Move,
     }]);
@@ -287,14 +346,14 @@ fn the_modal_remembers_the_tab_and_each_tabs_scroll_while_closed_and_reopened() 
   };
   assert!(h.has("Player"));
   scrolled(&mut h);
-  assert!(!h.has("Player"), "the tab scrolled");
+  assert!(!h.has("Player"), "the page scrolled");
   let at = h.text("Library").unwrap().center();
   h.click(at);
   assert!(h.has("Folders first"));
   let at = h.text("Playback").unwrap().center();
   h.click(at);
   h.settle();
-  assert!(!h.has("Player"), "Playback is still scrolled");
+  assert!(!h.has("Player"), "Engine is still scrolled");
 }
 
 #[test]
@@ -316,9 +375,11 @@ fn the_quality_and_cache_rows_follow_the_active_engine() {
     quality(&librespot, soloist::BITRATE),
     quality(&librespot, soloist::QUALITY),
   );
+  let count = |h: &Harness, name: &str| h.texts.iter().filter(|(t, _)| t == name).count();
   let cache_switch = librespot.prefs.audio_cache.as_ref().unwrap().name.clone();
   let mut h = Harness::new(librespot);
   h.settle();
+  assert_eq!(count(&h, &bitrate), 1, "librespot's bitrate shows once");
   assert!(h.has(&bitrate), "librespot shows its bitrate");
   assert!(!h.has(&audio_quality), "not Soloist's quality");
   assert!(h.has(&cache_switch), "librespot's cache has a switch");
@@ -330,6 +391,7 @@ fn the_quality_and_cache_rows_follow_the_active_engine() {
   // Soloist: its quality, the read-only line, no switch.
   let mut h = Harness::new(snapshot(&["soloist", "installed", "key", "paired"]));
   h.settle();
+  assert_eq!(count(&h, &audio_quality), 1, "Soloist's quality shows once");
   assert_eq!(choice_value(&h.view, soloist::ENGINE), "Soloist");
   assert!(h.has(&audio_quality), "Soloist shows its quality");
   assert!(!h.has(&bitrate), "not librespot's bitrate");
@@ -339,6 +401,13 @@ fn the_quality_and_cache_rows_follow_the_active_engine() {
     .texts
     .iter()
     .any(|(text, _)| text == "Cache size: 1.5 GB of at most 2.0 GB."));
+  // Soloist named but no Soloist build: the built-in player's bitrate, once.
+  let mut gone = snapshot(&["soloist"]);
+  Arc::make_mut(&mut gone.settings).has_soloist = false;
+  let mut h = Harness::new(gone);
+  h.settle();
+  assert_eq!(count(&h, &bitrate), 1);
+  assert_eq!(count(&h, &audio_quality), 0);
 }
 
 #[test]
@@ -556,7 +625,7 @@ fn the_soloist_section_shows_its_states_inside_the_sheet() {
   assert!(h.has(&texts.waiting), "the pairing line");
   assert!(h.has("Installed"));
   assert!(h.has("A key is saved."));
-  assert!(h.has("Player") && h.has("Access") && h.has("Pairing") && h.has("Quality"));
+  assert!(h.has("Player") && h.has("Access") && h.has("Pairing"));
   // The download's progress state: the button says so and shows the engine's message.
   let mut view = snapshot(&["downloading"]);
   Arc::make_mut(&mut view.status).message = Some("Downloading 42%".into());
@@ -747,8 +816,8 @@ fn the_cache_section_has_the_mocks_covers_and_library_rows_with_their_caps() {
   assert!(h.has("Cache size: 14.0 MB of at most 64 MB."));
   let y = |text: &str| h.text(text).unwrap().top();
   assert!(y("Covers") < y("Library data"));
-  // The engine's own cache switch is on the Playback tab, above the storage rows.
-  assert!(y("Streaming Audio Cache") < y("Covers"));
+  // The engine's own cache switch is on the Storage page, under the two own folders.
+  assert!(y("Streaming Audio Cache") > y("Library data"));
 }
 
 #[test]
@@ -777,7 +846,7 @@ fn the_top_bitrate_segment_reads_kbps_like_the_mock() {
   assert!(h.has("96") && h.has("160"));
 }
 
-/// Left of the centred 760 wide modal on a 1200 wide window, and above it.
+/// Left of the centred 1000 wide modal on a 1280 wide window, and above it.
 const BESIDE: Pos2 = Pos2::new(100.0, 400.0);
 const GEAR: Pos2 = Pos2::new(60.0, 35.0);
 
@@ -827,7 +896,7 @@ fn a_closed_sheet_has_no_scrim_so_the_page_gets_its_clicks() {
 #[test]
 fn a_click_that_closes_a_dropdown_list_does_not_also_close_the_sheet() {
   let mut h = Harness::modal(snapshot(&[]), WINDOW);
-  h.state.tab = Tab::Appearance;
+  h.state.set_leaf(Leaf::Colours);
   h.settle();
   let at = h.text("Playlist first").unwrap().center();
   h.click(at);
@@ -842,7 +911,7 @@ fn a_click_that_closes_a_dropdown_list_does_not_also_close_the_sheet() {
 #[test]
 fn a_press_on_the_sheet_released_beside_it_closes_nothing_and_acts_on_nothing() {
   let mut h = Harness::modal(snapshot(&[]), WINDOW);
-  h.state.tab = Tab::Appearance;
+  h.state.set_leaf(Leaf::Visualizer);
   h.settle();
   let glow = h.text("Glow").unwrap().center();
   let mut commands = Vec::new();
@@ -979,16 +1048,16 @@ fn space_still_asks_for_play_pause_with_the_sheet_open_even_after_a_click_on_its
 fn at_the_narrowest_normal_window_no_control_wraps_under_its_label_on_any_tab() {
   // 704 x 464: the smallest window that is still the normal layout.
   let mut h = Harness::modal(snapshot(&[]), egui::vec2(704.0, 464.0));
-  h.state.tab = Tab::Appearance;
-  h.settle();
-  for (label, control) in [
-    ("Default visualizer", "Glow"),
-    ("Visualizer smoothing", "Low"),
-    ("Visualizer smoothing", "High"),
-    ("Glow style", "Reactive"),
-    ("Glow style", "Static"),
-    ("Dynamic colouring", "Playlist first"),
+  for (leaf, label, control) in [
+    (Leaf::Visualizer, "Default visualizer", "Glow"),
+    (Leaf::Visualizer, "Visualizer smoothing", "Low"),
+    (Leaf::Visualizer, "Visualizer smoothing", "High"),
+    (Leaf::Visualizer, "Glow style", "Reactive"),
+    (Leaf::Visualizer, "Glow style", "Static"),
+    (Leaf::Colours, "Dynamic colouring", "Playlist first"),
   ] {
+    h.state.set_leaf(leaf);
+    h.settle();
     let (label, control) = (h.text(label).unwrap(), h.text(control).unwrap());
     assert!(
       (label.center().y - control.center().y).abs() < 30.0,
@@ -999,7 +1068,7 @@ fn at_the_narrowest_normal_window_no_control_wraps_under_its_label_on_any_tab() 
       "{control:?} leaves the modal"
     );
   }
-  h.state.tab = Tab::Audio;
+  h.state.set_leaf(Leaf::Sound);
   h.settle();
   let label = h.text("Maximum volume").unwrap();
   let value = h.text("100 %").unwrap();
@@ -1022,14 +1091,20 @@ fn on_the_small_layout_the_modal_is_the_whole_window_with_a_tab_row_and_every_ta
   );
   assert!(h.has("Player"));
   h.click(appearance.center());
-  assert_eq!(h.state.tab, Tab::Appearance);
+  assert_eq!(h.state.leaf, Leaf::Colours);
   assert!(h.has("Dynamic colouring"));
+  // The page row sits under the category row and scrolls sideways with it.
+  let (colours, visualizer) = (h.text("Colours").unwrap(), h.text("Visualizer").unwrap());
+  assert!(colours.top() > appearance.bottom());
+  assert!((colours.center().y - visualizer.center().y).abs() < 1.0);
+  h.click(visualizer.center());
+  assert_eq!(h.state.leaf, Leaf::Visualizer);
 }
 
 #[test]
 fn every_row_is_at_least_44_points_high_and_a_modal_row_keeps_its_description_under_the_name() {
   let mut h = Harness::modal(snapshot(&[]), WINDOW);
-  h.state.tab = Tab::Appearance;
+  h.state.set_leaf(Leaf::Keys);
   h.settle();
   let (name, description) = (
     h.text("Scroll speed").unwrap(),
@@ -1078,11 +1153,48 @@ fn escape_and_the_shells_close_rule_are_unchanged_by_the_tabs() {
 }
 
 #[test]
-fn opening_on_a_tab_goes_there_whichever_tab_was_used_last() {
+fn opening_on_a_page_goes_there_whichever_page_was_used_last() {
   let ctx = Context::default();
   let mut state = State::default();
-  state.tab = Tab::Advanced;
-  state.open_on(&ctx, Tab::Playback);
+  state.set_leaf(Leaf::Storage);
+  state.open_on(&ctx, Leaf::Engine);
   assert!(state.open);
-  assert_eq!(state.tab, Tab::Playback);
+  assert_eq!(state.leaf, Leaf::Engine);
+}
+
+/// The modal's rectangle and the sub-tab row's place on the windows the brief names: the normal
+/// one (1000 x 720), the narrowest normal one (656 x 416, everything reachable), the small layout
+/// and a tiny window.
+#[test]
+fn the_modal_fits_and_every_page_is_reachable_on_every_window_size() {
+  for (w, h_, full) in [
+    (1280.0, 860.0, false),
+    (704.0, 464.0, false),
+    (360.0, 640.0, true),
+    (200.0, 300.0, true),
+  ] {
+    let mut h = Harness::modal(snapshot(&[]), egui::vec2(w, h_));
+    h.settle();
+    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h_));
+    let g = modal::geometry(screen);
+    assert_eq!(g.full, full, "{w}x{h_}");
+    assert!(screen.contains_rect(g.rect), "{w}x{h_}");
+    if !full {
+      assert!(g.rect.width() <= 1000.0 && g.rect.height() <= 720.0);
+    }
+    if w >= 300.0 {
+      for leaf in Leaf::all() {
+        h.state.set_leaf(leaf);
+        h.settle();
+        assert!(h.has("Preferences"), "{w}x{h_} {}", leaf.name());
+        if leaf.section().leaves().len() > 1 {
+          let tab = h
+            .text(leaf.name())
+            .unwrap_or_else(|| panic!("{w}x{h_}: no sub-tab {}", leaf.name()));
+          h.click(tab.center());
+          assert_eq!(h.state.leaf, leaf, "{w}x{h_}");
+        }
+      }
+    }
+  }
 }
