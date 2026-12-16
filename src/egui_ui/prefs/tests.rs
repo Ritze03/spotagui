@@ -1304,3 +1304,79 @@ fn the_sharing_page_has_no_sharing_heading_and_about_sits_at_the_top_without_its
   h.settle();
   assert!(!h.has("Sharing") && h.has("About"));
 }
+
+/// The largest control-sized rectangle (a pill or a field, not a backdrop) round `text`.
+fn enclosing(h: &Harness, text: &str) -> Rect {
+  let at = h
+    .text(text)
+    .unwrap_or_else(|| panic!("no {text:?}"))
+    .center();
+  h.rects
+    .iter()
+    .filter(|r| r.contains(at) && r.width() < 600.0 && r.height() < 45.0)
+    .max_by(|a, b| a.area().total_cmp(&b.area()))
+    .copied()
+    .unwrap_or_else(|| panic!("no rect round {text:?}"))
+}
+
+/// The right edge of the rightmost control of a page (a rect in the pane that is not a backdrop).
+fn controls_right(h: &Harness, pane_left: f32) -> f32 {
+  h.rects
+    .iter()
+    .filter(|r| r.left() > pane_left + 100.0 && r.height() < 45.0 && r.width() < 400.0)
+    .map(|r| r.right())
+    .fold(f32::MIN, f32::max)
+}
+
+#[test]
+fn the_engine_page_fills_the_pane_like_the_sound_page() {
+  let g = modal::geometry(Rect::from_min_size(Pos2::ZERO, WINDOW));
+  let pane_left = g.rect.left() + g.column + 1.0;
+  let right = |leaf: Leaf| {
+    let mut h = Harness::modal(snapshot(&["soloist", "installed", "key", "paired"]), WINDOW);
+    h.state.set_leaf(leaf);
+    h.settle();
+    controls_right(&h, pane_left)
+  };
+  let (engine, sound) = (right(Leaf::Engine), right(Leaf::Sound));
+  assert_eq!(engine, sound, "controls end at the same edge");
+  assert!((engine - (g.rect.right() - g.pad)).abs() < 1.0, "{engine}");
+}
+
+#[test]
+fn the_key_field_save_and_clear_have_an_8_point_gap_and_the_row_has_room_under_it() {
+  for window in [WINDOW, egui::vec2(704.0, 464.0)] {
+    let mut h = Harness::modal(snapshot(&["soloist", "installed", "key", "paired"]), window);
+    h.settle();
+    // Scroll to the key row on the short window.
+    h.frame(vec![Event::PointerMoved(Pos2::new(
+      window.x / 2.0,
+      window.y / 2.0,
+    ))]);
+    h.frame(vec![Event::MouseWheel {
+      source: eframe::egui::MouseWheelSource::Wheel,
+      unit: eframe::egui::MouseWheelUnit::Point,
+      delta: eframe::egui::vec2(0.0, -600.0),
+      modifiers: Modifiers::NONE,
+      phase: eframe::egui::TouchPhase::Move,
+    }]);
+    h.settle();
+    let field = enclosing(&h, "Soloist API key");
+    let (save, clear) = (enclosing(&h, "Save"), enclosing(&h, "Clear"));
+    assert!(
+      (save.left() - field.right() - 8.0).abs() < 0.5,
+      "{window:?} {field:?} {save:?}"
+    );
+    assert!(
+      (clear.left() - save.right() - 8.0).abs() < 0.5,
+      "{window:?} {save:?} {clear:?}"
+    );
+    assert!(field.width() > 100.0 && field.right() <= clear.left());
+    if window == WINDOW {
+      assert!(
+        field.left() >= clear.right() - 420.0 - 1.0,
+        "the control is at most 420 wide: {field:?} {clear:?}"
+      );
+    }
+  }
+}

@@ -9,7 +9,7 @@ A centred modal dialog of the window (`src/egui_ui/prefs/`: `mod.rs` the rows an
 
   | Category | Page (sub-tab) | Rows |
   | --- | --- | --- |
-  | Playback | Engine | the Soloist setup panel (`soloist::show`: engine, player, access, pairing, status); "Not available" text when there is no Soloist build |
+  | Playback | Engine | the Soloist setup panel (`soloist::show`: engine, player, access, pairing, status; its rows fill the pane like every page's, only running text (the notice, the pairing steps) wraps at `soloist::TEXT` = 640, and the key row's control is at most 420 wide with 8 between field, Save and Clear, `the_engine_page_fills_the_pane_like_the_sound_page`, `the_key_field_save_and_clear_have_an_8_point_gap_and_the_row_has_room_under_it`); "Not available" text when there is no Soloist build |
   | Playback | Sound | the streaming quality of the engine in use (`soloist::quality_section`: Soloist's audio quality or librespot's bitrate, exactly once, also with no Soloist build), "Normalize volume" (engine row `behavior.normalize_volume`, both engines), "Maximum volume" (`max_volume_row`, a percentage slider 10..100, `Command::MaxVolume`; its note names the method in force: player gain, or scaling under Soloist (the stream method is off); see [player-bar](player-bar.md)) |
   | Library | Playlists | "Folders first" |
   | Appearance | Colours | "Dynamic colouring" with its "Using: ..." status line as the row's own note (above its hairline), "Colour amount" (Subtle by default / Colorful, see [theme-and-colour](theme-and-colour.md)) |
