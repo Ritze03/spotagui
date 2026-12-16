@@ -448,7 +448,8 @@ pub fn show(
                     name: card.name.clone(),
                   },
                 );
-              } else {
+              } else if state.sort != Sort::Custom {
+                // (In Custom order with a stale cache nothing happens: the tree is not there yet.)
                 commands.push(Command::Notice(Box::new(crate::egui_ui::toast::Notice {
                   text: "Switch to Custom order to rearrange".to_owned(),
                   action: None,

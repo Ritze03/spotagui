@@ -180,7 +180,7 @@ pub fn show(
   let mut toggled = None;
   // Custom order: a row can be dragged into a new place (the Library page's drag, see
   // `library_order`); in any other order the drag says how to get there.
-  let reorder = order.sort == Sort::Custom;
+  let reorder = order.sort == Sort::Custom && view.library.has_custom();
   let ctx = ui.ctx().clone();
   let dragged = reorder
     .then(|| egui::DragAndDrop::payload::<Dragged>(&ctx))
@@ -235,7 +235,7 @@ pub fn show(
                 },
               },
             );
-          } else {
+          } else if order.sort != Sort::Custom {
             commands.push(Command::Notice(Box::new(crate::egui_ui::toast::Notice {
               text: "Switch to Custom order to rearrange".to_owned(),
               action: None,

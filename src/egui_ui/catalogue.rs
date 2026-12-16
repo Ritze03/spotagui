@@ -271,6 +271,8 @@ pub fn dress(view: &mut LibraryView, mosaics: &Mosaics) {
     }
   }
   walk(&mut view.playlists, mosaics);
+  // Custom order draws from this tree.
+  walk(&mut view.custom, mosaics);
 }
 
 /// The Library view, and whether the playlists (its main section) came fresh from the engine.
@@ -696,6 +698,38 @@ mod tests {
         None
       ]
     );
+  }
+
+  #[test]
+  fn the_custom_tree_gets_the_mosaics_too_nested_in_a_folder_as_well() {
+    let mut mosaics = Mosaics::default();
+    let covers = ["a", "b", "c", "d"].map(str::to_owned);
+    mosaics.set("spotify:playlist:a".into(), covers.clone());
+    mosaics.set("spotify:playlist:n".into(), covers.clone());
+    let leaf = |id: &str| Node {
+      card: playlist_card(&playlist(id, id, 1), false),
+      children: Vec::new(),
+    };
+    let folder = Node {
+      card: Card {
+        kind: CardKind::Folder,
+        uri: "spotify:folder:F".into(),
+        name: "F".into(),
+        sub: String::new(),
+        image_url: None,
+        pinned: false,
+      },
+      children: vec![leaf("n")],
+    };
+    let mut view = LibraryView {
+      custom: vec![leaf("a"), folder],
+      ..LibraryView::default()
+    };
+    dress(&mut view, &mosaics);
+    let key = Some(crate::egui_ui::cache::mosaic_key(&covers));
+    let custom = view.tree(true);
+    assert_eq!(custom[0].card.image_url, key);
+    assert_eq!(custom[1].children[0].card.image_url, key);
   }
 
   #[test]
