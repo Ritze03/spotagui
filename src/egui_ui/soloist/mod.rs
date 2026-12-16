@@ -182,7 +182,6 @@ pub fn show(ui: &mut Ui, view: &Snapshot, palette: &Palette, state: &mut State) 
     player_section(ui, palette, settings, &view.status, &mut commands);
     key_section(ui, palette, settings, state, &mut commands);
     pairing_section(ui, palette, settings);
-    quality_section(ui, palette, settings, &mut commands);
     status_section(ui, palette, view);
   });
   commands
@@ -429,7 +428,7 @@ pub fn pairing_ring(pairing: Pairing, download_busy: bool) -> bool {
   !download_busy && matches!(pairing, Pairing::Waiting | Pairing::Starting)
 }
 
-/// Step six: the streaming quality row of the engine in use: Soloist's audio quality, or
+/// The streaming quality row of the engine in use: Soloist's audio quality, or
 /// librespot's bitrate. The other engine's row is not shown.
 pub fn quality_section(
   ui: &mut Ui,
@@ -440,7 +439,6 @@ pub fn quality_section(
   let Some(row) = settings.row(quality_id(settings)) else {
     return;
   };
-  prefs::heading(ui, palette, "Quality");
   let width = choice_width(ui, row, false);
   prefs::row(
     ui,

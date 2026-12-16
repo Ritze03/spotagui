@@ -1,8 +1,8 @@
 //! Preferences: a centred modal (opened by the gear button and the "Open preferences" command,
-//! closed by its X, Escape or a click beside it) with a tab list at the left and the selected
-//! tab's rows at the right. The tabs ([`modal::Tab`]): Playback (the Soloist setup, quality),
-//! Audio (maximum volume, normalizing, the engine's cache), Appearance, Library, Keyboard and Advanced (storage,
-//! sharing, about). Every control writes at once through the same commands the rest of the
+//! closed by its X, Escape or a click beside it) with a category list at the left and, at the
+//! right, a row of sub-tabs over the picked page's rows. The categories ([`modal::Section`]):
+//! Playback, Library, Appearance, Controls and System; each has one or more pages
+//! ([`modal::Leaf`]), and `leaf_content` says which rows are on which. Every control writes at once through the same commands the rest of the
 //! window uses; nothing here reads or holds engine state, it draws what the snapshot's views say.
 
 pub mod audio;
@@ -27,11 +27,7 @@ use eframe::egui::{
   self, vec2, Align, Area, Color32, Context, Frame, Id, LayerId, Layout, Margin, Order,
   PointerButton, Popup, Rect, RichText, ScrollArea, Sense, Stroke, Ui,
 };
-pub use modal::Tab;
-
-/// The padding of a tab's rows from the modal's edge, on the wide form and the narrow one.
-const PAD_X: f32 = 24.0;
-const PAD_X_NARROW: f32 = 16.0;
+pub use modal::{Leaf, Section};
 
 /// What the modal remembers between frames.
 #[derive(Default)]
@@ -44,9 +40,12 @@ pub struct State {
   /// spotagui's own caches: where they are and their caps. Set once at start.
   pub own: audio::Own,
   probe: audio::Probe,
-  /// The tab shown; kept while the modal is closed, so it opens on the one last used. Each tab's
+  /// The page shown; kept while the modal is closed, so it opens on the one last used. Each page's
   /// scroll area is its own, so each keeps its place too.
-  pub tab: Tab,
+  pub leaf: Leaf,
+  /// The page last shown in each category (by `Section::ALL` order): a click on the category
+  /// returns to it.
+  last: [Option<Leaf>; 5],
   /// A click that began beside the sheet while a list was open or the key field was edited:
   /// it belongs to them, so its release does not close the sheet.
   press_blocked: bool,
@@ -73,11 +72,24 @@ impl State {
     ctx.request_repaint();
   }
 
-  /// Opens on `tab`: for the callers that know where the user must look (the Soloist notices
-  /// and the boot screen's link want the player setup, whichever tab was used last).
-  pub fn open_on(&mut self, ctx: &Context, tab: Tab) {
-    self.tab = tab;
+  /// Opens on `leaf`: for the callers that know where the user must look (the Soloist notices
+  /// and the boot screen's link want the player setup, whichever page was used last).
+  pub fn open_on(&mut self, ctx: &Context, leaf: Leaf) {
+    self.set_leaf(leaf);
     self.open(ctx);
+  }
+
+  /// Shows `leaf` and remembers it as its category's page.
+  pub fn set_leaf(&mut self, leaf: Leaf) {
+    self.leaf = leaf;
+    self.last[leaf.section() as usize] = Some(leaf);
+  }
+
+  /// A click on a category: its last page, else its first.
+  fn pick_section(&mut self, section: Section) {
+    if self.leaf.section() != section {
+      self.set_leaf(self.last[section as usize].unwrap_or(section.leaves()[0]));
+    }
   }
 
   /// Closes the sheet; a key typed into the Soloist field does not outlive it.
@@ -312,7 +324,7 @@ fn hairline(ui: &mut Ui, palette: &Palette, width: f32) {
   );
 }
 
-/// The tabs and the selected tab's rows in a scroll area of their own.
+/// The categories, the page row and the picked page's rows in a scroll area of their own.
 fn body(
   ui: &mut Ui,
   view: &Snapshot,
@@ -324,22 +336,23 @@ fn body(
 ) {
   let width = geometry.rect.width();
   let height = geometry.body_height();
-  let padding = if geometry.side_tabs {
-    PAD_X
-  } else {
-    PAD_X_NARROW
-  };
+  let padding = geometry.pad;
   if geometry.side_tabs {
     ui.allocate_ui_with_layout(
       vec2(width, height),
       Layout::left_to_right(Align::Min),
       |ui| {
         ui.allocate_ui_with_layout(
-          vec2(modal::TAB_COLUMN, height),
+          vec2(geometry.column, height),
           Layout::top_down(Align::Min),
           |ui| {
-            if let Some(tab) = modal::tab_list(ui, palette, state.tab) {
-              state.tab = tab;
+            // A child ui is only as wide as its content: keep the full column, or the divider and
+            // the pane move left by the difference.
+            ui.set_min_size(vec2(geometry.column, height));
+            if let Some(section) =
+              modal::tab_list(ui, palette, state.leaf.section(), geometry.column)
+            {
+              state.pick_section(section);
             }
           },
         );
@@ -349,25 +362,49 @@ fn body(
           line.y_range(),
           Stroke::new(1.0, palette.hairline),
         );
-        let rest = width - modal::TAB_COLUMN - 1.0;
+        let rest = width - geometry.column - 1.0;
         ui.allocate_ui_with_layout(vec2(rest, height), Layout::top_down(Align::Min), |ui| {
-          tab_scroll(ui, view, state, palette, env, (rest, height), padding, out);
+          ui.set_min_size(vec2(rest, height));
+          pane(ui, view, state, palette, env, (rest, height), padding, out);
         });
       },
     );
   } else {
-    if let Some(tab) = modal::tab_row(ui, palette, state.tab, width) {
-      state.tab = tab;
+    if let Some(section) = modal::tab_row(ui, palette, state.leaf.section(), width) {
+      state.pick_section(section);
     }
     hairline(ui, palette, width);
-    tab_scroll(ui, view, state, palette, env, (width, height), padding, out);
+    pane(ui, view, state, palette, env, (width, height), padding, out);
   }
 }
 
-/// The selected tab's rows, scrolling on their own (the scroll area is the tab's: it keeps its
-/// place while another tab is shown).
+/// The right-hand pane: the page row (only for a category with more than one page) over the
+/// picked page's rows.
 #[allow(clippy::too_many_arguments)]
-fn tab_scroll(
+fn pane(
+  ui: &mut Ui,
+  view: &Snapshot,
+  state: &mut State,
+  palette: &Palette,
+  env: &Env,
+  (width, mut height): (f32, f32),
+  padding: f32,
+  out: &mut Out,
+) {
+  let section = state.leaf.section();
+  if section.leaves().len() > 1 {
+    if let Some(leaf) = modal::leaf_row(ui, palette, section, state.leaf, width, padding) {
+      state.set_leaf(leaf);
+    }
+    height -= modal::LEAF_ROW + 1.0;
+  }
+  leaf_scroll(ui, view, state, palette, env, (width, height), padding, out);
+}
+
+/// The picked page's rows, scrolling on their own (the scroll area is the page's: it keeps its
+/// place while another page is shown).
+#[allow(clippy::too_many_arguments)]
+fn leaf_scroll(
   ui: &mut Ui,
   view: &Snapshot,
   state: &mut State,
@@ -377,9 +414,9 @@ fn tab_scroll(
   padding: f32,
   out: &mut Out,
 ) {
-  let tab = state.tab;
+  let leaf = state.leaf;
   ScrollArea::vertical()
-    .id_salt(modal::scroll_id(tab))
+    .id_salt(modal::scroll_id(leaf))
     .max_height(height)
     .auto_shrink([false, false])
     .show(ui, |ui| {
@@ -392,54 +429,49 @@ fn tab_scroll(
         })
         .show(ui, |ui| {
           ui.set_width(width - 2.0 * padding);
-          tab_content(ui, tab, view, state, palette, env, out);
+          leaf_content(ui, leaf, view, state, palette, env, out);
         });
     });
 }
 
-/// The rows of one tab: where each setting lives. `Tab::ALL` is the whole list, so a setting
-/// missing here is missing from Preferences (the placement test reads every tab).
-fn tab_content(
+/// The rows of one page: where each setting lives. `Leaf::all` is the whole list, so a setting
+/// missing here is missing from Preferences (the placement test reads every page).
+fn leaf_content(
   ui: &mut Ui,
-  tab: Tab,
+  leaf: Leaf,
   view: &Snapshot,
   state: &mut State,
   palette: &Palette,
   env: &Env,
   out: &mut Out,
 ) {
-  match tab {
-    Tab::Playback => {
-      out
-        .commands
-        .extend(soloist::show(ui, view, palette, &mut state.soloist));
-      if !view.settings.has_soloist {
-        // No Soloist build for this system: the built-in player's bitrate is the only quality.
-        soloist::quality_section(ui, palette, &view.settings, &mut out.commands);
+  match leaf {
+    Leaf::Engine => out
+      .commands
+      .extend(soloist::show(ui, view, palette, &mut state.soloist)),
+    Leaf::Sound => {
+      // The quality of the engine in use (Soloist's, or librespot's bitrate); nothing when the
+      // config names no such row.
+      soloist::quality_section(ui, palette, &view.settings, &mut out.commands);
+      if let Some(row) = &view.prefs.normalize_volume {
+        switch_row(ui, palette, row, &[], &mut out.commands);
       }
-    }
-    Tab::Audio => {
       max_volume_row(
         ui,
         palette,
         soloist::engine_is_soloist(&view.settings),
         &mut out.commands,
       );
-      if let Some(row) = &view.prefs.normalize_volume {
-        switch_row(ui, palette, row, &[], &mut out.commands);
-      }
-      engine_cache_row(ui, view, state, palette, &mut out.commands);
     }
-    Tab::Appearance => {
-      colour_rows(ui, view, palette, env, &mut out.commands);
+    Leaf::Playlists => folders_row(ui, palette, env, &mut out.commands),
+    Leaf::Colours => colour_rows(ui, view, palette, env, &mut out.commands),
+    Leaf::Visualizer => {
       viz_row(ui, palette, env, &mut out.commands);
       smoothing_row(ui, palette, env, &mut out.commands);
       glow_style_row(ui, palette, env, &mut out.commands);
-      lyrics_row(ui, palette, env, &mut out.commands);
-      scroll_row(ui, palette, &mut out.commands);
     }
-    Tab::Library => folders_row(ui, palette, env, &mut out.commands),
-    Tab::Keyboard => {
+    Leaf::Lyrics => lyrics_row(ui, palette, env, &mut out.commands),
+    Leaf::Keys => {
       let width = prefs::pill_width(ui, "Show cheat sheet");
       prefs::row(
         ui,
@@ -454,12 +486,15 @@ fn tab_content(
           }
         },
       );
+      scroll_row(ui, palette, &mut out.commands);
     }
-    Tab::Advanced => {
-      prefs::heading(ui, palette, "Storage");
+    Leaf::Storage => {
       own_cache_rows(ui, state, palette);
-      if view.prefs.song_count.is_some() || view.prefs.discord.is_some() {
-        prefs::heading(ui, palette, "Sharing");
+      engine_cache_row(ui, view, state, palette, &mut out.commands);
+    }
+    Leaf::Sharing => {
+      let sharing = view.prefs.song_count.is_some() || view.prefs.discord.is_some();
+      if sharing {
         for row in [&view.prefs.song_count, &view.prefs.discord]
           .into_iter()
           .flatten()
@@ -467,7 +502,7 @@ fn tab_content(
           switch_row(ui, palette, row, &[], &mut out.commands);
         }
       }
-      prefs::heading(ui, palette, "About");
+      prefs::heading_after(ui, palette, "About", if sharing { 22.0 } else { 0.0 });
       let version = format!("version {}", env!("CARGO_PKG_VERSION"));
       prefs::row(
         ui,
@@ -508,9 +543,9 @@ fn show_stacked(
     .fixed_pos(egui::pos2(0.0, 0.0))
     .show(ctx, |ui| {
       ui.set_width(STACKED_WIDTH);
-      for tab in Tab::ALL {
-        ui.label(format!("[{}]", tab.name()));
-        tab_content(ui, tab, view, state, palette, env, &mut out);
+      for leaf in Leaf::all() {
+        ui.label(format!("[{}]", leaf.name()));
+        leaf_content(ui, leaf, view, state, palette, env, &mut out);
       }
     });
   out
@@ -625,20 +660,25 @@ fn colour_rows(
     .collect();
   let shown = colour::mode_name(env.colouring);
   let width = dropdown::button_width(ui, shown);
-  prefs::row(ui, palette, "Dynamic colouring", "", &[], width, |ui| {
-    if let Some(index) = dropdown::show(ui, palette, Id::unique("prefs-colouring"), shown, &choices)
-    {
-      commands.push(Command::Colour(colour::MODES[index].0));
-    }
-  });
-  ui.add_space(6.0);
-  ui.label(
-    RichText::new(colour::status_line(
-      env.colouring,
-      &facts(view, env.page, env.resolved),
-    ))
-    .font(style::regular(12.0))
-    .color(palette.text_2),
+  // Where the colours come from belongs to this row: its note, above the hairline.
+  let status = Note::new(
+    colour::status_line(env.colouring, &facts(view, env.page, env.resolved)),
+    Tone::Quiet,
+  );
+  prefs::row(
+    ui,
+    palette,
+    "Dynamic colouring",
+    "",
+    &[status],
+    width,
+    |ui| {
+      if let Some(index) =
+        dropdown::show(ui, palette, Id::unique("prefs-colouring"), shown, &choices)
+      {
+        commands.push(Command::Colour(colour::MODES[index].0));
+      }
+    },
   );
   let choices: Vec<dropdown::Choice> = ColourAmount::ALL
     .iter()
@@ -903,9 +943,6 @@ fn lyrics_row(ui: &mut Ui, palette: &Palette, env: &Env, commands: &mut Vec<Comm
     170.0,
     |ui| {
       ui.spacing_mut().item_spacing.x = 2.0;
-      if lyrics_sync::reset_link(ui, palette, env.lyrics_offset_ms != 0) {
-        commands.push(Command::LyricsOffset(0));
-      }
       let step = |ui: &mut Ui, icon: Icon, name: &'static str, hint: &str| {
         IconButton::new(icon, 28.0, 17.0, ButtonTone::Plain)
           .show(ui, palette, Id::unique(("prefs-offset", name)))
@@ -930,6 +967,10 @@ fn lyrics_row(ui: &mut Ui, palette: &Palette, env: &Env, commands: &mut Vec<Comm
         "Lyrics earlier by half a second",
       ) {
         commands.push(offset_step(env.lyrics_offset_ms, -lyrics_sync::STEP_MS));
+      }
+      // Right to left: Reset is left of the stepper, so the stepper stays at the edge.
+      if lyrics_sync::reset_link(ui, palette, env.lyrics_offset_ms != 0) {
+        commands.push(Command::LyricsOffset(0));
       }
     },
   );
