@@ -1094,6 +1094,25 @@ mod tests {
   }
 
   #[test]
+  fn custom_order_lists_the_rootlists_tree_with_folders_first_only_when_it_is_on() {
+    // The sorted tree (what the other sorts read) differs from the rootlist's own.
+    let mut library = nested();
+    library.custom = vec![
+      node(CardKind::Playlist, "p:mid", "Mid", vec![]),
+      node(CardKind::Folder, "f:work", "Work", vec![]),
+      node(CardKind::Playlist, "p:zed", "Zed", vec![]),
+    ];
+    let custom = |folders_first| Order {
+      sort: Sort::Custom,
+      folders_first,
+    };
+    let on = rows(&library, &HashSet::new(), custom(true));
+    assert_eq!(shown(&on), ["liked", "Work", "Mid", "Zed"]);
+    let off = rows(&library, &HashSet::new(), custom(false));
+    assert_eq!(shown(&off), ["liked", "Mid", "Work", "Zed"]);
+  }
+
+  #[test]
   fn the_playing_playlist_and_the_liked_songs_context_are_marked() {
     let library = nested();
     let rows = rows(&library, &HashSet::new(), ORDER);
