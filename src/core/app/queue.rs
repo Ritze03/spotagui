@@ -98,6 +98,65 @@ impl App {
       .cloned()
   }
 
+  /// A track by uri from the lists the app already holds in memory, for a frontend that shows a
+  /// new playing track before the poll names it: the track table (the playlist, album or liked
+  /// list last opened), the saved tracks, the opened album and artist, the last search and the
+  /// playlist page cache. No request and no disk read; a linear scan, so call it once per
+  /// changed uri, not per frame.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn loaded_track(&self, uri: &str) -> Option<TrackInfo> {
+    let is = |track: &&TrackInfo| track.uri.as_deref() == Some(uri);
+    #[cfg(feature = "gui")]
+    if let Some(track) = self.track_table_view().tracks.iter().find(is) {
+      return Some(track.clone());
+    }
+    #[cfg(not(feature = "gui"))]
+    if let Some(track) = self.track_table.tracks.iter().find(is) {
+      return Some(track.clone());
+    }
+    let saved = self
+      .library
+      .saved_tracks
+      .pages
+      .iter()
+      .flat_map(|page| page.items.iter());
+    let album = self
+      .selected_album_simplified
+      .iter()
+      .flat_map(|album| album.tracks.items.iter());
+    let artist = self
+      .artist
+      .iter()
+      .flat_map(|artist| artist.top_tracks.iter());
+    let search = self
+      .search_results
+      .tracks
+      .iter()
+      .flat_map(|page| page.items.iter());
+    let pages = self
+      .playlist_track_pages
+      .pages
+      .iter()
+      .flat_map(|page| page.items.iter())
+      .chain(
+        self
+          .playlist_tracks
+          .iter()
+          .flat_map(|page| page.items.iter()),
+      )
+      .filter_map(|(_, item)| match item {
+        PlayableInfo::Track(track) => Some(track),
+        PlayableInfo::Episode(_) => None,
+      });
+    saved
+      .chain(album)
+      .chain(artist)
+      .chain(search)
+      .chain(pages)
+      .find(is)
+      .cloned()
+  }
+
   /// The track `uri` is playing now: drops the stored upcoming entries up to and including it,
   /// so the list is right before the next fetch answers. Only when it is among the first
   /// [`QUEUE_MATCH_AHEAD`] entries; any other change waits for the fetch. Returns whether it
@@ -573,6 +632,33 @@ impl App {
 mod tests {
   use super::*;
   use crate::core::app::test_support::*;
+
+  #[test]
+  fn a_song_of_the_open_playlist_or_the_saved_tracks_is_found_by_uri_without_a_request() {
+    let (tx, rx) = channel();
+    let mut app = App::new(tx, UserConfig::new(), Some(SystemTime::now()));
+    assert!(app.loaded_track("spotify:track:a").is_none());
+    app.track_table.tracks = vec![queue_track(Some("spotify:track:a"), "In the table")];
+    app.note_display_changes();
+    assert_eq!(
+      app.loaded_track("spotify:track:a").map(|t| t.name),
+      Some("In the table".to_owned())
+    );
+    app
+      .library
+      .saved_tracks
+      .pages
+      .push(crate::core::pagination::Paged {
+        items: vec![queue_track(Some("spotify:track:b"), "Liked")],
+        ..Default::default()
+      });
+    assert_eq!(
+      app.loaded_track("spotify:track:b").map(|t| t.name),
+      Some("Liked".to_owned())
+    );
+    assert!(app.loaded_track("spotify:track:z").is_none());
+    assert!(rx.try_recv().is_err(), "no request is made");
+  }
 
   #[test]
   fn add_track_to_native_queue_pushes_normal_track() {

@@ -2,6 +2,21 @@
 
 use super::*;
 
+/// Whether a Soloist event moves something a window shows. Position and volume reports are
+/// frequent and the window already follows them by its own clock and its own hold.
+fn event_changes_display(event: &crate::infra::soloist::protocol::Event) -> bool {
+  use crate::infra::soloist::protocol::Event;
+  matches!(
+    event,
+    Event::State(_)
+      | Event::Track { .. }
+      | Event::Playback(_)
+      | Event::Context(_)
+      | Event::Options { .. }
+      | Event::Device { .. }
+  )
+}
+
 impl App {
   pub(crate) fn soloist_link(&self) -> Option<Arc<crate::infra::soloist::SoloistLink>> {
     self.soloist_link.clone()
@@ -142,6 +157,20 @@ impl App {
       link.pause();
     }
     self.overlay_soloist_snapshot(false);
+    if event_changes_display(event) {
+      // The overlay wrote the push into the playback context: count what moved (the driver
+      // would at its next tick) and wake the frontend, so the window shows it now.
+      self.note_display_changes();
+      self.soloist_wake.notify_one();
+    }
+  }
+
+  /// Signalled after a Soloist event that changed what a window shows (track, playback state,
+  /// context, options, device), never for a position or volume report. A frontend awaits it
+  /// beside its tick. `Notify` keeps one permit, so a burst of events wakes it once.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn soloist_shown(&self) -> Arc<tokio::sync::Notify> {
+    Arc::clone(&self.soloist_wake)
   }
 
   /// Report the stream Soloist plays: once per engine start, and again on a drop from lossless.
@@ -470,6 +499,54 @@ mod tests {
     assert_eq!(old.snapshot().volume, None);
     app.uninstall_soloist_link(&old);
     assert!(app.soloist_engine_installed());
+  }
+
+  /// Whether the frontend's wake fired since the last look (consuming it).
+  fn woken(app: &App) -> bool {
+    use futures::FutureExt;
+    app.soloist_shown().notified().now_or_never().is_some()
+  }
+
+  #[test]
+  fn a_soloist_track_event_wakes_the_frontend_once_and_a_position_report_does_not() {
+    use crate::infra::soloist::protocol::PositionAnchor;
+    let mut app = make_app_simple();
+    let (link, _rx) = SoloistLink::test_pair("soloist-device");
+    app.install_soloist_link(link.clone());
+    app.apply_soloist_event(&link, &Event::Device { is_active: true });
+    assert!(woken(&app), "a device change shows at once");
+    assert!(!woken(&app), "one event, one wake");
+    app.apply_soloist_event(
+      &link,
+      &Event::Position(PositionAnchor {
+        position_ms: 1_000,
+        timestamp_ms: 5,
+        speed: 1.0,
+      }),
+    );
+    app.apply_soloist_event(&link, &Event::Volume(40));
+    assert!(
+      !woken(&app),
+      "a position or volume report changes nothing visible"
+    );
+    let before = app
+      .display_revisions()
+      .get(crate::core::app::DisplayDomain::Playback);
+    app.apply_soloist_event(
+      &link,
+      &Event::Track {
+        uri: Some("spotify:track:next".into()),
+        is_episode: false,
+      },
+    );
+    assert!(woken(&app));
+    assert!(
+      app
+        .display_revisions()
+        .get(crate::core::app::DisplayDomain::Playback)
+        != before,
+      "the playback revision moved too"
+    );
   }
 
   #[test]
