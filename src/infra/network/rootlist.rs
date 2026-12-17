@@ -16,6 +16,7 @@ impl Network {
     before_uri: Option<String>,
     into_folder: Option<String>,
   ) {
+    let asked = (item_uri.clone(), before_uri.clone(), into_folder.clone());
     let mut body = json!({ "item_uri": item_uri });
     if let Some(before) = before_uri {
       body["before_uri"] = json!(before);
@@ -24,10 +25,19 @@ impl Network {
       body["into_folder"] = json!(folder);
     }
     match spotify_api_request_json_for(Method::PUT, "me/playlists/order", &[], Some(body)).await {
-      Ok(_) => self.app.lock().await.dispatch(IoEvent::GetPlaylists),
+      Ok(_) => {
+        // The answer is noted first: only a refresh that begins after it can cover the move.
+        let mut app = self.app.lock().await;
+        app.note_library_move_answered(Some(asked));
+        app.dispatch(IoEvent::GetPlaylists);
+      }
       Err(e) => {
         // The list may have changed under the window: show the truth either way.
-        self.app.lock().await.dispatch(IoEvent::GetPlaylists);
+        {
+          let mut app = self.app.lock().await;
+          app.note_library_move_answered(None);
+          app.dispatch(IoEvent::GetPlaylists);
+        }
         self.handle_error(anyhow!(e)).await;
       }
     }

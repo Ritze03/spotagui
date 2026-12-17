@@ -586,6 +586,7 @@ impl App {
     {
       return;
     }
+    self.note_library_move_asked();
     self.dispatch(IoEvent::MoveLibraryItem(item_uri, before_uri, into_folder));
   }
 

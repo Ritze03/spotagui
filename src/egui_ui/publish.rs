@@ -245,6 +245,13 @@ pub struct Publisher {
   /// Since when a playlist's reload (after a move, add or removal) shows fewer rows than the
   /// page held: the held rows stay up meanwhile (`collections`).
   reload_hold: Option<Instant>,
+  /// The engine's playlists were whole (settled) at some build: from then on the playlist section
+  /// of the Library is held while they are in between (`App::playlists_settled`). Until then (the
+  /// first load, or only last session's page) page one shows early.
+  library_complete: bool,
+  /// The last Library build held its playlist section: it is rebuilt when the engine settles,
+  /// whether or not anything else moved.
+  library_hold: bool,
   /// What matches the local rows of an open playlist to the music folder's files (set by the
   /// runtime when a scan ends or the folder changes).
   matcher: Matcher,
@@ -282,6 +289,8 @@ impl Publisher {
       info_key: None,
       search_page_revision: None,
       reload_hold: None,
+      library_complete: false,
+      library_hold: false,
       matcher: Matcher::default(),
       locals_moved: false,
       info_revision: None,
@@ -534,6 +543,12 @@ impl Publisher {
     let seen = Seen::of(&app.display_revisions());
     let mut changes = Changes::between(self.seen.as_ref(), &seen);
     self.seen = Some(seen);
+    // The playlist data is in between (a move was dropped, a refresh is running): whatever the
+    // Library shows is kept, and rebuilt from the engine once it settles, even when nothing else
+    // moved in between (a refused move puts its card back then).
+    if self.library_complete && !app.playlists_settled() {
+      self.library_hold = true;
+    }
     if std::mem::take(&mut self.credits_moved) {
       changes.playback = true;
     }
@@ -553,6 +568,7 @@ impl Publisher {
       && !self.mosaics_moved
       && !self.recents_moved
       && self.reload_hold.is_none()
+      && !(self.library_hold && app.playlists_settled())
       && !self.locals_moved
       && !entries_moved
     {
@@ -739,16 +755,23 @@ impl Publisher {
   /// the ones on screen, and whether the engine has loaded the playlists (the pages are fresh).
   /// A changed view is also saved as a page snapshot.
   fn catalogue(
-    &self,
+    &mut self,
     app: &App,
     changes: &Changes,
   ) -> (Option<Arc<LibraryView>>, Option<Arc<HomeView>>, bool) {
     let fresh = app.playlists().is_some();
-    if !(changes.library || changes.discover || changes.history) {
+    let settled = app.playlists_settled();
+    let release = self.library_hold && settled;
+    if !(changes.library || changes.discover || changes.history || release) {
       return (None, None, false);
     }
+    let hold = !settled && self.library_complete;
+    self.library_hold = hold;
+    if settled && fresh {
+      self.library_complete = true;
+    }
     let before = self.shared.snapshot();
-    let mut library = catalogue::library_view(app, &before.library).0;
+    let mut library = catalogue::library_view(app, &before.library, hold).0;
     catalogue::dress(&mut library, &self.mosaics);
     library.played = self.recents.times();
     let home = catalogue::home_view(
@@ -3014,5 +3037,301 @@ mod local_row_tests {
     assert!(old.locals.is_empty());
     assert_eq!(old.len(), 4);
     assert!(old.local(1).is_none() && old.playlist_uri(0).is_some());
+  }
+}
+
+/// The Library's playlist section while the engine's playlist data is in between a move or a
+/// refresh (`App::playlists_settled`): the dropped order stays until the final answer.
+#[cfg(test)]
+mod library_hold_tests {
+  use super::*;
+  use crate::core::app::{PlaylistFolderNode, PlaylistFolderNodeType};
+  use crate::core::plugin_api::PlaylistInfo;
+  use crate::core::test_helpers::playlist_info;
+  use crate::egui_ui::edit::optimistic;
+  use crate::egui_ui::link::Call;
+
+  fn uri(n: usize) -> String {
+    format!("spotify:playlist:p{n:02}")
+  }
+
+  fn leaf(n: usize) -> PlaylistFolderNode {
+    PlaylistFolderNode {
+      name: None,
+      node_type: PlaylistFolderNodeType::Playlist,
+      uri: uri(n),
+      children: Vec::new(),
+    }
+  }
+
+  /// 60 playlists: p00..p54 at the top level in that order, then a folder with p55 and p56... p59.
+  fn tree(root: &[usize]) -> Vec<PlaylistFolderNode> {
+    let mut nodes: Vec<_> = root.iter().map(|n| leaf(*n)).collect();
+    nodes.push(PlaylistFolderNode {
+      name: Some("Trips".into()),
+      node_type: PlaylistFolderNodeType::Folder,
+      uri: "spotify:folder:f1".into(),
+      children: (55..60).map(leaf).collect(),
+    });
+    nodes
+  }
+
+  fn playlists(count: usize) -> Vec<PlaylistInfo> {
+    (0..count)
+      .map(|n| playlist_info(&format!("p{n:02}"), &format!("List {n}"), "me", false))
+      .collect()
+  }
+
+  fn rig() -> (Publisher, Arc<Shared>, App, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = Shared::new(eframe::egui::Context::default());
+    let pages = Arc::new(Pages::open(
+      dir.path().to_path_buf(),
+      1 << 20,
+      std::time::Duration::from_millis(1),
+    ));
+    let publisher = Publisher::new(Arc::clone(&shared), pages);
+    let mut app = App::default();
+    app.spotify_connected = true;
+    // A settled library: 60 playlists, the top level in order, one folder.
+    *app.playlists_mut() = Some(Default::default());
+    *app.all_playlists_mut() = playlists(60);
+    *app.playlist_folder_nodes_mut() = Some(tree(&(0..55).collect::<Vec<_>>()));
+    publisher.shared.update(|_| {});
+    (publisher, shared, app, dir)
+  }
+
+  fn top(shared: &Arc<Shared>) -> Vec<String> {
+    shared
+      .snapshot()
+      .library
+      .custom
+      .iter()
+      .map(|node| node.card.uri.clone())
+      .collect()
+  }
+
+  fn now() -> Instant {
+    Instant::now()
+  }
+
+  /// What the window does at a drop: the optimistic move on its snapshot, then the engine's call.
+  fn drop_card(shared: &Arc<Shared>, app: &mut App, item: usize, before: usize) {
+    let call = Call::MoveLibraryItem {
+      item: uri(item),
+      before: Some(uri(before)),
+      into: None,
+    };
+    shared.update(|snapshot| optimistic(snapshot, &call, |_, _| None));
+    app.move_library_item(uri(item), Some(uri(before)), None);
+  }
+
+  /// What the engine does with page one of a refresh over the old tree.
+  fn page_one(app: &mut App, generation: u64) {
+    let seen = app.library_moves_answered();
+    app.playlist_refresh_generation = generation;
+    app.begin_playlist_refresh(generation, seen);
+    *app.all_playlists_mut() = playlists(50);
+  }
+
+  fn answer(app: &mut App, item: usize, before: usize) {
+    app.note_library_move_answered(Some((uri(item), Some(uri(before)), None)));
+  }
+
+  fn full_list(app: &mut App, generation: u64, root: &[usize]) {
+    *app.all_playlists_mut() = playlists(60);
+    *app.playlist_folder_nodes_mut() = Some(tree(root));
+    assert!(!app.finish_playlist_refresh(generation, true));
+  }
+
+  fn dropped_order() -> Vec<String> {
+    // p10 dropped before p00.
+    let mut root: Vec<usize> = vec![10];
+    root.extend((0..55).filter(|n| *n != 10));
+    let mut order: Vec<String> = root.into_iter().map(uri).collect();
+    order.push("spotify:folder:f1".into());
+    order
+  }
+
+  fn dropped_root() -> Vec<usize> {
+    let mut root: Vec<usize> = vec![10];
+    root.extend((0..55).filter(|n| *n != 10));
+    root
+  }
+
+  #[test]
+  fn a_dropped_card_stays_put_through_page_one_an_unrelated_publish_and_the_final_answer() {
+    let (mut publisher, shared, mut app, _dir) = rig();
+    publisher.publish(&app, now());
+    assert_eq!(top(&shared).len(), 56, "55 playlists and the folder");
+
+    drop_card(&shared, &mut app, 10, 0);
+    assert_eq!(top(&shared), dropped_order());
+    // The engine's refetch: the move answered, page one over the OLD tree.
+    answer(&mut app, 10, 0);
+    page_one(&mut app, 1);
+    publisher.publish(&app, now());
+    assert_eq!(
+      top(&shared),
+      dropped_order(),
+      "page one does not shrink or reorder"
+    );
+    // Something unrelated moves the library (a saved album, a like).
+    let _ = app.local_playlists_mut();
+    publisher.publish(&app, now());
+    assert_eq!(
+      top(&shared),
+      dropped_order(),
+      "an unrelated publish keeps it"
+    );
+    // The final answer: the new tree, one more rename to see the update land.
+    full_list(&mut app, 1, &dropped_root());
+    app.all_playlists_mut()[20].name = "Renamed".into();
+    publisher.publish(&app, now());
+    assert_eq!(top(&shared), dropped_order());
+    let renamed = shared
+      .snapshot()
+      .library
+      .custom
+      .iter()
+      .find(|node| node.card.uri == uri(20))
+      .map(|node| node.card.name.clone());
+    assert_eq!(
+      renamed.as_deref(),
+      Some("Renamed"),
+      "the settled update lands"
+    );
+  }
+
+  #[test]
+  fn two_quick_drops_keep_both_places_when_the_first_refetch_finishes_between_them() {
+    let (mut publisher, shared, mut app, _dir) = rig();
+    publisher.publish(&app, now());
+    drop_card(&shared, &mut app, 10, 0);
+    answer(&mut app, 10, 0);
+    page_one(&mut app, 1);
+    // The second drop while the first refetch runs.
+    drop_card(&shared, &mut app, 20, 0);
+    let both = {
+      let mut root: Vec<usize> = vec![10, 20];
+      root.extend((0..55).filter(|n| *n != 10 && *n != 20));
+      root
+    };
+    let both_order = |root: &[usize]| -> Vec<String> {
+      let mut order: Vec<String> = root.iter().copied().map(uri).collect();
+      order.push("spotify:folder:f1".into());
+      order
+    };
+    publisher.publish(&app, now());
+    assert_eq!(top(&shared), both_order(&both));
+    // The first refetch finishes with only the first move in it.
+    full_list(&mut app, 1, &dropped_root());
+    publisher.publish(&app, now());
+    assert_eq!(
+      top(&shared),
+      both_order(&both),
+      "the second move is not covered yet"
+    );
+    assert!(!app.playlists_settled());
+    // The second move is answered and its own refetch finishes.
+    answer(&mut app, 20, 0);
+    page_one(&mut app, 2);
+    publisher.publish(&app, now());
+    assert_eq!(top(&shared), both_order(&both));
+    full_list(&mut app, 2, &both);
+    publisher.publish(&app, now());
+    assert_eq!(top(&shared), both_order(&both));
+    assert!(app.playlists_settled());
+  }
+
+  #[test]
+  fn a_refused_move_puts_the_card_back_when_its_refetch_fails_or_finishes() {
+    let (mut publisher, shared, mut app, _dir) = rig();
+    publisher.publish(&app, now());
+    let old: Vec<String> = top(&shared);
+    drop_card(&shared, &mut app, 10, 0);
+    app.note_library_move_answered(None);
+    publisher.publish(&app, now());
+    assert_ne!(top(&shared), old, "held until the engine's answer is in");
+    // The refetch's first page failed: nothing else changes, yet the window settles.
+    let seen = app.library_moves_answered();
+    app.playlist_refresh_failed(seen);
+    publisher.publish(&app, now());
+    assert_eq!(top(&shared), old, "the card is back at its real place");
+  }
+
+  #[test]
+  fn a_pagination_error_keeps_the_previous_list_and_releases_the_hold() {
+    let (mut publisher, shared, mut app, _dir) = rig();
+    publisher.publish(&app, now());
+    let old = top(&shared);
+    drop_card(&shared, &mut app, 10, 0);
+    answer(&mut app, 10, 0);
+    page_one(&mut app, 1);
+    publisher.publish(&app, now());
+    assert_ne!(top(&shared), old);
+    // The pages failed: the engine restores its previous list and says so.
+    *app.all_playlists_mut() = playlists(60);
+    assert!(!app.finish_playlist_refresh(1, false));
+    publisher.publish(&app, now());
+    assert_eq!(
+      top(&shared),
+      old,
+      "the engine's own (old) order is the truth"
+    );
+  }
+
+  #[test]
+  fn a_superseded_refresh_does_not_release_the_hold() {
+    let (mut publisher, shared, mut app, _dir) = rig();
+    publisher.publish(&app, now());
+    drop_card(&shared, &mut app, 10, 0);
+    answer(&mut app, 10, 0);
+    page_one(&mut app, 1);
+    page_one(&mut app, 2);
+    // The first one ends: a newer refresh owns the state.
+    assert!(!app.finish_playlist_refresh(1, true));
+    publisher.publish(&app, now());
+    assert_eq!(top(&shared), dropped_order());
+    full_list(&mut app, 2, &dropped_root());
+    publisher.publish(&app, now());
+    assert_eq!(top(&shared), dropped_order());
+    assert!(app.playlists_settled());
+  }
+
+  #[test]
+  fn the_first_load_still_shows_page_one_early() {
+    let (mut publisher, shared, mut app, _dir) = rig();
+    // No settled publish yet: the engine starts with page one.
+    *app.all_playlists_mut() = Vec::new();
+    *app.playlist_folder_nodes_mut() = None;
+    page_one(&mut app, 1);
+    publisher.publish(&app, now());
+    assert_eq!(
+      shared.snapshot().library.custom.len(),
+      50,
+      "page one, early"
+    );
+    full_list(&mut app, 1, &(0..55).collect::<Vec<_>>());
+    publisher.publish(&app, now());
+    assert_eq!(top(&shared).len(), 56);
+  }
+
+  #[test]
+  fn an_optimistic_edit_made_during_the_hold_stays_and_other_sections_keep_updating() {
+    let (mut publisher, shared, mut app, _dir) = rig();
+    publisher.publish(&app, now());
+    drop_card(&shared, &mut app, 10, 0);
+    answer(&mut app, 10, 0);
+    page_one(&mut app, 1);
+    // The user renames a playlist in the window while the engine works.
+    shared.update(|snapshot| {
+      let library = Arc::make_mut(&mut snapshot.library);
+      library.custom[3].card.name = "Mine".into();
+    });
+    let _ = app.local_playlists_mut();
+    publisher.publish(&app, now());
+    assert_eq!(shared.snapshot().library.custom[3].card.name, "Mine");
+    assert_eq!(top(&shared), dropped_order());
   }
 }

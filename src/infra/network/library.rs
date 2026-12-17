@@ -1472,6 +1472,7 @@ async fn finish_playlists_fetch(
     }
     let strings = app.strings();
     app.set_status_message(strings.status.infra.playlist_refresh_partial, 8);
+    app.finish_playlist_refresh(generation, false);
     return;
   }
 
@@ -1512,6 +1513,7 @@ async fn finish_playlists_fetch(
     Option<String>,
   ) = (None, false, None);
 
+  let shared = Arc::clone(&app);
   let mut app = app.lock().await;
   publish_playlists_refresh(
     &mut app,
@@ -1523,7 +1525,19 @@ async fn finish_playlists_fetch(
     original_selection,
     page_one_selection,
   );
+  // The data is whole now (or, when Spotify still answered with the rootlist from before an
+  // accepted move, fetched once more after a moment).
+  if app.finish_playlist_refresh(generation, true) {
+    drop(app);
+    tokio::spawn(async move {
+      tokio::time::sleep(LIBRARY_MOVE_RECHECK).await;
+      shared.lock().await.dispatch(IoEvent::GetPlaylists);
+    });
+  }
 }
+
+/// How long a rootlist that lacks an accepted library move waits before it is fetched again.
+const LIBRARY_MOVE_RECHECK: Duration = Duration::from_secs(1);
 
 #[allow(clippy::too_many_arguments)]
 fn publish_playlists_refresh(
@@ -1597,13 +1611,15 @@ fn maybe_prompt_community_pin(app: &mut App) {
 
 impl LibraryNetwork for Network {
   async fn get_current_user_playlists(&mut self) {
-    let original_selection = {
+    let (original_selection, moves_answered) = {
       let app = self.app.lock().await;
-      (
+      let selection = (
         app.get_selected_playlist_id(),
         app.current_playlist_folder_id,
         app.view.selected_playlist_index,
-      )
+      );
+      // Read before the request: a move answered later is not in what this refresh fetches.
+      (selection, app.library_moves_answered())
     };
 
     let limit = 50u32;
@@ -1627,6 +1643,7 @@ impl LibraryNetwork for Network {
       Err(e) => {
         let mut app = self.app.lock().await;
         app.pending_playlist_track_search = None;
+        app.playlist_refresh_failed(moves_answered);
         drop(app);
         self.handle_error(anyhow!(e)).await;
         return;
@@ -1678,6 +1695,8 @@ impl LibraryNetwork for Network {
           original_selection.2,
         );
       }
+      let opened = app.playlist_refresh_generation;
+      app.begin_playlist_refresh(opened, moves_answered);
       let page_one_selection = (
         app.get_selected_playlist_id(),
         app.current_playlist_folder_id,

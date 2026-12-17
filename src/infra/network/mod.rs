@@ -803,6 +803,10 @@ impl Network {
         if matches!(io_event, IoEvent::GetMadeForYou) {
           app.end_discover_fetch(None);
         }
+        if matches!(io_event, IoEvent::MoveLibraryItem(..)) {
+          // Dropped here: the window must not wait for a refresh that never comes.
+          app.note_library_move_dropped();
+        }
         if matches!(io_event, IoEvent::MovePlaylistItems(..)) {
           // Dropped here: count it answered, or no later move would reload.
           app.finish_playlist_move();
