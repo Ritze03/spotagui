@@ -253,7 +253,7 @@ impl Default for App {
       #[cfg(feature = "streaming")]
       streaming_recovery_tx: None,
       ordered_start: None,
-      party_sync_start: None,
+      party_seek: Default::default(),
       #[cfg(feature = "streaming")]
       pending_start_playback: None,
       #[cfg(feature = "streaming")]

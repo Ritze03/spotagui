@@ -2040,46 +2040,35 @@ impl Network {
     app.note_host_state();
 
     // Latency compensation: estimate how much time passed since the host sent this state
-    let now = sync::now_ms();
-    let transit_ms = if now > timestamp {
-      (now - timestamp).min(5000) // cap at 5s to avoid wild jumps from clock skew
-    } else {
-      0
-    };
+    // The smallest difference seen in this party is the clock skew, so a guest whose clock is
+    // minutes off is not told every state is old; the cap stays for what is left.
+    let transit_ms = app.party_transit_ms(sync::now_ms(), timestamp);
     let compensated_position = if is_playing {
       position_ms.saturating_add(transit_ms)
     } else {
       position_ms
     };
 
-    let (current_uri, current_is_playing, current_progress) = {
-      let uri = match &app.current_playback_context {
-        Some(ctx) => match &ctx.item {
-          Some(rspotify::model::PlayableItem::Track(t)) => {
-            t.id.as_ref().map(|id| id.uri()).unwrap_or_default()
-          }
-          Some(rspotify::model::PlayableItem::Episode(e)) => e.id.uri(),
-          Some(_) | None => String::new(),
-        },
-        None => String::new(),
-      };
-      let playing = app
+    let (current_is_playing, current_progress) = (
+      app
         .current_playback_context
         .as_ref()
         .map(|c| c.is_playing)
-        .unwrap_or(false);
-      let progress = app.song_progress_ms as u64;
-      (uri, playing, progress)
-    };
-
-    // Track change takes priority
-    let switched_track = current_uri != track_uri;
-    // The same state arrives every 2 s; a start still settling is not issued again.
-    let deduped = switched_track && !app.take_party_sync_start(&track_uri);
-    log::debug!(
-      "[party] guest sync: host_track={track_uri} current={current_uri} switched={switched_track} deduped={deduped} playing={is_playing}"
+        .unwrap_or(false),
+      app.song_progress_ms as u64,
     );
-    if switched_track && !deduped {
+
+    // Which song plays is the player's own report first, not the polled item alone.
+    let current_uri = app.party_current_uri();
+    let follow = app.party_follow_track(&track_uri, current_uri.clone());
+    let switched_track = !follow.on_track;
+    log::debug!(
+      "[party] guest sync: host_track={track_uri} current={current_uri:?} on_track={} start={} playing={is_playing}",
+      follow.on_track,
+      follow.start
+    );
+    if follow.start {
+      app.party_forget_seeks();
       app.start_playback_uris(vec![track_uri], None);
     }
 
@@ -2094,12 +2083,13 @@ impl Network {
       }
     }
 
-    // Position drift correction (>3s triggers seek)
-    let drift = current_progress.abs_diff(compensated_position);
-
-    if drift > 3000 && !switched_track {
-      if let Ok(position_ms) = u32::try_from(compensated_position) {
-        app.dispatch(IoEvent::Seek(position_ms));
+    // Position drift correction (>3s triggers one seek, then the guest waits for it to settle)
+    if !switched_track {
+      if let Some(position_ms) =
+        app.party_follow_seek(compensated_position, current_progress, is_playing)
+      {
+        log::debug!("[party] guest follows the host to {position_ms} ms");
+        app.party_seek_player(position_ms);
       }
     }
   }
@@ -2128,7 +2118,7 @@ impl Network {
       sync::PlaybackAction::ForcePrevTrack => app.dispatch(IoEvent::ForcePreviousTrack),
       sync::PlaybackAction::Seek { position_ms } => {
         if let Ok(position_ms) = u32::try_from(position_ms) {
-          app.dispatch(IoEvent::Seek(position_ms));
+          app.party_host_seek(position_ms);
         }
       }
       sync::PlaybackAction::PlayTrack { uri } => {
@@ -3062,6 +3052,226 @@ mod tests {
     assert!(matches!(rx.try_recv(), Ok(IoEvent::PausePlayback)));
     assert!(matches!(rx.try_recv(), Ok(IoEvent::SyncPlayback)));
     assert!(rx.try_recv().is_err());
+  }
+
+  const HOST_ID: &str = "0000000000000000000001";
+
+  async fn play_at(app: &Arc<Mutex<App>>, id: &str, position_ms: u128, playing: bool) {
+    let mut app = app.lock().await;
+    let mut context = crate::core::test_helpers::playing_with_art(id, "");
+    context.is_playing = playing;
+    app.current_playback_context = Some(context);
+    app.song_progress_ms = position_ms;
+  }
+
+  fn state_at(position_ms: u64, playing: bool, age_ms: u64) -> sync::SyncMessage {
+    sync::SyncMessage::SyncState {
+      track_uri: HOST_TRACK.to_string(),
+      position_ms,
+      is_playing: playing,
+      timestamp: sync::now_ms() - age_ms,
+    }
+  }
+
+  fn seek_command(position_ms: u64) -> sync::SyncMessage {
+    sync::SyncMessage::PlaybackCommand {
+      action: sync::PlaybackAction::Seek { position_ms },
+      from: None,
+    }
+  }
+
+  fn kinds(rx: &std::sync::mpsc::Receiver<IoEvent>) -> Vec<String> {
+    rx.try_iter()
+      .map(|event| match event {
+        IoEvent::Seek(ms) => format!("seek {ms}"),
+        IoEvent::NextTrack => "next".to_string(),
+        IoEvent::SyncPlayback => "sync".to_string(),
+        IoEvent::StartPlayback(None, Some(_), None) => "start".to_string(),
+        IoEvent::PartyPlaybackCommand(sync::PlaybackAction::Seek { position_ms }) => {
+          format!("relay seek {position_ms}")
+        }
+        _ => "other".to_string(),
+      })
+      .collect()
+  }
+
+  async fn make_guest(app: &Arc<Mutex<App>>, shared: bool) -> Network {
+    let network = party_network(app, sync::PartyRole::Guest).await;
+    if shared {
+      share_control(app).await;
+    }
+    network
+  }
+
+  #[tokio::test]
+  async fn the_hosts_state_after_a_relayed_seek_carries_the_new_position() {
+    for playing in [true, false] {
+      let (app, rx) = app_with_a_session();
+      let mut network = party_network(&app, sync::PartyRole::Host).await;
+      share_control(&app).await;
+      play_at(&app, HOST_ID, 10_000, playing).await;
+
+      relay(&mut network, seek_command(60_000)).await;
+
+      assert_eq!(kinds(&rx), ["seek 60000", "sync"]);
+      // What `sync_playback` publishes is this snapshot: the old place was sent before.
+      let app = app.lock().await;
+      let snapshot = crate::infra::media_metadata::current_playback_snapshot(&app).unwrap();
+      assert_eq!(snapshot.progress_ms, 60_000, "playing={playing}");
+    }
+  }
+
+  #[tokio::test]
+  async fn a_relayed_seek_past_the_end_is_the_hosts_next_track() {
+    let (app, rx) = app_with_a_session();
+    let mut network = party_network(&app, sync::PartyRole::Host).await;
+    share_control(&app).await;
+    play_at(&app, HOST_ID, 10_000, true).await;
+
+    relay(&mut network, seek_command(180_000)).await;
+
+    assert_eq!(kinds(&rx), ["next", "sync"]);
+  }
+
+  #[tokio::test]
+  async fn a_guest_follows_a_host_seek_once_while_its_player_reports_late() {
+    let (app, rx) = app_with_a_session();
+    let mut network = make_guest(&app, false).await;
+    play_at(&app, HOST_ID, 30_000, true).await;
+
+    // Before the seek, right after it, then the later states (no real time passes in the test, so the host place barely moves; the pure test covers the 2 s steps). The progress stays at the old
+    // place each time: its player reports late.
+    relay(&mut network, state_at(31_000, true, 0)).await;
+    assert!(kinds(&rx).is_empty());
+    relay(&mut network, state_at(120_000, true, 50)).await;
+    // The place plus the transit of the state (50 ms and a little).
+    let seeks = kinds(&rx);
+    assert!(
+      seeks.len() == 1 && seeks[0].starts_with("seek 120"),
+      "{seeks:?}"
+    );
+    for position in [120_300, 120_500, 120_700] {
+      app.lock().await.song_progress_ms = 31_000;
+      relay(&mut network, state_at(position, true, 50)).await;
+    }
+    assert!(kinds(&rx).is_empty(), "no second seek while it settles");
+
+    // A later, different jump is followed at once.
+    relay(&mut network, state_at(15_000, true, 50)).await;
+    let jump = kinds(&rx);
+    assert!(
+      jump.len() == 1 && jump[0].starts_with("seek 15"),
+      "{jump:?}"
+    );
+  }
+
+  #[tokio::test]
+  async fn a_state_from_before_the_guests_own_seek_does_not_pull_it_back() {
+    let (app, rx) = app_with_a_session();
+    let mut network = make_guest(&app, true).await;
+    play_at(&app, HOST_ID, 10_000, true).await;
+    relay(&mut network, state_at(10_000, true, 0)).await;
+    assert!(kinds(&rx).is_empty());
+
+    app.lock().await.seek_to(120_000);
+    assert_eq!(kinds(&rx), ["relay seek 120000", "seek 120000"]);
+
+    // The host's states from before the seek are still on their way.
+    relay(&mut network, state_at(12_000, true, 0)).await;
+    relay(&mut network, state_at(14_000, true, 0)).await;
+    assert!(kinds(&rx).is_empty());
+    // Then the one after it.
+    relay(&mut network, state_at(121_000, true, 0)).await;
+    assert!(kinds(&rx).is_empty());
+  }
+
+  #[tokio::test]
+  async fn a_guest_clock_far_ahead_does_not_make_every_state_a_drift() {
+    let (app, rx) = app_with_a_session();
+    let mut network = make_guest(&app, false).await;
+    play_at(&app, HOST_ID, 60_000, true).await;
+
+    // The host's clock is 10 s behind the guest's.
+    for _ in 0..3 {
+      relay(&mut network, state_at(60_000, true, 10_000)).await;
+    }
+
+    assert!(kinds(&rx).is_empty());
+  }
+
+  #[tokio::test]
+  async fn a_guest_and_a_host_pass_a_whole_seek_between_them() {
+    let (host_app, host_rx) = app_with_a_session();
+    let mut host = party_network(&host_app, sync::PartyRole::Host).await;
+    share_control(&host_app).await;
+    play_at(&host_app, HOST_ID, 30_000, true).await;
+    let (guest_app, guest_rx) = app_with_a_session();
+    let mut guest = make_guest(&guest_app, true).await;
+    play_at(&guest_app, HOST_ID, 30_000, true).await;
+    relay(&mut guest, state_at(30_000, true, 0)).await;
+
+    // The guest drags the bar.
+    guest_app.lock().await.seek_to(120_000);
+    let sent: Vec<sync::PlaybackAction> = guest_rx
+      .try_iter()
+      .filter_map(|event| match event {
+        IoEvent::PartyPlaybackCommand(action) => Some(action),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(
+      sent,
+      [sync::PlaybackAction::Seek {
+        position_ms: 120_000
+      }]
+    );
+
+    // The host gets it, seeks, and publishes at once.
+    for action in sent {
+      relay(
+        &mut host,
+        sync::SyncMessage::PlaybackCommand { action, from: None },
+      )
+      .await;
+    }
+    assert_eq!(kinds(&host_rx), ["seek 120000", "sync"]);
+    let position = host_app.lock().await.song_progress_ms as u64;
+    assert_eq!(position, 120_000);
+
+    // The guest hears the state with the new place: nothing more to do.
+    relay(&mut guest, state_at(position, true, 30)).await;
+    assert!(kinds(&guest_rx).is_empty());
+  }
+
+  #[tokio::test]
+  async fn a_guest_that_joins_late_starts_the_song_then_seeks_to_the_hosts_place() {
+    let (app, rx) = app_with_a_session();
+    let mut network = make_guest(&app, false).await;
+
+    relay(&mut network, state_at(60_000, true, 0)).await;
+    assert_eq!(kinds(&rx), ["start"]);
+
+    // The start took: the song plays from the start, the host is a minute in.
+    play_at(&app, HOST_ID, 800, true).await;
+    relay(&mut network, state_at(62_000, true, 0)).await;
+    assert_eq!(kinds(&rx), ["seek 62000"]);
+  }
+
+  #[tokio::test]
+  async fn a_relinked_song_is_not_started_again() {
+    let (app, rx) = app_with_a_session();
+    let mut network = make_guest(&app, false).await;
+    play_at(&app, "0000000000000000000009", 5_000, true).await;
+
+    relay(&mut network, state_at(10_000, true, 0)).await;
+    assert_eq!(kinds(&rx), ["start"]);
+
+    // The player now plays the song under another uri than the host's.
+    play_at(&app, "0000000000000000000002", 11_000, true).await;
+    for _ in 0..10 {
+      relay(&mut network, state_at(11_000, true, 0)).await;
+    }
+    assert!(kinds(&rx).is_empty());
   }
 
   #[cfg(feature = "streaming")]

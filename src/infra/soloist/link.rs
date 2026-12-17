@@ -329,6 +329,18 @@ impl SoloistLink {
     }
   }
 
+  /// Moves the position anchor to `position_ms` now, as a seek command asks. Soloist reports the
+  /// new place only after it has processed the seek; until then the old anchor would put the
+  /// position back (the poll's overlay, a host's state for its guests). Soloist's own report
+  /// replaces this one.
+  pub fn note_seek(&self, position_ms: u64) {
+    self.apply(&Event::Position(PositionAnchor {
+      position_ms,
+      timestamp_ms: chrono::Utc::now().timestamp_millis(),
+      speed: 1.0,
+    }));
+  }
+
   pub fn snapshot(&self) -> Snapshot {
     self
       .state

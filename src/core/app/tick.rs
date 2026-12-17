@@ -172,6 +172,12 @@ impl App {
       self.dispatch(IoEvent::SyncPlayback);
     }
 
+    // A host that seeked tells its guests once the seeking pauses, not at the next 2 s tick.
+    if *self.party_status() == PartyStatus::Hosting && self.party_seek_sync_due() {
+      self.last_party_sync_at = Instant::now();
+      self.dispatch(IoEvent::SyncPlayback);
+    }
+
     // Periodic friends refresh: re-fetch when the Friends screen is active, every 30 seconds.
     if self.get_current_route().id == RouteId::Friends
       && self.last_friends_refresh_at.elapsed() >= Duration::from_secs(30)

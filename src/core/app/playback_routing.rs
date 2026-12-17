@@ -1915,4 +1915,25 @@ mod soloist_tests {
     app.apply_soloist_event(&link, &Event::State(cached));
     assert_eq!(app.song_progress_ms, 60_000, "an event undid the seek");
   }
+
+  #[test]
+  fn a_seek_sent_to_soloist_is_not_undone_by_its_old_anchor() {
+    let (mut app, link) = app_with_soloist();
+    app.current_playback_context = Some(soloist_context());
+    app.apply_soloist_event(&link, &playing_state());
+
+    // The seek leaves for Soloist, which has not reported the new place when the 500 ms
+    // settle window is over: the poll must not bring the old anchor back.
+    link.note_seek(120_000);
+    app.song_progress_ms = 120_000;
+    app.last_api_seek = None;
+    app.overlay_soloist_snapshot(true);
+
+    assert!(
+      app.song_progress_ms >= 120_000 && app.song_progress_ms < 125_000,
+      "the old anchor won: {}",
+      app.song_progress_ms
+    );
+    assert!(app.soloist_position_ms().unwrap() >= 120_000);
+  }
 }

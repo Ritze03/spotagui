@@ -102,12 +102,32 @@ worth knowing before adding an event:
 dispatch `StartParty` / `JoinParty` / `SetPartyControlMode` / `LeaveParty`;
 `SyncPlayback` is fired by `App::on_tick` every 2s while hosting, not by a handler.
 
-A guest follows the host's `SyncState` (every 2 s) with `start_playback_uris`; the start is
-deduped per track for 6 s (`App::take_party_sync_start`, `core/app/party.rs:sync_start_due`)
-because the same state repeats while a start settles. A guest's own pick (`Action::PlayUris`,
+A guest follows the host's `SyncState` (every 2 s) with `start_playback_uris`. Which song plays
+is judged by the player's own report first (`App::party_current_uri`: Soloist, librespot, then the
+polled item), through `core/app/party.rs:follow_track`: a start is issued once per host track, counts
+as taken as soon as the player reports a song other than the one before it (so a relinked uri, or a
+poll that lags, never restarts the song at 0), and is repeated only if it did not take, after 6 s,
+at most 3 times. Once it took, the drift correction below puts the guest at the host's place. A guest's own pick (`Action::PlayUris`,
 `PlayUrisInContext`, `PlayTrackInContext`) in Everyone controls with a fresh host state is sent
 as `PlaybackAction::PlayTrack` (`App::relay_party_play_track`) and the host plays it; in Host
 controls it is refused with a status (`App::party_guest_pick`). Why: a local start would be
 overwritten by the next sync state. Soloist drops a play with an empty context uri, so a
 uris-only play gets its first track as context uri (`infra/spotify/player.rs:play_command`).
 Debug logs are prefixed `[party]` (`RUST_LOG=spotatui=debug`-style filter).
+
+Seeking (`core/app/party.rs`, `core/app/seek.rs`): a guest's drift (> 3 s) is corrected by
+`follow_seek` through `App::party_seek_player`, which records the seek like a user's (progress,
+`last_api_seek`, the native clock) and then does not repeat it for 5 s while the host is still where
+the correction put it; a host that moved elsewhere is followed at once. `Network::seek` under Soloist
+also moves the link's position anchor (`SoloistLink::note_seek`): until Soloist reports the new place
+its old anchor would put the position back, for the host's own bar and for the state it publishes.
+In Everyone controls a guest's seek (`App::note_party_seek`, called where the throttle lets a seek
+out, and by the media-key arms through `party_seek_gate`) is sent as `PlaybackAction::Seek` and also
+moves the guest's own player; host states older than it are ignored until one agrees
+(`PartyFollowState::own`). A host that gets a `Seek` runs `App::party_host_seek` (past the end is the
+next track) and publishes at once; a host's own seeks are published once the seeking pauses
+(`party_seek_sync_due`, `on_tick`). In Host controls `App::refuse_host_controls_guest` refuses with
+the status. Clock skew is removed by subtracting the smallest `now - timestamp` seen in the party
+(`PartyFollowState::transit_ms`). Why: the 2 s state repeats while a seek settles and players report
+late, so judging each state alone made a guest seek again and again, or be sent back by a state from
+before its own seek.

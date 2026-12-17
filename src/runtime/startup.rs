@@ -1201,6 +1201,9 @@ async fn handle_mpris_events(
           let current_ms = shared_position.load(Ordering::Relaxed) as i64;
           let offset_ms = offset_micros / 1000;
           let new_position_ms = (current_ms + offset_ms).max(0) as u32;
+          if app.lock().await.party_seek_gate(new_position_ms) {
+            continue;
+          }
           player.seek(new_position_ms);
           shared_position.store(new_position_ms as u64, Ordering::Relaxed);
           if let Ok(mut app_lock) = app.try_lock() {
@@ -1215,6 +1218,9 @@ async fn handle_mpris_events(
         let current_ms = app_lock.song_progress_ms as i64;
         let offset_ms = offset_micros / 1000;
         let new_position_ms = (current_ms + offset_ms).max(0) as u32;
+        if app_lock.party_seek_gate(new_position_ms) {
+          continue;
+        }
         app_lock.song_progress_ms = new_position_ms as u128;
         app_lock.dispatch_spotify_fallback(IoEvent::Seek(new_position_ms));
         drop(app_lock);
@@ -1225,6 +1231,9 @@ async fn handle_mpris_events(
         let new_position_ms = (position_micros / 1000).max(0) as u32;
         #[cfg(feature = "streaming")]
         if let Some(ref player) = current_player {
+          if app.lock().await.party_seek_gate(new_position_ms) {
+            continue;
+          }
           player.seek(new_position_ms);
           shared_position.store(new_position_ms as u64, Ordering::Relaxed);
           if let Ok(mut app_lock) = app.try_lock() {
@@ -1236,6 +1245,9 @@ async fn handle_mpris_events(
         }
         // Fallback: dispatch Seek IoEvent
         let mut app_lock = app.lock().await;
+        if app_lock.party_seek_gate(new_position_ms) {
+          continue;
+        }
         app_lock.song_progress_ms = new_position_ms as u128;
         app_lock.dispatch_spotify_fallback(IoEvent::Seek(new_position_ms));
         drop(app_lock);
@@ -1820,6 +1832,9 @@ async fn handle_windows_media_events(
       }
       WindowsMediaEvent::Play | WindowsMediaEvent::Pause | WindowsMediaEvent::Stop => {}
       WindowsMediaEvent::SetPosition(pos) => {
+        if app.lock().await.party_seek_gate(pos as u32) {
+          continue;
+        }
         if let Some(player) = &player_opt {
           if is_native_loaded {
             player.seek(pos as u32);

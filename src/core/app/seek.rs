@@ -38,6 +38,9 @@ impl App {
   }
 
   pub fn seek_forwards(&mut self) {
+    if self.refuse_host_controls_guest() {
+      return;
+    }
     if self.apple_music_owns_playback() {
       self.seek_to(
         self
@@ -115,6 +118,9 @@ impl App {
   }
 
   pub fn seek_backwards(&mut self) {
+    if self.refuse_host_controls_guest() {
+      return;
+    }
     if self.apple_music_owns_playback() {
       self.seek_to(
         self
@@ -178,6 +184,9 @@ impl App {
   /// dragging on the playbar progress line). The target is clamped to the track
   /// duration. Mirrors the dispatch logic of [`Self::seek_forwards`].
   pub fn seek_to(&mut self, position_ms: u32) {
+    if self.refuse_host_controls_guest() {
+      return;
+    }
     if self.apple_music_owns_playback() {
       self.seek_apple_music(position_ms);
       return;
@@ -325,6 +334,9 @@ impl App {
   /// Execute an API-based seek
   fn execute_api_seek(&mut self, position_ms: u32) {
     self.pending_api_seek = None;
+    if self.party_swallows_seek(position_ms) {
+      return;
+    }
     self.apply_seek(position_ms);
   }
 
@@ -351,6 +363,10 @@ impl App {
   /// Execute a native seek and update tracking state
   #[cfg(feature = "streaming")]
   fn execute_native_seek(&mut self, position_ms: u32) {
+    if self.party_swallows_seek(position_ms) {
+      self.pending_native_seek = None;
+      return;
+    }
     if let Some(player) = self.streaming_player.clone() {
       player.seek(position_ms);
       self.last_native_seek = Some(Instant::now());

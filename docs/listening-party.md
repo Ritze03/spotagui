@@ -18,14 +18,14 @@ Press `1`, `h` or `Enter` to start a party. spotatui creates a room on the relay
 
 ## Joining
 
-Press `2` or `j`, type the 6-character code, then your display name (up to 32 characters), and press `Enter`. Your playback then follows the host. When your position drifts by more than about 3 seconds, spotatui seeks again, with the network delay taken into account. `l` leaves the party.
+Press `2` or `j`, type the 6-character code, then your display name (up to 32 characters), and press `Enter`. Your playback then follows the host. When your position drifts by more than about 3 seconds, spotatui seeks once and then gives the seek a few seconds to take, with the network delay taken into account (a clock that is off by itself is not mistaken for delay). If the host skips ahead inside the song, you follow within about a second. A song that your player lists under another id than the host's is still the same song and is not started again. `l` leaves the party.
 
 ## Control modes
 
 | Mode | Behavior |
 | --- | --- |
 | **Host only** (default) | Only the host controls playback; guests follow. |
-| **Shared control** | The host accepts playback commands from guests. spotatui guests do not send any yet, so this changes nothing for them today. |
+| **Shared control** | The host accepts playback commands from guests: play, pause, next, previous, picking a track and seeking (progress bar, seek keys, a click on a lyric line, media keys). The guest's own player moves at once and the host tells everyone the new place. A guest in **Host only** mode who tries to seek or pick is told "The host controls playback" and nothing moves. |
 
 ## While a party runs
 

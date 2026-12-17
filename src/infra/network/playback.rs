@@ -2459,6 +2459,7 @@ impl PlaybackNetwork for Network {
       link.send(crate::infra::soloist::protocol::Command::Seek(
         position_ms.into(),
       ));
+      link.note_seek(position_ms.into());
       return;
     }
     #[cfg(feature = "streaming")]

@@ -39,9 +39,22 @@ The party page shows the engine's listening-party state and asks the engine thro
 - Everyone controls, host state fresh (< 5 s), not playing a local source: a track the guest plays (`Action::PlayTrackInContext`, `PlayUris`, `PlayUrisInContext`: the track at `offset`, else the first) is sent to the host as `PlaybackAction::PlayTrack`; nothing starts locally (`App::relay_party_play_track`, `party_guest_pick`).
 - Host controls: nothing starts; the status "The host controls playback" shows. `PlayContext` (no single track) always stays local; hosting or no party is unchanged.
 - *Why:* a local start is overwritten by the host's next sync state (every 2 s).
-- A guest does not repeat a sync-issued start for the same track within 6 s (`sync_start_due`): the host's state repeats while a start settles. Before, a Soloist guest got a dropped start every 2 s.
+- A guest does not repeat a sync-issued start for the same host track while it settles (`follow_track`, 6 s window, at most 3 tries). Before, a Soloist guest got a dropped start every 2 s.
 - *Why (Soloist):* it drops a play whose context uri is empty. A uris-only play now names its first track as the context uri (`play_command`), pages unchanged. This also covers Liked Songs and artist top tracks.
 - Debug logs: `[party]` lines in the sync send, the guest follow and the host command handler.
+
+## Following the host's track and place
+
+- What plays is the player's own report (`party_current_uri`: Soloist, librespot, then the polled item). A start counts as taken as soon as that report names a song other than the one before it, and stays taken until the host's uri changes. *Why:* judging by the polled item alone restarted the song at 0 every 6-8 s when that item stayed another uri than the host's (a late poll, a relinked track).
+- A start that did not take (still the old song, or nothing) is repeated after the window, at most 3 times per host track. The host's place is reached by the drift correction once the start took (a start cannot carry a position), so a guest that joins late lands at the host's place within a state or two.
+
+## Seeking
+
+- Host seeks: guests follow within about a second. The host publishes a state once the seeking pauses (250 ms quiet, at most 1 s of steps), not one per step of a held key or drag. A guest seeks once, then waits 5 s for it to take; if it still did not, it tries again. A later, different jump by the host is followed at once.
+- Everyone controls: a guest's seek (bar, seek keys, lyric click, MPRIS SetPosition and Seek, Windows media keys) is sent as `PlaybackAction::Seek` and also moves the guest's own player and bar at once; host states from before the seek are ignored until one agrees with it. A seek past the end is the host's next track. The host seeks (`party_host_seek`) and publishes immediately.
+- Host controls: a guest's seek is refused with the status "The host controls playback"; nothing moves.
+- *Why:* the state repeats every 2 s and the player (Soloist especially) reports a seek late, so a guest that judged each state alone seeked again and again, or was pulled back by a stale anchor; and `Network::seek` under Soloist only sent the command, leaving the old position anchor for the host's next state. Clock skew between machines is removed by subtracting the smallest age seen in the party.
+- Both sides need the update: an older host answers a relayed seek with the old place, an older guest repeats its corrections. An older friend is no worse off than before.
 
 ## Known limits
 
