@@ -36,6 +36,9 @@ pub enum Page {
   LikedSongs,
   /// The Local files list: every song under the music folder (`runtime/local_library.rs`).
   LocalFiles,
+  /// A folder of the music folder in the "Folders" view of the Local files page: its path
+  /// relative to the music folder (`local_tree::LocalTree`), never empty (the top is `LocalFiles`).
+  LocalFolder(String),
   Podcast(Target),
   /// The lyrics of the playing track.
   Lyrics,
@@ -120,6 +123,7 @@ impl Page {
       | Page::Library
       | Page::LikedSongs
       | Page::LocalFiles
+      | Page::LocalFolder(_)
       | Page::Lyrics
       | Page::Visualizer
       | Page::Party
@@ -150,6 +154,7 @@ impl Page {
       Page::Album(_) => "Album",
       Page::Artist(_) => "Artist",
       Page::LikedSongs | Page::LocalFiles => "Playlist",
+      Page::LocalFolder(_) => "Folder",
       Page::Podcast(_) => "Podcast",
       Page::Lyrics => "Lyrics",
       Page::Visualizer => "Visualizer",
@@ -182,6 +187,7 @@ impl Page {
       Page::Home
       | Page::Library
       | Page::LocalFiles
+      | Page::LocalFolder(_)
       | Page::Lyrics
       | Page::Visualizer
       | Page::Party
@@ -280,6 +286,17 @@ impl History {
     self.forget_where(|page| *page == Page::LocalFiles)
   }
 
+  /// The "Folders" view went off: folder pages leave the history, and an open one gives way to
+  /// the Local files list. Returns whether the open page changed.
+  pub fn forget_local_folders(&mut self) -> bool {
+    let open = matches!(self.current(), Page::LocalFolder(_));
+    let forgot = self.forget_where(|page| matches!(page, Page::LocalFolder(_)));
+    if open {
+      self.push(Page::LocalFiles);
+    }
+    forgot
+  }
+
   fn forget_where(&mut self, is: impl Fn(&Page) -> bool) -> bool {
     let was_open = is(self.current());
     let keep: Vec<bool> = self.pages.iter().map(|page| !is(page)).collect();
@@ -319,7 +336,10 @@ impl History {
   /// `playlist` route lights the Library tab however it was reached), Home and Library are themselves.
   pub fn tab(&self) -> Tab {
     if self.current().target().is_some()
-      || matches!(self.current(), Page::LikedSongs | Page::LocalFiles)
+      || matches!(
+        self.current(),
+        Page::LikedSongs | Page::LocalFiles | Page::LocalFolder(_)
+      )
     {
       return Tab::Library;
     }
@@ -625,5 +645,30 @@ mod tests {
     assert_eq!(*history.current(), Page::Library);
     assert!(!history.can_forward());
     assert!(!history.forget_local_files(), "nothing left to forget");
+  }
+
+  #[test]
+  fn leaving_the_folders_view_takes_folder_pages_out_and_lands_on_the_list() {
+    let folder = |path: &str| Page::LocalFolder(path.to_owned());
+    let mut history = History::default();
+    history.push(Page::Library);
+    history.push(Page::LocalFiles);
+    history.push(folder("a"));
+    history.push(folder("a/b"));
+    assert!(history.forget_local_folders(), "the open page changed");
+    assert_eq!(*history.current(), Page::LocalFiles);
+    assert!(!history.can_forward());
+    assert!(history.back() && *history.current() == Page::Library);
+    assert!(history.forward() && *history.current() == Page::LocalFiles);
+    assert!(!history.forget_local_folders(), "nothing left to forget");
+    // A folder page further back is dropped too, and the open page stays.
+    let mut history = History::default();
+    history.push(folder("a"));
+    history.push(Page::Library);
+    assert!(!history.forget_local_folders());
+    assert_eq!(*history.current(), Page::Library);
+    assert!(!history.back() || *history.current() != folder("a"));
+    assert_eq!(Page::LocalFolder("a".into()).kind(), "Folder");
+    assert_eq!(history.tab(), Tab::Home);
   }
 }

@@ -50,6 +50,8 @@ pub enum Command {
   FoldersFirst(bool),
   /// One of the four Local files switches, spotagui's own setting; applies at once.
   LocalSwitch(LocalSwitch, bool),
+  /// How the Local files page shows the music folder, spotagui's own setting; applies at once.
+  LocalView(super::settings::LocalView),
   /// How the Playlists tab is ordered, spotagui's own setting.
   PlaylistsTabOrder(super::pages::TabOrder),
   /// Whether pinned playlists lead the Playlists tab in "Last listened", spotagui's own setting.

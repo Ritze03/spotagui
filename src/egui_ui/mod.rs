@@ -19,6 +19,7 @@ mod keys;
 mod layout;
 pub mod link;
 pub mod local_match;
+pub mod local_tree;
 mod menu;
 pub mod model;
 mod nav;
@@ -328,7 +329,11 @@ impl Window {
       .clone()
       .filter(|_| !probe)
       .map(|page| match page {
-        nav::Page::LocalFiles if !saved.use_local_files => nav::Page::Library,
+        nav::Page::LocalFiles | nav::Page::LocalFolder(_) if !saved.use_local_files => {
+          nav::Page::Library
+        }
+        // A folder page only exists in the "Folders" view.
+        nav::Page::LocalFolder(_) if !saved.local_switches().folders => nav::Page::LocalFiles,
         other => other,
       });
     if let Some(page) = page.clone().filter(|page| *page != nav::Page::Home) {
@@ -596,6 +601,14 @@ impl Window {
           model::set_adding_local(switches.adds());
           ctx.request_repaint();
         }
+        Command::LocalView(view) => {
+          self.settings.update(|settings| settings.local_view = view);
+          self
+            .link
+            .shared
+            .set_local_switches(self.settings.get().local_switches());
+          ctx.request_repaint();
+        }
         Command::FoldersFirst(on) => {
           self.settings.update(|settings| settings.folders_first = on);
           ctx.request_repaint();
@@ -774,6 +787,16 @@ impl eframe::App for Window {
     let switches = settings.local_switches();
     model::set_adding_local(switches.adds());
     self.link.shared.set_local_switches(switches);
+    if !switches.folders || !switches.enabled {
+      // A folder page of the disk view has no place in the one list: Back and Forward never
+      // land on one, and an open one gives way to the list.
+      let commands = self
+        .shell
+        .content
+        .pages
+        .forget_local_folders(&view, Instant::now());
+      self.dispatch(ui.ctx(), commands);
+    }
     if !switches.enabled {
       // The page needs the feature: it leaves the history, and the window stands on the one
       // before it.
@@ -1147,6 +1170,35 @@ mod remember_tests {
         *window.shell.content.pages.nav.current(),
         expected,
         "on: {on}"
+      );
+    }
+  }
+
+  #[test]
+  fn a_remembered_folder_page_opens_only_in_the_folders_view() {
+    let folder = nav::Page::LocalFolder("a/b".into());
+    for (on, view, expected) in [
+      (false, settings::LocalView::Folders, nav::Page::Library),
+      (true, settings::LocalView::OneList, nav::Page::LocalFiles),
+      (true, settings::LocalView::Folders, folder.clone()),
+    ] {
+      let dir = tempfile::tempdir().unwrap();
+      let seed = settings::SettingsHandle::new(
+        dir.path().to_path_buf(),
+        settings::Settings {
+          use_local_files: on,
+          local_view: view,
+          ..settings::Settings::default()
+        },
+      );
+      let page = folder.clone();
+      seed.update(|s| s.last_page = Some(page));
+      seed.wait_saved();
+      let (window, _, _) = window_in(dir.path());
+      assert_eq!(
+        *window.shell.content.pages.nav.current(),
+        expected,
+        "{on} {view:?}"
       );
     }
   }

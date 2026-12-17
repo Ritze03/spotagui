@@ -11,6 +11,7 @@ use super::{Env, Out, State};
 use crate::core::action::{Action, SettingInput};
 use crate::egui_ui::link::{Command, Load, LocalSwitch};
 use crate::egui_ui::model::{LocalState, LocalStatus, Snapshot, LOCAL_FOLDER};
+use crate::egui_ui::settings::{LocalSwitches, LocalView};
 use crate::egui_ui::style::Palette;
 use crate::egui_ui::widgets::prefs::{self, Note, Pill, Tone};
 use eframe::egui::{Id, Ui};
@@ -223,6 +224,7 @@ pub fn rows(
       },
     );
   });
+  show_as_row(ui, palette, switches, &mut out.commands);
   prefs::heading(ui, palette, "In Spotify playlists");
   switch_row(
     ui,
@@ -250,6 +252,50 @@ pub fn rows(
   );
 }
 
+const ONE_LIST: &str = "one-list";
+const FOLDERS: &str = "folders";
+
+/// "Show as": the Local files page as one list of every song (the default) or as the folders of
+/// the music folder, as they are on disk. Greyed out with "Use local files" off; applies at once.
+fn show_as_row(
+  ui: &mut Ui,
+  palette: &Palette,
+  switches: LocalSwitches,
+  commands: &mut Vec<Command>,
+) {
+  let options = [
+    (ONE_LIST.to_owned(), "One list".to_owned()),
+    (FOLDERS.to_owned(), "Folders".to_owned()),
+  ];
+  let value = if switches.folders { FOLDERS } else { ONE_LIST };
+  ui.add_enabled_ui(switches.enabled, |ui| {
+    let width = prefs::segmented_width(ui, &options);
+    prefs::row(
+      ui,
+      palette,
+      "Show as",
+      "Folders: shows the subfolders of your music folder as they are on disk.",
+      &[],
+      width,
+      |ui| {
+        let picked = prefs::segmented(
+          ui,
+          palette,
+          &options,
+          value,
+          switches.enabled,
+          Id::unique("prefs-local-view"),
+        );
+        match picked.as_deref() {
+          Some(ONE_LIST) => commands.push(Command::LocalView(LocalView::OneList)),
+          Some(FOLDERS) => commands.push(Command::LocalView(LocalView::Folders)),
+          _ => {}
+        }
+      },
+    );
+  });
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -261,6 +307,7 @@ mod tests {
       folder: folder.to_owned(),
       state,
       songs,
+      ..LocalStatus::default()
     }
   }
 

@@ -227,6 +227,7 @@ fn placement(view: &Snapshot) -> Vec<(String, Leaf)> {
     ("Music folder".into(), Leaf::LocalFiles),
     ("Scan when spotagui starts".into(), Leaf::LocalFiles),
     ("Rescan the folder".into(), Leaf::LocalFiles),
+    ("Show as".into(), Leaf::LocalFiles),
     ("Play local songs".into(), Leaf::LocalFiles),
     ("Allow adding local songs".into(), Leaf::LocalFiles),
     ("Folders first".into(), Leaf::Playlists),
@@ -1529,6 +1530,37 @@ fn the_local_files_page_shows_the_music_folder_what_the_scan_found_and_a_rescan_
     h.click(at),
     vec![Command::Load(crate::egui_ui::link::Load::LocalFiles)]
   );
+}
+
+#[test]
+fn show_as_offers_one_list_and_folders_and_waits_for_the_main_switch() {
+  let mut h = library_tab("ready");
+  assert!(h.has("Show as"));
+  assert!(h.has("Folders: shows the subfolders of your music folder as they are on disk."));
+  assert!(h.has("One list"));
+  let at = h.text("Folders").unwrap().center();
+  assert_eq!(
+    h.click(at),
+    vec![Command::LocalView(
+      crate::egui_ui::settings::LocalView::Folders
+    )]
+  );
+  h.local.folders = true;
+  h.settle();
+  let at = h.text("One list").unwrap().center();
+  assert_eq!(
+    h.click(at),
+    vec![Command::LocalView(
+      crate::egui_ui::settings::LocalView::OneList
+    )]
+  );
+  let at = h.text("Show as").unwrap().top();
+  assert!(at > h.text("Rescan the folder").unwrap().top());
+  assert!(at < h.text("In Spotify playlists").unwrap().top());
+  h.local.enabled = false;
+  h.settle();
+  let at = h.text("Folders").unwrap().center();
+  assert!(h.click(at).is_empty(), "greyed out with the feature off");
 }
 
 #[test]

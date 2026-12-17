@@ -801,6 +801,7 @@ fn context_uri(page: &Page) -> Option<String> {
     | Page::Library
     | Page::LikedSongs
     | Page::LocalFiles
+    | Page::LocalFolder(_)
     | Page::Lyrics
     | Page::Visualizer
     | Page::Party

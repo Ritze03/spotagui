@@ -185,7 +185,8 @@ pub fn tile(
     rect: Some(rect),
     drag_started: response.drag_started(),
   };
-  if card.kind == CardKind::Folder {
+  // A folder of the music folder is no drop target: a drag resting on it opens nothing.
+  if card.kind == CardKind::Folder && crate::egui_ui::local_tree::folder_of(&card.uri).is_none() {
     out.open |= dnd::dwell(ui.ctx(), &response);
   }
   out.dropped = matches!(

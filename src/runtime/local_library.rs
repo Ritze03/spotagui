@@ -9,6 +9,7 @@
 use crate::core::plugin_api::TrackInfo;
 use crate::egui_ui::link::Shared;
 use crate::egui_ui::local_match::Matcher;
+use crate::egui_ui::local_tree::LocalTree;
 use crate::egui_ui::model::{
   local_cover_key, CollectionView, Collections, Kind, LocalState, LocalStatus, LocalWhy, LOCAL_KEY,
 };
@@ -138,6 +139,7 @@ impl Library {
     self.generation.fetch_add(1, Ordering::SeqCst);
     self.folder = Some(setting.clone());
     self.view = Arc::new(view_of(Vec::new()));
+    self.status.tree = Arc::default();
     self.status.folder = setting.unwrap_or_default();
     self.status.songs = 0;
     self.status.state = LocalState::NotScanned;
@@ -167,6 +169,7 @@ impl Library {
     self.folder = Some(setting.clone());
     if clear {
       self.view = Arc::new(view_of(Vec::new()));
+      self.status.tree = Arc::default();
     }
     self.dirty = true;
     self.status.folder = setting.clone().unwrap_or_default();
@@ -255,6 +258,7 @@ impl Library {
         match songs {
           None => {
             self.view = Arc::new(view_of(Vec::new()));
+            self.status.tree = Arc::default();
             self.status.state = LocalState::Missing;
             self.matcher = Matcher::empty(LocalWhy::Unreadable);
           }
@@ -265,6 +269,7 @@ impl Library {
             } else {
               LocalState::Ready
             };
+            self.status.tree = Arc::new(self.tree_of(&songs));
             self.view = Arc::new(view_of(songs));
           }
         }
@@ -273,6 +278,18 @@ impl Library {
     }
     self.dirty = true;
     true
+  }
+
+  /// The folders of `songs`, below the music folder the scan read (the setting, `~` expanded).
+  /// Built once per scan, here, so the window never walks the list for it.
+  fn tree_of(&self, songs: &[TrackInfo]) -> LocalTree {
+    let root = self
+      .folder
+      .as_ref()
+      .and_then(|setting| setting.as_deref())
+      .map(|text| expand_home(text, self.home.as_deref()));
+    let uri = root.and_then(|root| url::Url::from_file_path(root).ok());
+    LocalTree::build(uri.as_ref().map_or("", url::Url::as_str), songs)
   }
 
   /// What resolves a local row of a Spotify playlist to a file of the list.
@@ -369,6 +386,29 @@ mod tests {
       lib.status().state,
       LocalState::Scanning { done: 0, total: 0 }
     );
+  }
+
+  #[test]
+  fn a_scan_builds_the_folder_tree_once_below_the_music_folder_and_a_new_scan_replaces_it() {
+    let mut lib = library();
+    let job = lib.begin(Some("/music".into()), true).unwrap();
+    assert!(lib.status().tree.below("").is_empty());
+    let mut a = song("a");
+    a.uri = Some("file:///music/Band/Album%201/a.mp3".into());
+    let mut b = song("b");
+    b.uri = Some("file:///music/b.mp3".into());
+    lib.on_event(Event::Done {
+      generation: job.generation,
+      songs: Some(vec![a, b]),
+      matcher: None,
+    });
+    let tree = Arc::clone(&lib.status().tree);
+    assert_eq!(tree.subs(""), ["Band"]);
+    assert_eq!(tree.direct(""), [1]);
+    assert_eq!(tree.direct("Band/Album%201"), [0]);
+    // Another folder starts with none of the old one's folders.
+    lib.begin(Some("/other".into()), true).unwrap();
+    assert!(lib.status().tree.subs("").is_empty());
   }
 
   #[test]

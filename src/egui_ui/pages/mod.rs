@@ -10,6 +10,7 @@ pub mod fullscreen;
 mod home;
 mod library;
 pub(crate) mod library_order;
+mod local_folders;
 mod lyrics;
 pub(crate) mod name_dialog;
 mod omni;
@@ -103,7 +104,9 @@ impl Pick {
       CardKind::Album => Some(Page::Album(target(card.id().to_owned()))),
       CardKind::Artist => Some(Page::Artist(target(card.id().to_owned()))),
       CardKind::Podcast => Some(Page::Podcast(target(card.id().to_owned()))),
-      CardKind::Folder => None,
+      // A folder of the Spotify rootlist opens inside the Library page; a folder of the music
+      // folder (the "Folders" view) is a page of its own.
+      CardKind::Folder => local_folders::page_of(card),
     }
   }
 }
@@ -281,6 +284,15 @@ impl State {
     }
   }
 
+  /// The "Folders" view is off: folder pages leave the history (see `History::forget_local_folders`).
+  pub fn forget_local_folders(&mut self, view: &Snapshot, at: Instant) -> Vec<Command> {
+    if self.nav.forget_local_folders() {
+      self.arrive(view, at)
+    } else {
+      Vec::new()
+    }
+  }
+
   pub fn forward(&mut self, view: &Snapshot, at: Instant) -> Vec<Command> {
     if self.nav.forward() {
       self.arrive(view, at)
@@ -347,7 +359,7 @@ fn is_busy(page: &Page, view: &Snapshot) -> bool {
     // These pages have no saved copy to refresh and nothing the engine fetches for them.
     Page::Lyrics | Page::Visualizer | Page::Party => false,
     // The Local files list is the runtime's: busy while it scans.
-    Page::LocalFiles => view.local.is_scanning(),
+    Page::LocalFiles | Page::LocalFolder(_) => view.local.is_scanning(),
     // A search is busy while the page's lists are on their way.
     Page::Search(query) => {
       let lists = &view.search_page;
@@ -540,7 +552,7 @@ pub fn show(
       ui,
       other,
       view,
-      &mut state.collection,
+      (&mut state.collection, state.library.local.folders),
       covers,
       palette,
       &mut picks,
