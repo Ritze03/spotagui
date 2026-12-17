@@ -470,35 +470,222 @@ pub fn upcoming_shuffled(
   out
 }
 
-/// What played, newest last, for Previous in a shuffle (where the playlist's order says nothing).
+/// One song of the line of what played: a Spotify song by its uri, a local one by its entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Played {
   Spotify(String),
   Local(usize),
 }
 
-/// How many songs the shuffle's history keeps.
+/// How many songs the line keeps.
 pub const HISTORY_MAX: usize = 64;
 
-/// Adds `item` to the history unless it is already the newest, keeping the last [`HISTORY_MAX`].
-pub fn remember(history: &mut Vec<Played>, item: Played) {
-  if history.last() == Some(&item) {
-    return;
-  }
-  history.push(item);
-  if history.len() > HISTORY_MAX {
-    history.remove(0);
-  }
+/// How the Spotify player itself gets from one song of the line to another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Skip {
+  Next,
+  Previous,
 }
 
-/// The song before the newest one, and the history with the newest dropped. `None` with fewer
-/// than two entries.
-pub fn step_back_in_history(history: &mut Vec<Played>) -> Option<Played> {
-  if history.len() < 2 {
-    return None;
+/// What played, oldest first, with a cursor on the song that plays now: the line Back and Next
+/// walk in a shuffle (where the playlist's order says nothing). The part after the cursor is what
+/// Back left behind: Next goes through exactly those songs again, and only at the newest end
+/// does it pick something new.
+///
+/// Besides the songs it knows two things about the Spotify player, which keeps its own shuffled
+/// order we never see: `player`, the song of the line it holds (it holds the last Spotify song
+/// while one of our files plays), and `run`, the stretch of the line whose Spotify songs followed
+/// each other in the player's own order (local songs left out), so a step inside it is the
+/// player's own skip. A start of the playlist at a song begins a new order, hence a new run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Line {
+  items: Vec<Played>,
+  at: usize,
+  player: Option<usize>,
+  run: Option<(usize, usize)>,
+}
+
+impl Line {
+  /// A line of one song, which the player holds if it is a Spotify song.
+  pub fn starting_with(item: Played) -> Self {
+    let mut line = Self::default();
+    line.arrive(item);
+    line
   }
-  history.pop();
-  history.last().cloned()
+
+  /// The song that plays now.
+  pub fn current(&self) -> Option<&Played> {
+    self.items.get(self.at)
+  }
+
+  /// The cursor's place in the line.
+  pub fn position(&self) -> usize {
+    self.at
+  }
+
+  pub fn len(&self) -> usize {
+    self.items.len()
+  }
+
+  /// What lies ahead of the cursor, in the order Next goes through it.
+  pub fn ahead(&self) -> &[Played] {
+    self.items.get(self.at + 1..).unwrap_or(&[])
+  }
+
+  /// Whether the line holds this song anywhere.
+  pub fn contains(&self, item: &Played) -> bool {
+    self.items.contains(item)
+  }
+
+  /// Moves the cursor one song back; `None` at the oldest end.
+  pub fn step_back(&mut self) -> Option<Played> {
+    let at = self.at.checked_sub(1)?;
+    self.at = at;
+    self.items.get(at).cloned()
+  }
+
+  /// Moves the cursor one song forward; `None` at the newest end.
+  pub fn step_forward(&mut self) -> Option<Played> {
+    let item = self.items.get(self.at + 1)?.clone();
+    self.at += 1;
+    Some(item)
+  }
+
+  /// Forgets what lies ahead of the cursor: whatever plays next is new.
+  pub fn cut_ahead(&mut self) {
+    if self.items.is_empty() {
+      return;
+    }
+    self.items.truncate(self.at + 1);
+    if self.player.is_some_and(|p| p > self.at) {
+      self.player = None;
+    }
+    self.run = self
+      .run
+      .and_then(|(a, b)| (a <= self.at).then(|| (a, b.min(self.at))));
+  }
+
+  /// A song plays that the line did not lead to by a step: it becomes the newest, and what lay
+  /// ahead is forgotten. A song that is already where the cursor is changes nothing (our own step
+  /// reaching its goal).
+  pub fn arrive(&mut self, item: Played) {
+    if self.current() == Some(&item) {
+      return;
+    }
+    self.cut_ahead();
+    let spotify = matches!(item, Played::Spotify(_));
+    let before = self.player;
+    self.items.push(item);
+    self.at = self.items.len() - 1;
+    if spotify {
+      // The player's own move extends the run it was in; a song it came to otherwise begins one.
+      self.run = match (self.run, before) {
+        (Some((a, b)), Some(p)) if b == p => Some((a, self.at)),
+        _ => Some((self.at, self.at)),
+      };
+      self.player = Some(self.at);
+    }
+    if self.items.len() > HISTORY_MAX {
+      self.items.remove(0);
+      self.at = self.at.saturating_sub(1);
+      self.player = self.player.and_then(|p| p.checked_sub(1));
+      self.run = self
+        .run
+        .and_then(|(a, b)| b.checked_sub(1).map(|b| (a.saturating_sub(1), b)));
+    }
+  }
+
+  /// The player plays `item` and that is where the line goes on: the cursor moves to the nearest
+  /// copy in the line, or, when it is not in it, the song is the newest. What lay ahead is
+  /// forgotten either way (the player did not follow the line).
+  pub fn land(&mut self, item: Played) {
+    let nearest = self
+      .items
+      .iter()
+      .enumerate()
+      .filter(|(_, played)| **played == item)
+      .min_by_key(|(at, _)| at.abs_diff(self.at))
+      .map(|(at, _)| at);
+    match nearest {
+      Some(at) => {
+        self.at = at;
+        self.cut_ahead();
+        if matches!(item, Played::Spotify(_)) {
+          self.player = Some(at);
+        }
+      }
+      None => self.arrive(item),
+    }
+  }
+
+  /// The playlist was started at the song under the cursor: the player's order begins here.
+  pub fn context_started(&mut self) {
+    if matches!(self.current(), Some(Played::Spotify(_))) {
+      self.run = Some((self.at, self.at));
+      self.player = Some(self.at);
+    }
+  }
+
+  /// The player was told to skip to the song under the cursor.
+  pub fn player_moved_here(&mut self) {
+    if matches!(self.current(), Some(Played::Spotify(_))) {
+      self.player = Some(self.at);
+    }
+  }
+
+  /// Whether the player's own skip gets from the song it holds to the one under the cursor: both
+  /// are in one run, with no other Spotify song of the line between them.
+  pub fn skip_to_here(&self) -> Option<Skip> {
+    let (from, to) = (self.player?, self.at);
+    let (a, b) = self.run?;
+    if from == to || from < a || to < a || from > b || to > b {
+      return None;
+    }
+    let spotify = |at: usize| matches!(self.items.get(at), Some(Played::Spotify(_)));
+    if !spotify(from) || !spotify(to) {
+      return None;
+    }
+    let (low, high) = (from.min(to), from.max(to));
+    if (low + 1..high).any(spotify) {
+      return None;
+    }
+    Some(if to > from {
+      Skip::Next
+    } else {
+      Skip::Previous
+    })
+  }
+
+  /// The song the player holds, if the line knows.
+  pub fn player_song(&self) -> Option<&Played> {
+    self.player.and_then(|p| self.items.get(p))
+  }
+
+  /// Applies an edit of the playlist: `keep` maps each song to what it is now, `None` when it is
+  /// gone. The cursor, the player's place and the run stay on the songs they were on (a removed
+  /// cursor song leaves the cursor on the song before it).
+  pub fn remap(&mut self, keep: impl Fn(&Played) -> Option<Played>) {
+    let mut kept = Vec::with_capacity(self.items.len());
+    let mut map = Vec::with_capacity(self.items.len());
+    for item in &self.items {
+      match keep(item) {
+        Some(new) => {
+          kept.push(new);
+          map.push(Some(kept.len() - 1));
+        }
+        None => map.push(None),
+      }
+    }
+    let upto = |at: usize| map.iter().take(at + 1).flatten().count();
+    self.at = upto(self.at).saturating_sub(1);
+    self.player = self.player.and_then(|p| map.get(p).copied().flatten());
+    self.run = self.run.and_then(|(a, b)| {
+      let low = map.iter().skip(a).flatten().next().copied()?;
+      let high = map.iter().take(b + 1).flatten().last().copied()?;
+      (low <= high).then_some((low, high))
+    });
+    self.items = kept;
+  }
 }
 
 #[cfg(test)]
@@ -753,30 +940,142 @@ mod tests {
     assert_eq!(shuffle_pick(&order, &all_played, 0.0, 0.0), None);
   }
 
+  fn spo(name: &str) -> Played {
+    Played::Spotify(name.into())
+  }
+
+  fn line_of(items: &[Played]) -> Line {
+    let mut line = Line::default();
+    for item in items {
+      line.arrive(item.clone());
+    }
+    line
+  }
+
   #[test]
   fn the_history_steps_back_to_the_song_before() {
-    let mut history = Vec::new();
-    remember(&mut history, Played::Spotify("a".into()));
-    remember(&mut history, Played::Local(3));
-    remember(&mut history, Played::Local(3));
-    remember(&mut history, Played::Spotify("b".into()));
+    let mut history = Line::default();
+    history.arrive(spo("a"));
+    history.arrive(Played::Local(3));
+    history.arrive(Played::Local(3));
+    history.arrive(spo("b"));
     assert_eq!(history.len(), 3);
-    assert_eq!(step_back_in_history(&mut history), Some(Played::Local(3)));
-    assert_eq!(
-      step_back_in_history(&mut history),
-      Some(Played::Spotify("a".into()))
-    );
-    assert_eq!(step_back_in_history(&mut history), None);
+    assert_eq!(history.step_back(), Some(Played::Local(3)));
+    assert_eq!(history.step_back(), Some(spo("a")));
+    assert_eq!(history.step_back(), None);
   }
 
   #[test]
   fn the_history_stays_bounded() {
-    let mut history = Vec::new();
+    let mut history = Line::default();
     for at in 0..(HISTORY_MAX + 10) {
-      remember(&mut history, Played::Local(at));
+      history.arrive(Played::Local(at));
     }
     assert_eq!(history.len(), HISTORY_MAX);
-    assert_eq!(history.last(), Some(&Played::Local(HISTORY_MAX + 9)));
+    assert_eq!(history.current(), Some(&Played::Local(HISTORY_MAX + 9)));
+    assert_eq!(history.position(), HISTORY_MAX - 1);
+  }
+
+  #[test]
+  fn stepping_back_keeps_what_lay_ahead_and_forward_goes_through_the_same_songs() {
+    let mut line = line_of(&[spo("a"), Played::Local(1), spo("b"), Played::Local(3)]);
+    assert_eq!(line.step_back(), Some(spo("b")));
+    assert_eq!(line.step_back(), Some(Played::Local(1)));
+    assert_eq!(line.ahead(), &[spo("b"), Played::Local(3)]);
+    assert_eq!(line.step_forward(), Some(spo("b")));
+    assert_eq!(line.step_forward(), Some(Played::Local(3)));
+    assert_eq!(line.step_forward(), None);
+    assert_eq!(line.position(), 3);
+  }
+
+  #[test]
+  fn a_song_that_arrives_by_itself_cuts_what_lay_ahead() {
+    let mut line = line_of(&[spo("a"), Played::Local(1), spo("b")]);
+    line.step_back();
+    line.step_back();
+    line.arrive(spo("z"));
+    assert_eq!(line.ahead(), &[] as &[Played]);
+    assert_eq!(line.current(), Some(&spo("z")));
+    assert_eq!(line.len(), 2);
+  }
+
+  #[test]
+  fn arriving_at_the_song_the_cursor_is_on_changes_nothing() {
+    let mut line = line_of(&[spo("a"), Played::Local(1), spo("b")]);
+    line.step_back();
+    let before = line.clone();
+    line.arrive(Played::Local(1));
+    assert_eq!(line, before);
+  }
+
+  #[test]
+  fn landing_on_a_song_of_the_line_moves_the_cursor_there_and_cuts_ahead() {
+    let mut line = line_of(&[spo("a"), spo("b"), spo("c"), spo("d")]);
+    line.step_back();
+    line.step_back();
+    line.step_back();
+    line.step_forward();
+    line.land(spo("d"));
+    assert_eq!(line.current(), Some(&spo("d")));
+    assert_eq!(line.ahead(), &[] as &[Played]);
+    let mut line = line_of(&[spo("a"), spo("b"), spo("c")]);
+    line.step_back();
+    line.land(spo("x"));
+    assert_eq!(line.current(), Some(&spo("x")));
+    assert_eq!(line.len(), 3);
+  }
+
+  #[test]
+  fn the_players_own_neighbour_is_a_skip_and_a_song_after_a_fresh_start_is_not() {
+    // a, a local song, b, c followed each other in the player's order.
+    let mut line = line_of(&[spo("a"), Played::Local(1), spo("b"), spo("c")]);
+    // The player holds c: b is its previous song, a (past b) is not.
+    line.step_back();
+    assert_eq!(line.skip_to_here(), Some(Skip::Previous));
+    line.step_back();
+    line.step_back();
+    assert_eq!(line.skip_to_here(), None);
+    // The playlist started again at c: the old order is gone.
+    let mut line = line_of(&[spo("a"), spo("b")]);
+    line.arrive(spo("c"));
+    line.context_started();
+    line.step_back();
+    assert_eq!(line.skip_to_here(), None);
+  }
+
+  #[test]
+  fn a_local_song_between_two_spotify_songs_does_not_break_the_players_neighbourhood() {
+    let mut line = line_of(&[spo("a"), Played::Local(1), spo("b")]);
+    // The player holds b; stepping back to a is its previous skip across the local song.
+    line.step_back();
+    line.step_back();
+    line.player_moved_here();
+    assert_eq!(line.skip_to_here(), None);
+    let mut line = line_of(&[spo("a"), Played::Local(1), spo("b")]);
+    line.step_back();
+    line.step_back();
+    assert_eq!(line.skip_to_here(), Some(Skip::Previous));
+  }
+
+  #[test]
+  fn an_edit_that_removes_songs_keeps_the_cursor_on_its_song() {
+    let mut line = line_of(&[spo("a"), Played::Local(5), spo("b"), Played::Local(7)]);
+    line.step_back();
+    line.step_back();
+    // A row above is gone: entry 5 is now 4, and song "a" was removed.
+    line.remap(|played| match played {
+      Played::Spotify(name) if name == "a" => None,
+      Played::Local(at) => Some(Played::Local(at - 1)),
+      other => Some(other.clone()),
+    });
+    assert_eq!(line.current(), Some(&Played::Local(4)));
+    assert_eq!(line.ahead(), &[spo("b"), Played::Local(6)]);
+    // The song under the cursor itself is removed: the cursor sits on the one before.
+    let mut line = line_of(&[spo("a"), spo("b"), spo("c")]);
+    line.step_back();
+    line.remap(|played| (*played != spo("b")).then(|| played.clone()));
+    assert_eq!(line.current(), Some(&spo("a")));
+    assert_eq!(line.ahead(), &[spo("c")]);
   }
 
   // The preview of what follows the song at a place.

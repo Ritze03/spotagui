@@ -35,6 +35,10 @@ const STALE_AFTER: Duration = Duration::from_secs(20);
 const FOREIGN_TICKS: u8 = 3;
 /// A Previous press this recently makes a track change the user's, not a natural end.
 const MANUAL_GRACE: Duration = Duration::from_secs(4);
+/// How long a song our own Back or Next sent the player to may take to show. The songs the player
+/// reports meanwhile that the line holds are the steps of quick presses, not new picks; after it
+/// the player is believed whatever it plays.
+const WALK_PATIENCE: Duration = Duration::from_secs(6);
 /// How long a shuffle change waits for the player to report it before the player's own report
 /// is taken again (a report that still shows the old state is then the player's answer).
 const SHUFFLE_HOLD: Duration = Duration::from_secs(5);
@@ -112,7 +116,11 @@ struct Session {
   index: usize,
   phase: Phase,
   played: HashSet<usize>,
-  history: Vec<Played>,
+  /// What played, with a cursor on the song that plays: Back and Next walk it in a shuffle.
+  line: plan::Line,
+  /// A Spotify song our own Back or Next sent the player to, until it shows (or
+  /// [`WALK_PATIENCE`] passes): the songs the player reports on the way are not new picks.
+  walk: Option<Walk>,
   last_uri: Option<String>,
   last_remaining: Option<u64>,
   /// Counts the Spotify songs seen; a boundary acts once per song.
@@ -147,6 +155,43 @@ struct Session {
   /// Local starts in a row that failed with no file confirmed and no Spotify song of the playlist
   /// playing in between: bounds the walk over broken files (`mixed_failed_out`).
   failed_starts: usize,
+}
+
+/// A Spotify song our own Back or Next sent the player to.
+#[derive(Debug, Clone)]
+struct Walk {
+  uri: String,
+  since: Instant,
+}
+
+impl Session {
+  /// A Spotify song the player reports, or a start that is not a step of ours, joins the line.
+  /// While a step of ours is on its way, a song the line already holds is only a stage of it (a
+  /// quick second press moves the goal before the player shows the first).
+  fn line_arrived(&mut self, item: Played, now: Instant) {
+    let on_the_way = self
+      .walk
+      .as_ref()
+      .is_some_and(|walk| now.saturating_duration_since(walk.since) < WALK_PATIENCE);
+    if on_the_way && self.line.contains(&item) {
+      if matches!(&item, Played::Spotify(uri) if self.walk.as_ref().is_some_and(|w| w.uri == *uri))
+      {
+        self.walk = None;
+      }
+      return;
+    }
+    self.walk = None;
+    self.line.arrive(item);
+  }
+
+  /// The playlist's shuffle state changes: what lay ahead of the cursor was the old state's
+  /// line, so it is forgotten.
+  fn set_shuffle(&mut self, on: bool) {
+    if self.shuffle != on {
+      self.line.cut_ahead();
+    }
+    self.shuffle = on;
+  }
 }
 
 /// The order of one playlist, kept after a session ends so a restart costs no read.
@@ -292,6 +337,9 @@ struct PreviewKey {
   taken: u64,
   queued: usize,
   shown: bool,
+  /// The line's cursor and length: Back moves what the preview starts with.
+  line_at: usize,
+  line_len: usize,
 }
 
 /// One upcoming song of the playlist's continuation in the Queue tab.
@@ -673,14 +721,11 @@ impl App {
       .iter()
       .filter_map(|&at| plan::relocate(&old, &new, at))
       .collect();
-    session.history = session
-      .history
-      .drain(..)
-      .filter_map(|played| match played {
-        Played::Local(at) => plan::relocate(&old, &new, at).map(Played::Local),
-        spotify => Some(spotify),
-      })
-      .collect();
+    // A song removed by the edit leaves the line; the cursor stays on its song.
+    session.line.remap(|played| match played {
+      Played::Local(at) => plan::relocate(&old, &new, *at).map(Played::Local),
+      Played::Spotify(uri) => plan::find_from(&new, uri, 0).map(|_| played.clone()),
+    });
     session.order = new;
   }
 
@@ -791,7 +836,8 @@ impl App {
       index: start,
       phase: Phase::Spotify,
       played: HashSet::new(),
-      history: Vec::new(),
+      line: plan::Line::default(),
+      walk: None,
       last_uri: None,
       last_remaining: None,
       seq: 0,
@@ -1136,6 +1182,8 @@ impl App {
       taken: self.mixed.dice.taken,
       queued: self.native_queue.len(),
       shown: session.shown.is_some(),
+      line_at: session.line.position(),
+      line_len: session.line.len(),
     });
     if key != self.mixed.preview {
       self.mixed.preview = key;
@@ -1176,22 +1224,52 @@ impl App {
     } else {
       plan::upcoming_in_order(&session.order, session.index, on_file, session.repeat, list)
     };
-    Some(
-      next
-        .into_iter()
-        .filter_map(|next| match next {
-          plan::Next::Spotify(at) => Some(MixedNext::Spotify(at)),
-          plan::Next::Local(entry) => {
-            let item = session.order.get(entry)?;
-            Some(MixedNext::Local {
-              entry,
-              uri: item.uri.clone(),
-              file: item.file.clone()?,
-            })
+    let local = |entry: usize| {
+      let item = session.order.get(entry)?;
+      Some(MixedNext::Local {
+        entry,
+        uri: item.uri.clone(),
+        file: item.file.clone()?,
+      })
+    };
+    // After a Back the songs ahead of the cursor come first, as Next goes through them again:
+    // local ones at their place, Spotify ones where Spotify's own list holds them (a song the
+    // list does not hold, such as the one the player already has, has no row to draw).
+    let mut shown = Vec::new();
+    let mut used = HashSet::new();
+    for item in session.line.ahead() {
+      match item {
+        Played::Local(entry) => shown.extend(local(*entry)),
+        Played::Spotify(uri) => {
+          if let Some(at) = list
+            .iter()
+            .enumerate()
+            .position(|(at, listed)| listed == uri && !used.contains(&at))
+          {
+            used.insert(at);
+            shown.push(MixedNext::Spotify(at));
           }
-        })
-        .collect(),
-    )
+        }
+      }
+    }
+    let ahead_locals: HashSet<usize> = session
+      .line
+      .ahead()
+      .iter()
+      .filter_map(|item| match item {
+        Played::Local(entry) => Some(*entry),
+        Played::Spotify(_) => None,
+      })
+      .collect();
+    shown.extend(next.into_iter().filter_map(|next| {
+      match next {
+        plan::Next::Spotify(at) => (!used.contains(&at)).then_some(MixedNext::Spotify(at)),
+        plan::Next::Local(entry) => (!ahead_locals.contains(&entry))
+          .then(|| local(entry))
+          .flatten(),
+      }
+    }));
+    Some(shown)
   }
 
   /// Play now on a local song of the Queue tab's continuation: the playlist starts at that entry,
@@ -1375,7 +1453,8 @@ impl App {
       index,
       phase: Phase::Spotify,
       played,
-      history: vec![Played::Spotify(uri.to_owned())],
+      line: plan::Line::starting_with(Played::Spotify(uri.to_owned())),
+      walk: None,
       last_uri: Some(uri.to_owned()),
       last_remaining: obs.remaining_ms,
       seq: 0,
@@ -1413,11 +1492,11 @@ impl App {
     match session.shuffle_hold {
       // A change the player has not reported yet: its old state is no news.
       Some((held, at)) if obs.shuffle != held && now.duration_since(at) < SHUFFLE_HOLD => {
-        session.shuffle = held;
+        session.set_shuffle(held);
       }
       _ => {
         session.shuffle_hold = None;
-        session.shuffle = obs.shuffle;
+        session.set_shuffle(obs.shuffle);
         session.spotify_shuffle = obs.shuffle;
       }
     }
@@ -1463,13 +1542,27 @@ impl App {
         && session
           .last_remaining
           .is_some_and(|remaining| remaining <= NATURAL_END_MS.max(obs.lead_ms));
-      if !self.mixed_track_changed(&uri, natural, &obs_detail(obs)) {
+      if !self.mixed_track_changed(&uri, natural, &obs_detail(obs), now) {
         return;
       }
     }
     let Some(session) = self.mixed.session.as_mut() else {
       return;
     };
+    // Verify a step of ours: the player shows the song it was sent to, or, when it had its time
+    // and plays another, that one is accepted and what lay ahead of the cursor is forgotten (the
+    // player is never fought, and nothing is sent again).
+    if let Some(walk) = session.walk.clone() {
+      if obs.uri.as_deref() == Some(walk.uri.as_str()) {
+        session.walk = None;
+      } else if now.saturating_duration_since(walk.since) >= WALK_PATIENCE {
+        session.walk = None;
+        if let Some(uri) = obs.uri.clone().filter(|_| obs.playing) {
+          log::info!("[mixed] the player landed on another song than the step aimed at: accepted");
+          session.line.land(Played::Spotify(uri));
+        }
+      }
+    }
     session.last_remaining = obs.remaining_ms;
     if !plan::boundary_due(obs.remaining_ms, obs.lead_ms, obs.playing)
       || session.acted_seq == Some(session.seq)
@@ -1481,7 +1574,7 @@ impl App {
   }
 
   /// The Spotify player moved to `uri`. Returns whether the session goes on.
-  fn mixed_track_changed(&mut self, uri: &str, natural: bool, detail: &str) -> bool {
+  fn mixed_track_changed(&mut self, uri: &str, natural: bool, detail: &str, now: Instant) -> bool {
     let Some(session) = self.mixed.session.as_mut() else {
       return false;
     };
@@ -1535,7 +1628,7 @@ impl App {
     session.index = found;
     session.failed_starts = 0;
     session.played.insert(found);
-    plan::remember(&mut session.history, Played::Spotify(uri.to_owned()));
+    session.line_arrived(Played::Spotify(uri.to_owned()), now);
     true
   }
 
@@ -1571,6 +1664,12 @@ impl App {
         return;
       }
       let session = self.mixed.session.as_mut().expect("checked above");
+      // After a Back the song's end goes on through what lay ahead of the cursor.
+      if let Some(item) = session.line.step_forward() {
+        log::info!("[mixed] boundary: forward along what played, {remaining_ms} ms left, {detail}");
+        self.mixed_reach_line_song(item, "boundary along what played");
+        return;
+      }
       if plan::unplayed(&session.order, &session.played).0 == 0 {
         session.played.clear();
       }
@@ -1640,7 +1739,7 @@ impl App {
     if let Some(at) = entry {
       session.index = at;
       session.played.insert(at);
-      plan::remember(&mut session.history, Played::Local(at));
+      session.line.arrive(Played::Local(at));
     }
     session.phase = Phase::Local {
       entry,
@@ -1719,8 +1818,8 @@ impl App {
       return false;
     }
     let on = want.unwrap_or(!session.shuffle);
-    session.shuffle = on;
-    // `played` and `history` stay as they are: they are kept in either mode, so a shuffle turned
+    session.set_shuffle(on);
+    // `played` and the line stay as they are: they are kept in either mode, so a shuffle turned
     // on mid-round goes on with what this round has not played, and one turned off follows the
     // order after the file.
     log::info!(
@@ -1765,7 +1864,7 @@ impl App {
         if on { "on" } else { "off" }
       );
     }
-    session.shuffle = on;
+    session.set_shuffle(on);
     session.spotify_shuffle = on;
     session.shuffle_hold = Some((on, Instant::now()));
     self.display_revisions.bump(DisplayDomain::Playback);
@@ -1870,7 +1969,9 @@ impl App {
     session.queued_uri = None;
     session.on_queued = false;
     session.played.insert(at);
-    plan::remember(&mut session.history, Played::Spotify(uri.clone()));
+    session.line.arrive(Played::Spotify(uri.clone()));
+    // The playlist starts at this song: the player's order begins here.
+    session.line.context_started();
     session.expect = Some((uri.clone(), Instant::now()));
     log::info!("[mixed] resume the playlist at entry {at}");
     self.mixed_drop_local();
@@ -2074,6 +2175,20 @@ impl App {
         );
         return;
       }
+      // What Back left ahead of the cursor plays again first, at a natural end as at a press
+      // (repeat one at a natural end keeps its own way).
+      if (pressed || repeat != Repeat::One) && !failed {
+        let item = self
+          .mixed
+          .session
+          .as_mut()
+          .and_then(|session| session.line.step_forward());
+        if let Some(item) = item {
+          log::info!("[mixed] after a local song: forward along what played");
+          self.mixed_reach_line_song(item, "next along what played");
+          return;
+        }
+      }
       self.mixed_resume_shuffled();
       return;
     }
@@ -2148,6 +2263,7 @@ impl App {
     session.last_remaining = None;
     session.queued_uri = Some(head.clone());
     session.on_queued = false;
+    session.walk = None;
     session.expect = Some((head.clone(), Instant::now()));
     log::info!("[mixed] a queued Spotify song starts, the playlist follows");
     self.mixed_drop_local();
@@ -2224,6 +2340,111 @@ impl App {
     self.dispatch(IoEvent::StartPlayback(None, None, None));
   }
 
+  /// Reaches the song of the line the cursor was just moved to (Back or Next, a natural end).
+  /// Returns whether the session took the press: `false` leaves it to the player's own skip.
+  fn mixed_reach_line_song(&mut self, item: Played, why: &str) -> bool {
+    match item {
+      Played::Local(at) => {
+        self.mixed_start_local(Some(at), None, why);
+        true
+      }
+      Played::Spotify(uri) => self.mixed_reach_spotify(&uri),
+    }
+  }
+
+  /// Gets the player to the Spotify song `uri` of the line, disturbing its own shuffled order as
+  /// little as possible, in this order:
+  /// 1. it already holds the song: seek to the start and resume;
+  /// 2. the song is its direct neighbour (`Line::skip_to_here`): its own skip next or previous;
+  /// 3. the playlist starts at that song by uri (the player's order begins again there).
+  ///
+  /// The step is recorded as a [`Walk`], so the songs the player reports on the way, and a
+  /// second press before it reports, are not read as new picks; what the player ends on is
+  /// accepted by `mixed_watch_spotify`, never fought. Returns `false` where the player's own
+  /// skip is left to the usual transport (a Spotify song plays and the neighbour is its skip).
+  fn mixed_reach_spotify(&mut self, uri: &str) -> bool {
+    let observed = self.mixed_spotify_item_uri();
+    let Some(session) = self.mixed.session.as_mut() else {
+      return false;
+    };
+    let Some(at) = plan::find_from(&session.order, uri, 0) else {
+      return false;
+    };
+    let now = Instant::now();
+    let on_file = matches!(session.phase, Phase::Local { .. });
+    // What the player holds, or will once a step already sent shows.
+    let aimed = session
+      .walk
+      .as_ref()
+      .filter(|walk| now.saturating_duration_since(walk.since) < WALK_PATIENCE)
+      .map(|walk| walk.uri.clone());
+    let holds = aimed.or(observed);
+    let skip = session.line.skip_to_here();
+    let player_song = session.line.player_song().cloned();
+    session.index = at;
+    session.walk = Some(Walk {
+      uri: uri.to_owned(),
+      since: now,
+    });
+    // Whatever the player does with it, the track change that follows is the user's.
+    session.manual_at = Some(now);
+    session.line.player_moved_here();
+    if holds.as_deref() == Some(uri) {
+      log::info!("[mixed] the player holds the song: back to its start");
+      if on_file {
+        self.mixed_resume_held(uri.to_owned());
+      }
+      self.song_progress_ms = 0;
+      self.dispatch(IoEvent::Seek(0));
+      if on_file {
+        self.dispatch(IoEvent::StartPlayback(None, None, None));
+      }
+      return true;
+    }
+    // The player's own skip only when the line's knowledge of where it is matches what it says.
+    let player_uri = match player_song {
+      Some(Played::Spotify(player_uri)) if holds.as_deref() == Some(player_uri.as_str()) => {
+        Some(player_uri)
+      }
+      _ => None,
+    };
+    if let (Some(skip), Some(player_uri)) = (skip, player_uri) {
+      if !on_file {
+        log::info!("[mixed] the song is the player's own neighbour: its skip");
+        return false;
+      }
+      log::info!("[mixed] the song is the player's own neighbour: skip, then play");
+      self.mixed_resume_held(player_uri);
+      self.song_progress_ms = 0;
+      match skip {
+        plan::Skip::Next => self.dispatch_spotify_fallback(IoEvent::NextTrack),
+        plan::Skip::Previous => self.dispatch_spotify_fallback(IoEvent::ForcePreviousTrack),
+      }
+      self.dispatch(IoEvent::StartPlayback(None, None, None));
+      return true;
+    }
+    self.mixed_latch_local();
+    self.mixed_resume_context(at);
+    true
+  }
+
+  /// The player goes on from the Spotify song `held` after a file: the session watches it again
+  /// from that song, and the shuffle and repeat set meanwhile reach it before it moves.
+  fn mixed_resume_held(&mut self, held: String) {
+    let Some(session) = self.mixed.session.as_mut() else {
+      return;
+    };
+    session.phase = Phase::Spotify;
+    session.expect = None;
+    session.queued_uri = None;
+    session.on_queued = false;
+    session.last_remaining = None;
+    session.last_uri = Some(held);
+    self.mixed_drop_local();
+    self.mixed_sync_shuffle("at the resume");
+    self.mixed_sync_repeat();
+  }
+
   /// The Spotify item the player holds now (Soloist's own report first).
   fn mixed_spotify_item_uri(&self) -> Option<String> {
     #[cfg(test)]
@@ -2277,14 +2498,16 @@ impl App {
           return false;
         };
         let current = entry.unwrap_or(session.index);
-        let target = if session.shuffle {
-          match plan::step_back_in_history(&mut session.history) {
-            Some(Played::Local(at)) => Some((at, true)),
-            Some(Played::Spotify(uri)) => {
-              plan::find_from(&session.order, &uri, 0).map(|at| (at, false))
-            }
-            None => None,
+        if session.shuffle {
+          // A shuffle goes back along what played: the cursor moves, what lay ahead stays.
+          if let Some(item) = session.line.step_back() {
+            log::info!("[mixed] previous pressed during a local song: back along what played");
+            self.mixed_reach_line_song(item, "previous");
+            return true;
           }
+        }
+        let target = if session.shuffle {
+          None
         } else {
           plan::step_back_pressed(&session.order, current, repeat).map(|at| {
             let local = session.order[at].is_local();
@@ -2326,7 +2549,8 @@ impl App {
       }
       return false;
     }
-    if session.on_queued || session.expect.is_some() {
+    // A step of ours that has not shown yet does not hold the next press back: quick presses add up.
+    if session.on_queued || (session.expect.is_some() && session.walk.is_none()) {
       return false;
     }
     let shuffle = session.shuffle;
@@ -2338,6 +2562,12 @@ impl App {
             return false;
           }
           let session = self.mixed.session.as_mut().expect("checked above");
+          // Back left songs ahead of the cursor: Next goes through exactly those again, and
+          // only at the newest end picks something new (the dice are not touched).
+          if let Some(item) = session.line.step_forward() {
+            log::info!("[mixed] next pressed: forward along what played");
+            return self.mixed_reach_line_song(item, "next along what played");
+          }
           if plan::unplayed(&session.order, &session.played).0 == 0 {
             session.played.clear();
           }
@@ -2362,31 +2592,33 @@ impl App {
         }
       }
       Transport::Previous | Transport::ForcePrevious => {
-        if key == Transport::Previous && self.song_progress_ms >= 3_000 {
+        // The usual transport restarts the song from 3 s on, by the app's clock, and Soloist
+        // by its own: the cursor moves only when both say "go back", so a restart never
+        // leaves it a song too far back.
+        let position = self
+          .song_progress_ms
+          .max(u128::from(self.soloist_position_ms().unwrap_or(0)));
+        if key == Transport::Previous && position >= 3_000 {
           return false;
         }
         let session = self.mixed.session.as_mut().expect("checked above");
         // Whatever the player does with it, the track change that follows is the user's.
         session.manual_at = Some(Instant::now());
-        let target = if shuffle {
-          match session
-            .history
-            .len()
-            .checked_sub(2)
-            .and_then(|i| session.history.get(i))
-          {
-            Some(Played::Local(at)) => Some(*at),
-            _ => None,
-          }
-        } else {
-          plan::step_back_pressed(&session.order, session.index, repeat)
-            .filter(|&at| session.order[at].is_local())
-        };
+        if shuffle {
+          // Back along what played: a local song starts, a Spotify one is the player's own skip
+          // when it is its neighbour, else it is reached (`mixed_reach_spotify`).
+          return match session.line.step_back() {
+            Some(item) => {
+              log::info!("[mixed] previous pressed: back along what played");
+              self.mixed_reach_line_song(item, "previous pressed")
+            }
+            None => false,
+          };
+        }
+        let target = plan::step_back_pressed(&session.order, session.index, repeat)
+          .filter(|&at| session.order[at].is_local());
         match target {
           Some(at) => {
-            if shuffle {
-              plan::step_back_in_history(&mut session.history);
-            }
             log::info!("[mixed] previous pressed: the previous entry is local");
             self.mixed_start_local(Some(at), None, "previous pressed");
             true
@@ -4874,4 +5106,6 @@ mod tests {
     );
     assert!(events.iter().any(|e| is_context_start(e, "r2")));
   }
+
+  mod history;
 }
