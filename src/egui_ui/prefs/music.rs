@@ -255,8 +255,8 @@ pub fn rows(
 const ONE_LIST: &str = "one-list";
 const FOLDERS: &str = "folders";
 
-/// "Show as": the Local files page as one list of every song (the default) or as the folders of
-/// the music folder, as they are on disk. Greyed out with "Use local files" off; applies at once.
+/// "Show as": the Local files page as the folders of the music folder, as they are on disk (the
+/// default), or as one list of every song. Greyed out with "Use local files" off; applies at once.
 fn show_as_row(
   ui: &mut Ui,
   palette: &Palette,

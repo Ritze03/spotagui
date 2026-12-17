@@ -1535,6 +1535,8 @@ fn the_local_files_page_shows_the_music_folder_what_the_scan_found_and_a_rescan_
 #[test]
 fn show_as_offers_one_list_and_folders_and_waits_for_the_main_switch() {
   let mut h = library_tab("ready");
+  h.local.folders = false;
+  h.settle();
   assert!(h.has("Show as"));
   assert!(h.has(
     "Folders: shows the subfolders of your music folder as they are on disk. A playlist-cover.png, .jpg or .jpeg in a subfolder becomes its cover. Without one, the cover is made from its songs' covers."

@@ -210,9 +210,9 @@ pub fn scroll_percent() -> u16 {
 #[serde(rename_all = "snake_case")]
 pub enum LocalView {
   /// Every song of the folder and the folders below it in one list.
-  #[default]
   OneList,
   /// The folders as they are on disk: one page per folder, with its subfolders as tiles.
+  #[default]
   Folders,
 }
 
@@ -362,10 +362,10 @@ settings! {
   /// Local songs can be added to Spotify playlists (their tags go to Spotify, never the file).
   #[serde(deserialize_with = "lenient_true")]
   local_allow_adding: bool = true,
-  /// How the Local files page shows the music folder: one list (the default) or the folders as
-  /// they are on disk. A damaged value reads as the default.
+  /// How the Local files page shows the music folder: the folders as they are on disk (the
+  /// default) or one list. A damaged value reads as the default.
   #[serde(deserialize_with = "lenient")]
-  local_view: LocalView = LocalView::OneList,
+  local_view: LocalView = LocalView::Folders,
   /// The sort each collection page was left in (a playlist sorted by Added, newest first, say),
   /// keyed by `collection::sort_key` (`playlist:<uri>`, `liked`, ...). Only the window's view is
   /// ordered: the playlist on Spotify keeps its own order. A page in its own order has no entry;
@@ -880,18 +880,20 @@ mod tests {
   }
 
   #[test]
-  fn the_local_view_defaults_to_one_list_reads_folders_and_reaches_the_switches() {
-    assert_eq!(Settings::default().local_view, LocalView::OneList);
-    assert!(!Settings::default().local_switches().folders);
+  fn the_local_view_defaults_to_folders_keeps_a_saved_one_list_and_reaches_the_switches() {
+    assert_eq!(Settings::default().local_view, LocalView::Folders);
+    assert!(Settings::default().local_switches().folders);
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join(FILE), "local_view: folders\n").unwrap();
+    std::fs::write(dir.path().join(FILE), "local_view: one_list\n").unwrap();
     let loaded = load(dir.path());
-    assert_eq!(loaded.local_view, LocalView::Folders);
-    assert!(loaded.local_switches().folders);
+    assert_eq!(loaded.local_view, LocalView::OneList, "a saved choice");
+    assert!(!loaded.local_switches().folders);
+    std::fs::write(dir.path().join(FILE), "local_view: folders\n").unwrap();
+    assert!(load(dir.path()).local_switches().folders);
     std::fs::write(dir.path().join(FILE), "use_local_files: true\n").unwrap();
     assert_eq!(
       load(dir.path()).local_view,
-      LocalView::OneList,
+      LocalView::Folders,
       "a missing key"
     );
   }
@@ -921,7 +923,7 @@ mod tests {
     let loaded = load(dir.path());
     assert_eq!(
       loaded.local_view,
-      LocalView::OneList,
+      LocalView::Folders,
       "a damaged view reads as the default"
     );
     assert!(!loaded.use_local_files);
