@@ -17,7 +17,7 @@ Everything that turns a cover URL into pixels or a palette (`src/egui_ui/cache/c
   - **Never stored on disk.** *Why:* reading a tag is cheap, a stored copy would stay stale when the user edits the file's picture, and thousands of local songs would push the Spotify covers out of the size-capped folder with copies of data already on disk.
   - **A song without a picture is normal.** It is a `Failed` with debug-level logging only. `local_art::Absent` remembers the key with the file's modification time, so the tags are not read again (a `stat` answers) until the file changes; the per-key `Covers` back-off also holds. A file that cannot be seen (moved, drive gone) is retried after `RETRY_AFTER`. A picture over `MAX_BYTES` counts as none.
   - Many songs of one album share a picture but each key is its own texture (decoded per song, evicted by the 96 MB cap); there is no de-duplication.
-  - `fetchable` and `mosaic::has_picture` accept a local key as a card's own picture. A `mosaic:` made of local sources composes through the same path (not needed by the window).
+  - `fetchable` and `mosaic::has_picture` accept a local key as a card's own picture. A `mosaic:` made of local sources (a Local files folder's, see [local-files](../pages/local-files.md)) composes through the same path, is never stored in the disk cache and is made again each time.
 - **Mosaic keys** (`mosaic:...`) are composed from four covers instead of downloaded; each source still passes the host policy. The rule and the background fill are in [playlist-mosaics.md](playlist-mosaics.md).
 
 ## The disk LRU (`DiskLru`)

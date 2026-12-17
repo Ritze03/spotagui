@@ -174,8 +174,13 @@ impl Fetcher {
       None => Some(self.policy.check(url).ok_or(FetchError::Refused)?),
     };
     let name = file_name(url);
+    // A mosaic with a local picture in it is made again each time, never stored (see
+    // `local_art`): the pictures are on disk already and a stored copy would go stale.
+    let stored = !made
+      .as_ref()
+      .is_some_and(|sources| sources.iter().any(|source| local_art::is_key(source)));
     loop {
-      if let Some(bytes) = self.disk.get(&name) {
+      if let Some(bytes) = stored.then(|| self.disk.get(&name)).flatten() {
         return Ok(bytes);
       }
       let mut pending = self.pending();
@@ -202,7 +207,7 @@ impl Fetcher {
       (None, Some(parsed)) => self.download(parsed),
       (None, None) => Err("no source".into()),
     };
-    if let Ok(bytes) = &result {
+    if let Some(bytes) = result.as_ref().ok().filter(|_| stored) {
       if let Err(e) = self.disk.put(&name, bytes) {
         log::warn!("[cache] could not store a cover: {e}");
       }
@@ -594,6 +599,42 @@ mod tests {
       let plain = bare.strip_prefix(local_art::PREFIX).unwrap();
       assert_eq!(fetcher.bytes(plain), Err(FetchError::Refused));
       assert_eq!(std::fs::read_dir(cache.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_mosaic_of_local_pictures_is_composed_each_time_and_never_stored_or_read_from_disk() {
+      let songs = tempfile::tempdir().unwrap();
+      let cache = tempfile::tempdir().unwrap();
+      let png = |rgb: [u8; 3]| {
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(6, 6, image::Rgb(rgb)))
+          .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+          .unwrap();
+        out
+      };
+      let keys: Vec<String> = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [9, 9, 9]]
+        .iter()
+        .enumerate()
+        .map(|(n, rgb)| {
+          let plain = song(songs.path(), &format!("a|{n}.wav"), Some(&png(*rgb)));
+          let uri = plain.strip_prefix(local_art::PREFIX).unwrap().to_owned();
+          local_art::print_key(&uri, n as u64)
+        })
+        .collect();
+      let key = mosaic::key(&[0, 1, 2, 3].map(|n| keys[n].clone()));
+      assert_eq!(mosaic::sources(&key).unwrap().to_vec(), keys);
+      let fetcher = strict(cache.path());
+      let made = fetcher.bytes(&key).unwrap();
+      let decoded = image::load_from_memory(&made).unwrap();
+      assert_eq!((decoded.width(), decoded.height()), (640, 640));
+      assert_eq!(std::fs::read_dir(cache.path()).unwrap().count(), 0);
+      // Planted bytes under the key's name are not read: the key is made again from the files.
+      fetcher.disk.put(&file_name(&key), b"stale").unwrap();
+      assert_eq!(fetcher.bytes(&key).unwrap(), made);
+      // A source deleted since the scan fails quietly, then backs off.
+      std::fs::remove_file(songs.path().join("a|1.wav")).unwrap();
+      assert!(matches!(fetcher.bytes(&key), Err(FetchError::Failed(_))));
+      assert_eq!(fetcher.bytes(&key), Err(FetchError::BackedOff));
     }
 
     #[test]

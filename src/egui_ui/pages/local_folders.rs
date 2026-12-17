@@ -98,7 +98,7 @@ impl FolderPage {
       } else {
         snapshot.local.line()
       },
-      // Only a subfolder's own `playlist-cover` file; the top level keeps its glyph.
+      // A subfolder's `playlist-cover` file, else its songs' mosaic; the top level keeps its glyph.
       image_url: self.tree.cover(&self.path).map(str::to_owned),
       glyph: Some(Icon::Folder),
       round: false,

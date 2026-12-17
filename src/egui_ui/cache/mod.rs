@@ -9,6 +9,7 @@ pub mod djorders;
 mod download;
 pub mod features;
 pub mod folder_art;
+pub mod folder_mosaic;
 mod local_art;
 mod membership;
 mod mosaic;
@@ -30,6 +31,8 @@ pub(crate) use local_art::PREFIX as LOCAL_COVER_PREFIX;
 pub use membership::{of as membership_of, share_membership, Mark, Membership};
 #[cfg(test)]
 pub use mosaic::key as mosaic_key;
+#[cfg(test)]
+pub use mosaic::sources as mosaic_sources;
 pub use mosaic::{has_picture, pick, pick_partial, Mosaics};
 pub use pages::{PageKey, Pages};
 pub use recents::Recents;

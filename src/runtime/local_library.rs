@@ -7,7 +7,7 @@
 //! (`Collections.local` and `Snapshot.local`); the view rules are in `egui_ui::model`.
 
 use crate::core::plugin_api::TrackInfo;
-use crate::egui_ui::cache::folder_art;
+use crate::egui_ui::cache::{folder_art, folder_mosaic};
 use crate::egui_ui::link::Shared;
 use crate::egui_ui::local_match::Matcher;
 use crate::egui_ui::local_tree::LocalTree;
@@ -32,6 +32,12 @@ pub(super) enum Event {
   /// The `playlist-cover` pictures the scan of `generation` found, as `(folder path, cover key)`;
   /// sent just before its `Done`, found on the same blocking thread.
   Covers {
+    generation: u64,
+    found: Vec<(String, String)>,
+  },
+  /// The mosaics of the folders without a `playlist-cover` file, as `(folder path, cover key)`;
+  /// sent after `Done` (reading the songs' pictures must not delay the list), by the same scan.
+  Mosaics {
     generation: u64,
     found: Vec<(String, String)>,
   },
@@ -234,8 +240,23 @@ impl Library {
         log::warn!("[local] scan panicked; the folder counts as unreadable");
         None
       });
+      let mut mosaic_work = None;
       if let Some(songs) = songs.as_deref() {
         let found = folder_covers(&root, songs, &cancelled);
+        let tree = url::Url::from_file_path(&root)
+          .map(|uri| LocalTree::build(uri.as_str().trim_end_matches('/'), songs))
+          .unwrap_or_default();
+        mosaic_work = Some((
+          tree,
+          songs
+            .iter()
+            .map(|song| song.uri.clone().unwrap_or_default())
+            .collect::<Vec<_>>(),
+          found
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect::<std::collections::HashSet<_>>(),
+        ));
         let _ = tx.send(Event::Covers { generation, found });
       }
       let matcher = songs.as_deref().map(Matcher::build);
@@ -244,6 +265,13 @@ impl Library {
         songs,
         matcher,
       });
+      // The list is out; now the songs' pictures are read for the folders that have no file.
+      if let Some((tree, uris, with_file)) = mosaic_work {
+        let found = folder_mosaics(&tree, &uris, &with_file, &cancelled);
+        if !cancelled() {
+          let _ = tx.send(Event::Mosaics { generation, found });
+        }
+      }
     });
   }
 
@@ -267,6 +295,15 @@ impl Library {
           self.covers = found;
         }
         return false;
+      }
+      Event::Mosaics { generation, found } => {
+        if generation != current || found.is_empty() || self.status.is_scanning() {
+          return false;
+        }
+        // A copy of the tree with the mosaics in: the snapshot may still hold the old one.
+        let mut tree = (*self.status.tree).clone();
+        tree.set_mosaics(found);
+        self.status.tree = Arc::new(tree);
       }
       Event::Done {
         generation,
@@ -371,6 +408,21 @@ fn folder_covers(
     }
   }
   found
+}
+
+/// The mosaic of each folder of `tree` that has no `playlist-cover` file (`with_file`), from its
+/// songs' pictures (`uris`: the list's file URIs). Reads tags on the calling (blocking) thread.
+fn folder_mosaics(
+  tree: &LocalTree,
+  uris: &[String],
+  with_file: &std::collections::HashSet<String>,
+  cancelled: &dyn Fn() -> bool,
+) -> Vec<(String, String)> {
+  // A panic from a tag reader on a broken file ends the pick, not the runtime.
+  std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    folder_mosaic::pick_all(tree, uris, &|path| with_file.contains(path), cancelled)
+  }))
+  .unwrap_or_default()
 }
 
 impl Drop for Library {
@@ -920,5 +972,187 @@ mod tests {
       assert_eq!(tree.cover("Band/Live"), None, "deleted");
       assert!(tree.cover("Plain").is_some(), "added");
     });
+  }
+
+  /// A tiny WAV at `path`, with a PNG of one colour embedded when `colour` is given.
+  fn song_file(path: &std::path::Path, colour: Option<[u8; 3]>) {
+    use lofty::config::WriteOptions;
+    use lofty::picture::{MimeType, Picture, PictureType};
+    use lofty::tag::{Tag, TagExt, TagType};
+    let mut wav = b"RIFF".to_vec();
+    wav.extend_from_slice(&40u32.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    for half in [1u16, 1] {
+      wav.extend_from_slice(&half.to_le_bytes());
+    }
+    wav.extend_from_slice(&44100u32.to_le_bytes());
+    wav.extend_from_slice(&88200u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&4u32.to_le_bytes());
+    wav.extend_from_slice(&[0; 4]);
+    std::fs::write(path, wav).unwrap();
+    if let Some(rgb) = colour {
+      let mut png = Vec::new();
+      image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(6, 6, image::Rgb(rgb)))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+      let mut tag = Tag::new(TagType::Id3v2);
+      tag.push_picture(
+        Picture::unchecked(png)
+          .pic_type(PictureType::CoverFront)
+          .mime_type(MimeType::Png)
+          .build(),
+      );
+      tag.save_to_path(path, WriteOptions::default()).unwrap();
+    }
+  }
+
+  /// The events of a scan up to and including its `Mosaics`, each handed to `lib`; the tree as it
+  /// stood at `Done` is returned with the final one.
+  async fn until_mosaics(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Event>,
+    lib: &mut Library,
+  ) -> (Arc<LocalTree>, Arc<LocalTree>) {
+    let mut at_done = None;
+    loop {
+      let event = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+        .await
+        .expect("the scan answers")
+        .unwrap();
+      let (done, mosaics) = (
+        matches!(event, Event::Done { .. }),
+        matches!(event, Event::Mosaics { .. }),
+      );
+      lib.on_event(event);
+      if done {
+        at_done = Some(Arc::clone(&lib.status().tree));
+      }
+      if mosaics {
+        return (
+          at_done.expect("Done came first"),
+          Arc::clone(&lib.status().tree),
+        );
+      }
+    }
+  }
+
+  /// A real scan publishes the list first, then the folders' mosaics from the songs' pictures:
+  /// four different ones, one album's picture over the square, none for pictureless songs, a
+  /// `playlist-cover` file winning, a parent using the songs below it, and a changed picture
+  /// giving a new key after a rescan.
+  #[test]
+  fn a_scan_publishes_the_list_first_then_the_folders_mosaics_and_a_changed_picture_is_a_new_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for folder in [
+      "Four", "Album", "Bare", "Own", "Par/Sub1", "Par/Sub2", "A|B",
+    ] {
+      std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    for (n, rgb) in [[250, 0, 0], [0, 250, 0], [0, 0, 250], [250, 250, 0]]
+      .into_iter()
+      .enumerate()
+    {
+      song_file(&root.join(format!("Four/s{n}.wav")), Some(rgb));
+    }
+    for n in 0..3 {
+      song_file(&root.join(format!("Album/s{n}.wav")), Some([7, 7, 70]));
+    }
+    song_file(&root.join("Bare/s.wav"), None);
+    song_file(&root.join("Own/s.wav"), Some([1, 2, 3]));
+    picture(
+      &root.join("Own/playlist-cover.png"),
+      image::ImageFormat::Png,
+    );
+    song_file(&root.join("Par/Sub1/a.wav"), Some([10, 0, 0]));
+    song_file(&root.join("Par/Sub1/b.wav"), Some([10, 0, 0]));
+    song_file(&root.join("Par/Sub2/a.wav"), Some([0, 10, 0]));
+    song_file(&root.join("Par/Sub2/b.wav"), Some([0, 0, 10]));
+    song_file(&root.join("Par/Sub2/c.wav"), Some([5, 5, 5]));
+    song_file(&root.join("A|B/s.wav"), Some([99, 1, 1]));
+    song_file(&root.join("top.wav"), Some([3, 3, 3]));
+    runtime().block_on(async {
+      let (tx, mut rx) = unbounded_channel();
+      let mut lib = Library::new(tx, None);
+      lib.tick(Some(&root.to_string_lossy()), switches(true, true));
+      let (at_done, tree) = until_mosaics(&mut rx, &mut lib).await;
+      assert_eq!(lib.songs(), 16, "the list was there");
+      assert_eq!(
+        at_done.cover("Four"),
+        None,
+        "the list came before the mosaics"
+      );
+      assert!(
+        at_done.cover("Own").is_some(),
+        "playlist-cover files come with the list"
+      );
+      let sources = |path: &str| {
+        crate::egui_ui::cache::mosaic_sources(tree.cover(path).unwrap_or_else(|| panic!("{path}")))
+          .unwrap()
+      };
+      let four = sources("Four");
+      assert_eq!(
+        four.iter().collect::<std::collections::HashSet<_>>().len(),
+        4
+      );
+      let album = sources("Album");
+      assert!(album.iter().all(|s| *s == album[0]));
+      assert_eq!(tree.cover("Bare"), None);
+      assert!(
+        tree.cover("Own").unwrap().starts_with("foldercover:"),
+        "the file wins"
+      );
+      assert_eq!(
+        sources("Par")
+          .iter()
+          .collect::<std::collections::HashSet<_>>()
+          .len(),
+        4,
+        "a parent takes the songs below it"
+      );
+      assert_eq!(tree.cover(""), None, "the top keeps its glyph");
+      // `Url` leaves `|` as it is, so the folder's path has one; the sources must not.
+      let bar = sources("A|B");
+      assert!(
+        bar.iter().all(|s| s.contains("A%7CB") && !s.contains('|')),
+        "{bar:?}"
+      );
+      // Another picture in a song of `Album`, then a rescan: the key moves.
+      let old = tree.cover("Album").unwrap().to_owned();
+      song_file(&root.join("Album/s0.wav"), Some([200, 100, 0]));
+      lib.rescan();
+      let (_, again) = until_mosaics(&mut rx, &mut lib).await;
+      assert_ne!(again.cover("Album").unwrap(), old);
+    });
+  }
+
+  /// A mosaic answer of an older scan, or of a scan that is no longer the newest, changes nothing.
+  #[test]
+  fn a_mosaic_answer_of_an_older_scan_is_ignored() {
+    let mut lib = library();
+    let old = lib.begin(Some("/music".into()), true).unwrap();
+    let new = lib.begin(Some("/music".into()), true).unwrap();
+    let key = || vec![("F".to_owned(), "mosaic:a|b|c|d".to_owned())];
+    lib.on_event(Event::Done {
+      generation: new.generation,
+      songs: Some(vec![TrackInfo {
+        uri: Some("file:///music/F/a.mp3".into()),
+        ..song("a")
+      }]),
+      matcher: None,
+    });
+    assert!(!lib.on_event(Event::Mosaics {
+      generation: old.generation,
+      found: key()
+    }));
+    assert_eq!(lib.status().tree.cover("F"), None);
+    assert!(lib.on_event(Event::Mosaics {
+      generation: new.generation,
+      found: key()
+    }));
+    assert!(lib.status().tree.cover("F").is_some());
   }
 }

@@ -16,7 +16,7 @@ use std::collections::HashMap;
 /// takes a playlist or a rootlist folder ever mistakes it for one.
 pub const FOLDER_URI: &str = "local:folder:";
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Node {
   /// The subfolders' paths, by name (ignoring case).
   subs: Vec<String>,
@@ -24,12 +24,13 @@ struct Node {
   direct: Vec<u32>,
   /// Every song in the folder and below it, as indices in the list's own order.
   below: Vec<u32>,
-  /// The folder's own `playlist-cover` picture, as a cover key (`cache::folder_art`).
+  /// The folder's cover key: its own `playlist-cover` picture (`cache::folder_art`), else the
+  /// mosaic of its songs' pictures (`cache::folder_mosaic`).
   cover: Option<String>,
 }
 
 /// The music folder's folders, each with its songs. Empty before a scan has answered.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LocalTree {
   nodes: HashMap<String, Node>,
 }
@@ -94,6 +95,19 @@ impl LocalTree {
     for (path, key) in found {
       if let Some(node) = self.nodes.get_mut(&path).filter(|_| !path.is_empty()) {
         node.cover = Some(key);
+      }
+    }
+  }
+
+  /// Gives folders their mosaic (`cache::folder_mosaic`): `(path, key)` pairs, applied after the
+  /// list is out. A folder that already has a cover (its `playlist-cover` file wins), the top and
+  /// a path that is no folder are left alone.
+  pub fn set_mosaics(&mut self, found: impl IntoIterator<Item = (String, String)>) {
+    for (path, key) in found {
+      if let Some(node) = self.nodes.get_mut(&path) {
+        if !path.is_empty() && node.cover.is_none() {
+          node.cover = Some(key);
+        }
       }
     }
   }

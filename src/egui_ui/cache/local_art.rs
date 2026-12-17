@@ -32,6 +32,9 @@ pub fn is_key(key: &str) -> bool {
 #[cfg(feature = "local-files")]
 fn path_of(key: &str) -> Option<PathBuf> {
   let uri = key.strip_prefix(PREFIX)?;
+  // A `#<hash>` after the URI only makes the key change with the picture (a `#` in a file name is
+  // percent-encoded, so this one is never part of the path).
+  let uri = uri.split_once('#').map_or(uri, |(uri, _)| uri);
   if !uri.starts_with("file:") {
     return None;
   }
@@ -41,6 +44,20 @@ fn path_of(key: &str) -> Option<PathBuf> {
 #[cfg(not(feature = "local-files"))]
 fn path_of(_key: &str) -> Option<PathBuf> {
   None
+}
+
+/// The key of the picture of the song at `uri` as it was when it had fingerprint `print`: the
+/// plain key plus `#<print>`, so a picture changed in the file is a new key and a new texture
+/// (textures are cached by key). A `|` is encoded, since the keys of a `mosaic:` are joined by it.
+pub fn print_key(uri: &str, print: u64) -> String {
+  format!("{PREFIX}{}#{print:016x}", uri.replace('|', "%7C"))
+}
+
+/// A fingerprint of the picture embedded in the song at `uri` (a hash of its bytes), `None` for
+/// a song without one, over `limit`, or unreadable. The bytes are dropped at once.
+pub fn fingerprint(uri: &str, limit: u64) -> Option<u64> {
+  let path = path_of(&format!("{PREFIX}{uri}"))?;
+  embedded(&path, limit).map(|bytes| super::fnv1a(&bytes))
 }
 
 /// Why a local picture is not there.
@@ -134,8 +151,12 @@ mod tests {
   }
 
   fn png() -> Vec<u8> {
+    png_of([200, 30, 90])
+  }
+
+  fn png_of(rgb: [u8; 3]) -> Vec<u8> {
     let mut png = Vec::new();
-    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb([200, 30, 90])))
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb(rgb)))
       .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
       .unwrap();
     png
@@ -215,6 +236,27 @@ mod tests {
       assert_eq!(absent.read(key, 1 << 20), Err(Miss::Unreadable), "{key}");
     }
     assert!(absent.map().is_empty());
+  }
+
+  #[test]
+  fn a_print_key_reads_like_the_plain_one_changes_with_the_picture_and_survives_a_bar() {
+    let dir = tempfile::tempdir().unwrap();
+    let picture = png();
+    let path = song(dir.path(), "a|b #1.wav", Some(&picture));
+    let uri = url::Url::from_file_path(&path).unwrap().to_string();
+    let print = fingerprint(&uri, 1 << 20).unwrap();
+    let key = print_key(&uri, print);
+    assert!(!key.contains('|'), "{key}");
+    assert!(key.ends_with(&format!("#{print:016x}")));
+    assert_eq!(Absent::default().read(&key, 1 << 20), Ok(picture));
+    assert_ne!(print_key(&uri, print + 1), key);
+    let other = song(dir.path(), "c.wav", Some(&png_of([1, 2, 3])));
+    let other_uri = url::Url::from_file_path(other).unwrap().to_string();
+    assert_ne!(fingerprint(&other_uri, 1 << 20), Some(print));
+    let none = song(dir.path(), "d.wav", None);
+    let none_uri = url::Url::from_file_path(none).unwrap().to_string();
+    assert_eq!(fingerprint(&none_uri, 1 << 20), None);
+    assert_eq!(fingerprint(&uri, 10), None, "over the limit");
   }
 
   #[test]
