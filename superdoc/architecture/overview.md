@@ -131,7 +131,7 @@ The feature indices are [features/pages/README.md](../features/pages/README.md) 
 | `pages/mod.rs` | The page dispatcher: history, fade, `Pick`, refresh rules | [pages index](../features/pages/README.md) |
 | `pages/home.rs`, `pages/card.rs` | Home; cover cards and grid | [home](../features/pages/home.md) |
 | `pages/library.rs` | Library | [library](../features/pages/library.md) |
-| `prefs/music.rs`, `pages/library.rs:local` | The Preferences > Library > Local files page (the four switches, off by default, and the music folder); the Local files card of the Library; the Local files page is `pages/collection.rs` with `Kind::Local` | [local-files](../features/pages/local-files.md) |
+| `prefs/music.rs`, `pages/library.rs:local` | The Preferences > Library > Local files page (the four switches, off by default, and the music folder); the Local files tile of the Library; the Local files page is `pages/collection.rs` with `Kind::Local` | [local-files](../features/pages/local-files.md) |
 | `pages/collection.rs` | Playlist, album, artist, show and liked-songs pages: hero, actions | [collection](../features/pages/collection.md) |
 | `pages/artist.rs` | The artist page's Popular length, discography shelves, Fans also like | [artist](../features/pages/artist.md) |
 | `pages/table.rs` | The track table | [track-table](../features/pages/track-table.md) |

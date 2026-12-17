@@ -1443,12 +1443,13 @@ fn hide_mirrored_entries(
 
 fn status_view(app: &App) -> StatusView {
   let loading = !app.status_message_is_error() && app.status_message().is_some_and(is_loading);
+  let started = !app.status_message_is_error() && app.status_message().is_some_and(is_song_start);
   let infra = &app.strings().status.infra;
   let notices = [infra.soloist_streams, infra.soloist_lossy_hint];
   StatusView {
     message: app
       .status_message()
-      .filter(|message| !loading && !is_quality_notice(message, &notices))
+      .filter(|message| !loading && !started && !is_quality_notice(message, &notices))
       .map(str::to_owned),
     loading,
     is_error: app.status_message_is_error(),
@@ -1461,6 +1462,14 @@ fn status_view(app: &App) -> StatusView {
 /// Whether a status message only says something is loading ("Loading <playlist>…").
 fn is_loading(message: &str) -> bool {
   message.starts_with("Loading")
+}
+
+/// Whether a status message is the local source's "♪ <song>" start note. The terminal frontend
+/// needs it (it has no player bar to say so); the window does not toast it, since a Spotify song
+/// starts silently and a local one should be just like it. Errors never count (a file that cannot
+/// be played still toasts), which is why `status_view` only asks for a non-error message.
+fn is_song_start(message: &str) -> bool {
+  message.starts_with("\u{266a} ")
 }
 
 /// Whether a status message is the engine's "Soloist streams <quality>" start-up notice (the plain
@@ -1570,6 +1579,19 @@ mod tests {
     assert_eq!(origin, [1]);
     assert_eq!(items.len(), 1);
     assert_eq!(manual, 0);
+  }
+
+  #[test]
+  fn a_local_song_start_note_is_not_a_toast_but_other_messages_and_errors_are() {
+    let mut app = App::default();
+    app.set_status_message("\u{266a} Song", 5);
+    assert_eq!(status_view(&app).message, None);
+    app.set_status_message("hello", 5);
+    assert_eq!(status_view(&app).message.as_deref(), Some("hello"));
+    app.set_error_status_message("\u{266a} cannot play", 5);
+    let view = status_view(&app);
+    assert!(view.is_error);
+    assert_eq!(view.message.as_deref(), Some("\u{266a} cannot play"));
   }
 
   #[test]

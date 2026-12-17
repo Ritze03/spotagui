@@ -4,7 +4,7 @@ The pages of spotagui's content area (`src/egui_ui/pages/`, plus the context men
 
 - [Home](home.md) — greeting, "Jump back in", made-for-you shelves, recent albums; the card widgets and grid math (`home.rs`, `card.rs`).
 - [Library](library.md) — five sections, playlist folders, filter and sort, paging, new playlist (`library.rs`).
-- [Local files](local-files.md) — the one flat list of every song in the music folder: scan, runtime-owned list, Library card, page, what its songs never offer (`library.rs`, `local_library.rs`).
+- [Local files](local-files.md) — the one flat list of every song in the music folder: scan, runtime-owned list, Library tile, page, what its songs never offer (`library.rs`, `local_library.rs`).
 - [Collection page](collection.md) — playlist, album, artist, liked songs and show on one page: content selection (live, cached, empty), hero, action row, "More" menu, playlist picker (`collection.rs`).
 - [Artist page](artist.md) — round header, Follow pill, Popular (5 or 10), discography shelves by type, Fans also like (`artist.rs`).
 - [Track table](track-table.md) — columns per kind, number column, hover play slot, sorting and filtering, click gestures, the 360 px rules (`table.rs`).

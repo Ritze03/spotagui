@@ -130,7 +130,7 @@ pub struct State {
   pub folders_first: bool,
   /// How the left column's Playlists tab is ordered; the window copies it from the settings.
   pub tab: PlaylistsTab,
-  /// The Local files switches; the window copies them from the settings. The Local files card is
+  /// The Local files switches; the window copies them from the settings. The Local files tile is
   /// there only with "Use local files" on.
   pub local: LocalSwitches,
   /// The folders opened, outermost first (their URIs).
@@ -183,10 +183,11 @@ impl Default for State {
 }
 
 impl State {
-  /// The Local files card is there: the feature is on (it is off by default, and then the Library
-  /// is what it was before the feature), at the top level of the Playlists section.
-  pub fn shows_local_card(&self) -> bool {
-    self.local.enabled && shows_local_card(self.section, &self.folders, &self.filter)
+  /// The Local files tile is in the grid: the feature is on (it is off by default, and then the
+  /// Library is what it was before the feature), at the top level of the Playlists section. A
+  /// filter keeps it only when it matches the name (`local_tile`).
+  pub fn shows_local_tile(&self) -> bool {
+    self.local.enabled && shows_local_tile(self.section, &self.folders)
   }
 
   /// Starts the page in the remembered sort (the window seeds it once, from the settings).
@@ -383,13 +384,19 @@ pub fn show(
       .show(ui, |ui| liked(ui, palette, covers, library, picks));
     return;
   }
-  let cards = visible(
+  let mut cards = visible(
     library,
     state.section,
     &state.folders,
     &state.filter,
     state.order(),
   );
+  // The Local files tile is put in last, so nothing but this grid ever sees it.
+  let local_card =
+    (state.shows_local_tile() && local_matches(&state.filter)).then(|| local_card(view));
+  let local_at = local_card
+    .as_ref()
+    .map(|card| place_local(&mut cards, card, state.order()));
   let in_folder = state.section == Section::Playlists
     && state.filter.trim().is_empty()
     && !state.folders.is_empty();
@@ -410,12 +417,6 @@ pub fn show(
         ui.add_space(10.0);
       });
   }
-  if state.shows_local_card() {
-    egui::Frame::new()
-      .inner_margin(Margin::symmetric(SIDE, 0))
-      .show(ui, |ui| local(ui, palette, covers, view, picks));
-    ui.add_space(14.0);
-  }
   if cards.is_empty() {
     egui::Frame::new()
       .inner_margin(Margin::symmetric(SIDE, 0))
@@ -432,7 +433,13 @@ pub fn show(
   // Custom order: the cards can be dragged into a new place (see `library_order`).
   let can_drag = state.section == Section::Playlists && state.filter.trim().is_empty();
   let reorder = can_drag && state.sort == Sort::Custom && library.has_custom();
-  let uris: Vec<String> = cards.iter().map(|card| card.uri.clone()).collect();
+  // The rootlist code never sees the Local files tile: its uri and its place are left out.
+  let uris: Vec<String> = cards
+    .iter()
+    .enumerate()
+    .filter(|(index, _)| Some(*index) != local_at)
+    .map(|(_, card)| card.uri.clone())
+    .collect();
   let level_uri = state.folders.last().cloned();
   let dragged = reorder
     .then(|| egui::DragAndDrop::payload::<Dragged>(ui.ctx()))
@@ -470,8 +477,10 @@ pub fn show(
         for row in range.clone() {
           grid.row(ui, row, cards.len(), |ui, index| {
             let card = cards[index];
-            let takes =
-              card.kind == CardKind::Playlist && dnd::accepts(&library.editable, &card.uri);
+            let is_local = Some(index) == local_at;
+            let takes = !is_local
+              && card.kind == CardKind::Playlist
+              && dnd::accepts(&library.editable, &card.uri);
             let out = card::tile(ui, palette, covers, card, grid.width, Tile::Grid, takes);
             if out.dropped {
               if let Some(tracks) = dnd::payload(ui.ctx()) {
@@ -481,7 +490,7 @@ pub fn show(
             if let Some(rect) = out.rect {
               rects.insert(index, rect);
             }
-            if out.drag_started && can_drag && card.kind != CardKind::Album {
+            if out.drag_started && can_drag && !is_local && card.kind != CardKind::Album {
               if reorder && library.unlisted.contains(&card.uri) {
                 commands.push(Command::Notice(Box::new(crate::egui_ui::toast::Notice {
                   text: UNLISTED_NOTICE.to_owned(),
@@ -503,10 +512,11 @@ pub fn show(
                 })));
               }
             }
-            if let (Some(_), Some(at), Some(rect)) = (&dragged, pointer, out.rect) {
+            if let (Some(_), Some(at), Some(rect), false) = (&dragged, pointer, out.rect, is_local)
+            {
               let folder = card.kind == CardKind::Folder;
               if let Some(spot) = library_order::spot(rect, at, index, folder) {
-                hot = Some((spot, index, rect));
+                hot = Some((without_local(spot, local_at), index, rect));
               }
             }
             if card.kind == CardKind::Folder && out.open {
@@ -549,7 +559,7 @@ pub fn show(
       palette,
       &item,
       (hot, &rects),
-      (&uris, &rules),
+      (&uris, &rules, local_at),
       level_uri.as_deref(),
       commands,
     );
@@ -577,6 +587,26 @@ fn gap_anchor(
   (hovered_rect, gap <= hovered)
 }
 
+/// A spot in the drawn cards, as the same spot among the cards without the Local files tile
+/// (`at` its place): both gaps beside the tile are one gap, so the rootlist code sees what it
+/// would see without the tile.
+fn without_local(spot: Spot, at: Option<usize>) -> Spot {
+  match (spot, at) {
+    (Spot::Gap(n), Some(at)) if n > at => Spot::Gap(n - 1),
+    (Spot::Into(n), Some(at)) if n > at => Spot::Into(n - 1),
+    _ => spot,
+  }
+}
+
+/// The inverse of [`without_local`], to draw a planned spot among the drawn cards.
+fn with_local(spot: Spot, at: Option<usize>) -> Spot {
+  match (spot, at) {
+    (Spot::Gap(n), Some(at)) if n > at => Spot::Gap(n + 1),
+    (Spot::Into(n), Some(at)) if n >= at => Spot::Into(n + 1),
+    _ => spot,
+  }
+}
+
 /// The toast for a drag of a playlist the rootlist does not list.
 pub const UNLISTED_NOTICE: &str =
   "This playlist is not in your Spotify library list, so it cannot be moved";
@@ -588,13 +618,16 @@ fn drag_feedback(
   palette: &Palette,
   item: &Dragged,
   (hot, rects): (Hot, &std::collections::HashMap<usize, egui::Rect>),
-  (uris, rules): (&[String], &library_order::Rules),
+  (uris, rules, local_at): (&[String], &library_order::Rules, Option<usize>),
   level: Option<&str>,
   commands: &mut Vec<Command>,
 ) {
   let ctx = ui.ctx().clone();
   let target = hot.and_then(|(spot, index, rect)| {
-    library_order::plan(uris, &item.uri, spot, level, rules).map(|moved| (index, rect, moved))
+    library_order::plan(uris, &item.uri, spot, level, rules).map(|mut moved| {
+      moved.spot = with_local(moved.spot, local_at);
+      (index, rect, moved)
+    })
   });
   if let Some((index, rect, moved)) = &target {
     let painter = ui.painter();
@@ -915,27 +948,56 @@ fn liked(
   push_pick(out, &card, picks);
 }
 
-/// The Local files card: one wide card above the playlists, with the scan's state under its
-/// name. It stands outside the playlists grid (it is no playlist of the user's account, so the
-/// grid's drag, sort and folders never see it); `Pick::page` turns it into the Local files page.
-fn local(ui: &mut Ui, palette: &Palette, covers: &Covers, view: &Snapshot, picks: &mut Vec<Pick>) {
-  let card = Card {
+/// The Local files tile, shaped like a playlist card with the scan's state under its name. It is
+/// no playlist of the user's account: `show` puts it into the arranged list last, and the grid's
+/// drag, drop and menus leave it out; `Pick::page` turns it into the Local files page.
+fn local_card(view: &Snapshot) -> Card {
+  Card {
     kind: CardKind::Playlist,
     uri: LOCAL_URI.into(),
-    name: "Local files".into(),
+    name: LOCAL_NAME.into(),
     sub: view.local.line(),
     image_url: None,
     pinned: false,
-  };
-  let width = ui.available_width().min(420.0);
-  let out = card::wide(ui, palette, covers, &card, width, Some(Icon::Folder));
-  push_pick(out, &card, picks);
+  }
 }
 
-/// Whether the page shows the Local files card: at the top level of the Playlists section, and
-/// while no filter is typed (a filter looks for playlists).
-pub fn shows_local_card(section: Section, folders: &[String], filter: &str) -> bool {
-  section == Section::Playlists && folders.is_empty() && filter.trim().is_empty()
+const LOCAL_NAME: &str = "Local files";
+
+/// Whether a filter keeps the Local files tile: it looks at the name only.
+fn local_matches(filter: &str) -> bool {
+  LOCAL_NAME
+    .to_lowercase()
+    .contains(&filter.trim().to_lowercase())
+}
+
+/// Whether the page has room for the Local files tile: the top level of the Playlists section.
+pub fn shows_local_tile(section: Section, folders: &[String]) -> bool {
+  section == Section::Playlists && folders.is_empty()
+}
+
+/// Puts the Local files tile into the arranged `cards` and returns its place. By name it sorts
+/// among the playlists; in every other order it has no value of its own and is the first playlist
+/// after the folders (when they lead) and the pinned ones (every order but Custom, which keeps
+/// the rootlist's places). It is never a folder.
+fn place_local<'a>(cards: &mut Vec<&'a Card>, local: &'a Card, order: Order) -> usize {
+  let folder_lead = |card: &Card| order.folders_first && card.kind == CardKind::Folder;
+  let mut at = cards.iter().take_while(|card| folder_lead(card)).count();
+  if order.sort != Sort::Custom {
+    at += cards[at..]
+      .iter()
+      .take_while(|card| card.pinned && card.kind != CardKind::Folder)
+      .count();
+  }
+  if order.sort == Sort::Name {
+    let name = local.name.to_lowercase();
+    at += cards[at..]
+      .iter()
+      .take_while(|card| card.name.to_lowercase() < name)
+      .count();
+  }
+  cards.insert(at, local);
+  at
 }
 
 /// A stand-in URI for the Local files card; `Pick::page` turns it into the Local files page.
@@ -987,14 +1049,115 @@ mod tests {
   }
 
   #[test]
-  fn the_local_files_card_needs_the_switch_which_is_off_by_default() {
+  fn the_local_files_tile_needs_the_switch_which_is_off_by_default() {
     let mut state = State::default();
     assert!(!state.local.enabled);
-    assert!(!state.shows_local_card());
+    assert!(!state.shows_local_tile());
     state.local.enabled = true;
-    assert!(state.shows_local_card());
-    state.filter = "x".into();
-    assert!(!state.shows_local_card(), "a filter looks for playlists");
+    assert!(state.shows_local_tile());
+    state.folders = vec!["f".into()];
+    assert!(!state.shows_local_tile(), "not inside a folder");
+    state.folders.clear();
+    state.section = Section::Albums;
+    assert!(!state.shows_local_tile(), "only the playlists section");
+  }
+
+  #[test]
+  fn a_filter_keeps_the_local_files_tile_by_its_name_only() {
+    assert!(local_matches(""));
+    assert!(local_matches(" LOCAL "));
+    assert!(local_matches("files"));
+    assert!(!local_matches("songs"), "the scan line is not matched");
+  }
+
+  fn placed(sort: Sort, folders_first: bool, with: Vec<Card>) -> Vec<String> {
+    let local = card(CardKind::Playlist, LOCAL_URI, "Local files", false);
+    let order = Order {
+      sort,
+      folders_first,
+    };
+    let mut cards: Vec<&Card> = with.iter().collect();
+    // Name sorts the others as `arrange` does.
+    cards = arrange(cards, order, &Default::default());
+    place_local(&mut cards, &local, order);
+    cards.iter().map(|c| c.name.clone()).collect()
+  }
+
+  fn local_mix() -> Vec<Card> {
+    vec![
+      card(CardKind::Playlist, "p1", "Zeta", false),
+      card(CardKind::Folder, "f1", "Mixes", false),
+      card(CardKind::Playlist, "p2", "Pinned", true),
+      card(CardKind::Playlist, "p3", "Alpha", false),
+      card(CardKind::Playlist, "p4", "Mango", false),
+    ]
+  }
+
+  #[test]
+  fn the_local_files_tile_sorts_by_name_among_the_playlists() {
+    assert_eq!(
+      placed(Sort::Name, true, local_mix()),
+      ["Mixes", "Pinned", "Alpha", "Local files", "Mango", "Zeta"]
+    );
+    // Folders mixed in: "Mixes" sorts after "Local files".
+    assert_eq!(
+      placed(Sort::Name, false, local_mix()),
+      ["Pinned", "Alpha", "Local files", "Mango", "Mixes", "Zeta"]
+    );
+  }
+
+  #[test]
+  fn without_a_value_of_its_own_it_is_the_first_playlist_after_the_pinned_ones() {
+    // Library order: pinned lead; folders first puts the folder ahead of them.
+    assert_eq!(
+      placed(Sort::Library, true, local_mix()),
+      ["Mixes", "Pinned", "Local files", "Zeta", "Alpha", "Mango"]
+    );
+    assert_eq!(
+      placed(Sort::Recent, false, local_mix()),
+      ["Pinned", "Local files", "Alpha", "Mango", "Mixes", "Zeta"]
+    );
+  }
+
+  #[test]
+  fn in_custom_order_it_follows_the_folders_when_they_lead_and_is_else_first() {
+    // Custom keeps the rootlist's places: no pin is lifted.
+    assert_eq!(
+      placed(Sort::Custom, true, local_mix()),
+      ["Mixes", "Local files", "Zeta", "Pinned", "Alpha", "Mango"]
+    );
+    assert_eq!(
+      placed(Sort::Custom, false, local_mix()),
+      ["Local files", "Zeta", "Mixes", "Pinned", "Alpha", "Mango"]
+    );
+  }
+
+  #[test]
+  fn spots_beside_the_local_tile_map_to_the_same_spot_without_it() {
+    // Drawn: a b [local] c d; without it: a b c d.
+    let at = Some(2);
+    assert_eq!(without_local(Spot::Gap(2), at), Spot::Gap(2));
+    assert_eq!(without_local(Spot::Gap(3), at), Spot::Gap(2));
+    assert_eq!(without_local(Spot::Gap(5), at), Spot::Gap(4));
+    assert_eq!(without_local(Spot::Into(3), at), Spot::Into(2));
+    assert_eq!(with_local(Spot::Gap(2), at), Spot::Gap(2));
+    assert_eq!(with_local(Spot::Gap(4), at), Spot::Gap(5));
+    assert_eq!(with_local(Spot::Into(2), at), Spot::Into(3));
+    assert_eq!(without_local(Spot::Gap(3), None), Spot::Gap(3));
+  }
+
+  #[test]
+  fn a_drop_before_or_after_the_local_tile_plans_as_if_it_were_not_there() {
+    let uris: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
+    let rules = library_order::Rules::default();
+    let plain = |gap| library_order::plan(&uris, "d", Spot::Gap(gap), None, &rules);
+    // Drawn: a b [local] c d. Dropping d before the tile is gap 2; after it is gap 3.
+    for drawn in [2, 3] {
+      let seen = without_local(Spot::Gap(drawn), Some(2));
+      let moved = library_order::plan(&uris, "d", seen, None, &rules);
+      assert_eq!(moved, plain(2));
+      assert_eq!(moved.unwrap().before.as_deref(), Some("c"));
+    }
   }
 
   #[test]
