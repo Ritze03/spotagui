@@ -110,7 +110,8 @@ impl App {
     let muted = self
       .queue_start_muted_until
       .take()
-      .is_some_and(|until| until > Instant::now());
+      .is_some_and(|until| until > Instant::now())
+      || self.party_pick_settles();
     self.queue_push_retries = 0;
     let queued = self.delegated_queue_uris();
     let queue_was_empty = self.native_queue.is_empty();
@@ -266,6 +267,7 @@ impl App {
 
   /// Marks the next track change as one spotagui asked for (called from `dispatch`).
   pub(super) fn mute_queue_check_for(&mut self, event: &IoEvent) {
+    self.party_log_start(event);
     // A start that is not spotagui's own ends a mixed playlist session.
     self.mixed_note_dispatch(event);
     // And one that is not a sorted list's own ends that list's session.

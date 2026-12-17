@@ -34,27 +34,9 @@ The party page shows the engine's listening-party state and asks the engine thro
 
 `a_code_is_upper_case_letters_and_digits_at_most_six`, `a_join_needs_all_six_characters_and_a_name_that_is_not_blank`, `the_name_is_cut_at_the_engines_limit`, `the_host_button_asks_the_engine_to_start_a_party`, `the_join_button_carries_the_code_and_the_name_and_remembers_the_name`, `leaving_and_cancelling_ask_the_engine_to_leave`, `the_control_switch_works_for_the_host_only`, `the_screen_follows_the_phase_and_shows_a_failure`, `back_dismisses_the_engines_error_and_a_start_or_join_dismisses_the_old_one_first`, `a_second_host_or_join_before_the_engine_answered_sends_nothing_until_the_wait_ends`, `cancelling_shows_cancelling_until_the_party_is_gone_and_dismisses_its_late_failure`, `leaving_from_outside_while_connecting_counts_as_a_cancel_and_leaving_a_room_does_not`, `the_member_list_has_you_first_and_the_host_marked`, `the_copy_button_says_copied_for_a_moment`, `initials_are_upper_case_and_a_blank_name_has_a_mark`. Offline: `SPOTAGUI_OFFLINE_PARTY` selects a canned state and the page's buttons then change it in memory (`src/egui_ui/offline.rs`).
 
-## What a guest's pick does
+## How the room stays in sync
 
-- Everyone controls, host state fresh (< 5 s), not playing a local source: a track the guest plays (`Action::PlayTrackInContext`, `PlayUris`, `PlayUrisInContext`: the track at `offset`, else the first) is sent to the host as `PlaybackAction::PlayTrack`; nothing starts locally (`App::relay_party_play_track`, `party_guest_pick`).
-- Host controls: nothing starts; the status "The host controls playback" shows. `PlayContext` (no single track) always stays local; hosting or no party is unchanged.
-- *Why:* a local start is overwritten by the host's next sync state (every 2 s).
-- A guest does not repeat a sync-issued start for the same host track while it settles (`follow_track`, 6 s window, at most 3 tries). Before, a Soloist guest got a dropped start every 2 s.
-- *Why (Soloist):* it drops a play whose context uri is empty. A uris-only play now names its first track as the context uri (`play_command`), pages unchanged. This also covers Liked Songs and artist top tracks.
-- Debug logs: `[party]` lines in the sync send, the guest follow and the host command handler.
-
-## Following the host's track and place
-
-- What plays is the player's own report (`party_current_uri`: Soloist, librespot, then the polled item). A start counts as taken as soon as that report names a song other than the one before it, and stays taken until the host's uri changes. *Why:* judging by the polled item alone restarted the song at 0 every 6-8 s when that item stayed another uri than the host's (a late poll, a relinked track).
-- A start that did not take (still the old song, or nothing) is repeated after the window, at most 3 times per host track. The host's place is reached by the drift correction once the start took (a start cannot carry a position), so a guest that joins late lands at the host's place within a state or two.
-
-## Seeking
-
-- Host seeks: guests follow within about a second. The host publishes a state once the seeking pauses (250 ms quiet, at most 1 s of steps), not one per step of a held key or drag. A guest seeks once, then waits 5 s for it to take; if it still did not, it tries again. A later, different jump by the host is followed at once.
-- Everyone controls: a guest's seek (bar, seek keys, lyric click, MPRIS SetPosition and Seek, Windows media keys) is sent as `PlaybackAction::Seek` and also moves the guest's own player and bar at once; host states from before the seek are ignored until one agrees with it. A seek past the end is the host's next track. The host seeks (`party_host_seek`) and publishes immediately.
-- Host controls: a guest's seek is refused with the status "The host controls playback"; nothing moves.
-- *Why:* the state repeats every 2 s and the player (Soloist especially) reports a seek late, so a guest that judged each state alone seeked again and again, or was pulled back by a stale anchor; and `Network::seek` under Soloist only sent the command, leaving the old position anchor for the host's next state. Clock skew between machines is removed by subtracting the smallest age seen in the party.
-- Both sides need the update: an older host answers a relayed seek with the old place, an older guest repeats its corrections. An older friend is no worse off than before.
+Picks, following, seeking and the messages are their own page: [Party sync](party-sync.md).
 
 ## Known limits
 
@@ -63,5 +45,5 @@ The party page shows the engine's listening-party state and asks the engine thro
 
 ## Related links
 
-- [Omnibox](omnibox.md) (party commands), [Strip](strip.md)
+- [Party sync](party-sync.md), [Omnibox](omnibox.md) (party commands), [Strip](strip.md)
 - [Engine network notes](../../../src/infra/network/AGENTS.md), [Architecture overview](../../architecture/overview.md)

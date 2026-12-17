@@ -1,4 +1,5 @@
 use super::*;
+use rspotify::model::enums::RepeatState;
 
 /// The host sends its state every 2 s; a guest that heard none for longer stops relaying.
 const HOST_STATE_FRESH: Duration = Duration::from_secs(5);
@@ -22,6 +23,7 @@ impl App {
   }
 
   pub(crate) fn set_party_session(&mut self, session: Option<PartySession>) {
+    self.party_unpark();
     self.party_session = session;
     self.party_seek = PartyFollowState::default();
     self.display_revisions.bump(DisplayDomain::Party);
@@ -81,7 +83,248 @@ impl App {
       || self.native_parked_here()
   }
 
-  /// A guest heard the host publish playback it can follow. No revision bump: nothing shows it.
+  /// Whether this guest follows the host now. A host of this version or newer is always followed
+  /// (joining is a wish to hear the room, so a song file that plays here gives way), an older one
+  /// only while Spotify plays here, as before. Music.app stays its own player.
+  pub(crate) fn party_follows_host(&self) -> bool {
+    self
+      .party_session()
+      .is_some_and(|session| session.role == PartyRole::Guest)
+      && if self.party_seek.host_v > 0 {
+        !self.apple_music_owns_playback()
+      } else {
+        !self.party_yields_to_local_playback()
+      }
+  }
+
+  /// What plays here, from the most exact source: Soloist's own push, then librespot, then the
+  /// poll, which can name the previous song for seconds.
+  pub(crate) fn party_now(&self) -> PartyNow {
+    let canonical = |uri: String| crate::infra::network::ids::playable_id(&uri).map(|id| id.uri());
+    let snapshot = crate::infra::media_metadata::current_playback_snapshot(self);
+    let reported = self.soloist_reported_uri().and_then(canonical);
+    let shown = snapshot
+      .as_ref()
+      .and_then(|snapshot| snapshot.item_uri.clone())
+      .and_then(canonical);
+    // The title, the length and the snapshot's clock belong to the song the snapshot names.
+    let dressed = reported.is_none() || reported == shown;
+    let settling_seek = self
+      .last_api_seek
+      .is_some_and(|at| at.elapsed().as_millis() < SEEK_POSITION_IGNORE_MS);
+    let position_ms = match (&reported, self.soloist_position_ms()) {
+      (Some(_), Some(position_ms)) if !settling_seek => position_ms,
+      _ if dressed => snapshot.as_ref().map_or(0, |s| s.progress_ms as u64),
+      _ => 0,
+    };
+    let metadata = snapshot
+      .as_ref()
+      .filter(|_| dressed)
+      .map(|snapshot| &snapshot.metadata);
+    PartyNow {
+      title: metadata.map(|m| m.title.clone()).filter(|t| !t.is_empty()),
+      duration_ms: metadata
+        .map(|m| u64::from(m.duration_ms))
+        .filter(|d| *d > 0),
+      position_ms,
+      is_playing: snapshot.as_ref().is_some_and(|s| s.is_playing),
+      uri: reported.or(shown),
+    }
+  }
+
+  /// The state a host publishes. A host that plays nothing a guest can follow says so with an
+  /// [`NO_SONG`]: it keeps the room open (the relay closes a silent one after 5 minutes) and the
+  /// guests know it is still there.
+  pub(crate) fn party_host_state(&self) -> crate::infra::network::sync::SyncMessage {
+    use crate::infra::network::sync::{now_ms, PartyInfo, SyncMessage, NO_SONG};
+    let now = (!self.party_yields_to_local_playback())
+      .then(|| self.party_now())
+      .filter(|now| now.uri.is_some())
+      .unwrap_or_default();
+    SyncMessage::SyncState {
+      track_uri: now.uri.unwrap_or_else(|| NO_SONG.to_string()),
+      position_ms: now.position_ms,
+      is_playing: now.is_playing,
+      timestamp: now_ms(),
+      party: Some(Box::new(PartyInfo {
+        v: PARTY_VERSION,
+        title: now.title.map(|title| clean_text(&title)),
+        dur: now.duration_ms,
+      })),
+      received: None,
+    }
+  }
+
+  /// A host state arrived: whether the host speaks the `party` object.
+  pub(crate) fn party_note_host_version(&mut self, version: u8) {
+    self.party_seek.host_v = version;
+  }
+
+  /// Puts the guest's own queue, shuffle and repeat aside while it follows the host. Why: a
+  /// queue that stays armed starts its own songs at the host's song changes, and the guest's
+  /// shuffle would mix the host's list. [`Self::party_unpark`] brings them back on every way out
+  /// of the party; what is saved to disk meanwhile is the parked state, never the party's.
+  pub(crate) fn party_park(&mut self) {
+    if self.party_seek.parked.is_some() {
+      return;
+    }
+    let context = self.current_playback_context.as_ref();
+    let repeat = context.map_or(RepeatState::Off, |context| context.repeat_state);
+    let shuffle = context.map_or(self.runtime_state.shuffle_enabled, |c| c.shuffle_state);
+    let parked = Parked {
+      queue: std::mem::take(&mut self.native_queue),
+      shuffle,
+      repeat,
+      decoded_shuffle: std::mem::take(&mut self.decoded_shuffle),
+      decoded_repeat: std::mem::replace(&mut self.decoded_repeat, RepeatMode::Off),
+    };
+    log::debug!(
+      "[party] guest parks its own queue ({} songs), shuffle={shuffle} repeat={repeat:?}",
+      parked.queue.len()
+    );
+    self.party_seek.parked = Some(parked);
+    self.cancel_context_switch();
+    if !self.queue_pushed.is_empty() {
+      self.queue_pushed.clear();
+      if self.queue_delegating() {
+        self.dispatch(IoEvent::SetUserQueue(Vec::new()));
+      }
+    }
+    if shuffle {
+      self.dispatch(IoEvent::Shuffle(false));
+    }
+    if repeat != RepeatState::Off {
+      self.dispatch(IoEvent::Repeat(RepeatState::Off));
+    }
+    self
+      .plugin_data_generations
+      .bump(crate::core::app::PluginDataKind::Queue);
+  }
+
+  /// Gives a guest its own queue, shuffle and repeat back. The playing song plays on.
+  fn party_unpark(&mut self) {
+    let Some(parked) = self.party_seek.parked.take() else {
+      return;
+    };
+    log::debug!(
+      "[party] guest gets its own queue back ({} songs)",
+      parked.queue.len()
+    );
+    let added = std::mem::replace(&mut self.native_queue, parked.queue);
+    self.native_queue.extend(added);
+    self.decoded_shuffle = parked.decoded_shuffle;
+    self.decoded_repeat = parked.decoded_repeat;
+    self.runtime_state.shuffle_enabled = parked.shuffle;
+    if parked.shuffle {
+      self.dispatch(IoEvent::Shuffle(true));
+    }
+    if parked.repeat != RepeatState::Off {
+      self.dispatch(IoEvent::Repeat(parked.repeat));
+    }
+    self.note_user_queue_edit();
+    self
+      .plugin_data_generations
+      .bump(crate::core::app::PluginDataKind::Queue);
+  }
+
+  /// The guest's own queue while the party has it put aside: what is saved to disk.
+  pub(super) fn party_parked_queue(&self) -> Option<&[TrackInfo]> {
+    self
+      .party_seek
+      .parked
+      .as_ref()
+      .map(|parked| parked.queue.as_slice())
+  }
+
+  /// Starts the host's song here at the host's place: `uris[0]` at `position_ms`, paused when the
+  /// host is, with shuffle and repeat off. `start_playback` picks the place up with
+  /// [`Self::party_start_for`], so nothing starts at 0 first and jumps.
+  pub(crate) fn party_start(&mut self, uris: Vec<String>, position_ms: u64, playing: bool) {
+    self.party_seek.begin = Some(PartyStart {
+      uris: uris.clone(),
+      position_ms,
+      playing,
+      at: Instant::now(),
+    });
+    self.start_playback_uris(uris, None);
+  }
+
+  /// Where and how the list `uris` starts when it is the one [`Self::party_start`] asked for:
+  /// the place moved on by the time the start waited, and whether it starts paused.
+  pub(crate) fn party_start_for(&self, uris: &[String]) -> Option<PartyStartAt> {
+    let begin = self
+      .party_seek
+      .begin
+      .as_ref()
+      .filter(|begin| begin.uris == uris && begin.at.elapsed() < START_PLACE_VALID)?;
+    let waited = if begin.playing {
+      begin.at.elapsed().as_millis() as u64
+    } else {
+      0
+    };
+    Some(PartyStartAt {
+      position_ms: u32::try_from(begin.position_ms + waited).unwrap_or(0),
+      paused: !begin.playing,
+    })
+  }
+
+  /// A guest picked `uri`: the host starts it. The same pick again while it starts (a double
+  /// click, two guests on one song) is the same start and not a second one at 0.
+  pub(crate) fn party_host_pick(&mut self, uri: String) {
+    if let Some((last, at)) = &self.party_seek.picked {
+      if *last == uri && at.elapsed() < SAME_PICK {
+        log::info!("[party] host ignores a repeated pick of {uri}");
+        return;
+      }
+    }
+    log::info!("[party] host starts a guest's pick {uri}");
+    self.party_seek.picked = Some((uri.clone(), Instant::now()));
+    self.start_playback_uris(vec![uri], None);
+  }
+
+  /// Whether a guest's pick is still starting here: until it settled, a track change is the
+  /// pick's own (the poll can go back to the old song and forth again), so the own queue's
+  /// boundary check must not answer it with a start of its own.
+  pub(super) fn party_pick_settles(&self) -> bool {
+    self
+      .party_seek
+      .picked
+      .as_ref()
+      .is_some_and(|(_, at)| at.elapsed() < PICK_SETTLE)
+  }
+
+  /// Every start, skip and seek a player gets while a party runs, with the time since the last
+  /// guest's pick: what tells whether a song that began again was asked to.
+  pub(super) fn party_log_start(&self, event: &IoEvent) {
+    let Some(session) = self.party_session() else {
+      return;
+    };
+    let what = match event {
+      IoEvent::StartPlayback(None, None, _) => "resume".to_string(),
+      IoEvent::StartPlayback(context, uris, offset) => format!(
+        "start context={} songs={} offset={offset:?}",
+        context.is_some(),
+        uris.as_ref().map_or(0, Vec::len)
+      ),
+      IoEvent::Seek(position_ms) => format!("seek {position_ms}"),
+      IoEvent::NextTrack => "next".to_string(),
+      IoEvent::PreviousTrack | IoEvent::ForcePreviousTrack => "previous".to_string(),
+      IoEvent::PlayQueueEntry(..) => "queue entry".to_string(),
+      IoEvent::ResumeSpotifyContext(..) => "context resume".to_string(),
+      _ => return,
+    };
+    log::info!(
+      "[party] {:?} player gets {what}, {:?} ms after a guest's pick",
+      session.role,
+      self
+        .party_seek
+        .picked
+        .as_ref()
+        .map(|(_, at)| at.elapsed().as_millis())
+    );
+  }
+
+  /// A guest heard the host. No revision bump: nothing shows it.
   pub(crate) fn note_host_state(&mut self) {
     if let Some(session) = self.party_session.as_mut() {
       session.host_state_at = Some(Instant::now());
@@ -94,10 +337,13 @@ impl App {
     let relays = self.party_session().is_some_and(|session| {
       session.role == PartyRole::Guest
         && session.control_mode == ControlMode::SharedControl
-        && session
-          .host_state_at
-          .is_some_and(|at| at.elapsed() < HOST_STATE_FRESH)
-    }) && !self.party_yields_to_local_playback();
+        // A host of this version says when it plays nothing and the relay says when it leaves, so
+        // a late state (a slow pump) does not turn the guest's keys local.
+        && (self.party_seek.host_v > 0
+          || session
+            .host_state_at
+            .is_some_and(|at| at.elapsed() < HOST_STATE_FRESH))
+    }) && self.party_follows_host();
     if relays {
       self.dispatch(IoEvent::PartyPlaybackCommand(action));
     }
@@ -270,22 +516,9 @@ impl App {
     self.party_seek.transit_ms(now_ms, sent_ms)
   }
 
-  /// The song the guest's player reports as playing, canonical: Soloist's own report first,
-  /// then librespot's, then the polled item (which can stay on the old song for seconds).
-  pub(crate) fn party_current_uri(&self) -> Option<String> {
-    self
-      .soloist_reported_uri()
-      .or_else(|| crate::infra::media_metadata::current_playback_snapshot(self)?.item_uri)
-      .and_then(|uri| crate::infra::network::ids::playable_id(&uri).map(|id| id.uri()))
-  }
-
-  /// What a guest does about the host's track `host_uri` ([`follow_track`]).
-  pub(crate) fn party_follow_track(
-    &mut self,
-    host_uri: &str,
-    current: Option<String>,
-  ) -> TrackFollow {
-    follow_track(&mut self.party_seek, Instant::now(), host_uri, current)
+  /// What a guest does about the host's song ([`follow_track`]); `current` is what plays here.
+  pub(crate) fn party_follow_track(&mut self, host: &PartyNow, current: &PartyNow) -> TrackFollow {
+    follow_track(&mut self.party_seek, Instant::now(), host, current)
   }
 
   /// An OS play (`Some(true)`), pause (`Some(false)`) or play/pause (`None`) key for a relaying guest.
@@ -335,6 +568,62 @@ const SEEK_SYNC_MAX: Duration = Duration::from_secs(1);
 /// The most a state's age is taken to be (ms); more is a clock that cannot be trusted.
 const MAX_TRANSIT_MS: i64 = 5000;
 
+/// The `party` object this version sends.
+const PARTY_VERSION: u8 = 1;
+/// The most characters of a title or a name that go out or are taken in.
+const MAX_TEXT: usize = 100;
+/// A place given to a start is too old to use after this long (a start parked for a player).
+const START_PLACE_VALID: Duration = Duration::from_secs(30);
+
+/// The same pick inside this time is the same start.
+const SAME_PICK: Duration = Duration::from_secs(2);
+/// How long a guest's pick takes to settle at the host, see [`App::party_pick_settles`].
+const PICK_SETTLE: Duration = Duration::from_secs(12);
+
+/// Text from or for other people: no control characters, at most [`MAX_TEXT`] characters.
+pub(crate) fn clean_text(text: &str) -> String {
+  text
+    .chars()
+    .filter(|c| !c.is_control())
+    .take(MAX_TEXT)
+    .collect::<String>()
+    .trim()
+    .to_string()
+}
+
+/// A playing song as the party compares it: the host's, or what plays here.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct PartyNow {
+  pub uri: Option<String>,
+  pub title: Option<String>,
+  pub duration_ms: Option<u64>,
+  pub position_ms: u64,
+  pub is_playing: bool,
+}
+
+/// How a party start begins, see [`App::party_start_for`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PartyStartAt {
+  pub position_ms: u32,
+  pub paused: bool,
+}
+
+struct PartyStart {
+  uris: Vec<String>,
+  position_ms: u64,
+  playing: bool,
+  at: Instant,
+}
+
+/// A guest's own queue and modes, put aside while it follows the host.
+struct Parked {
+  queue: Vec<TrackInfo>,
+  shuffle: bool,
+  repeat: RepeatState,
+  decoded_shuffle: bool,
+  decoded_repeat: RepeatMode,
+}
+
 /// What a party remembers about seeks. Why it exists: the host's state arrives every 2 s and
 /// repeats while a seek settles, and the player reports the new place late, so a guest that
 /// judged each state alone would seek again and again, or be pulled back by a state that was
@@ -350,6 +639,18 @@ pub(crate) struct PartyFollowState {
   host_note: Option<(Instant, Instant)>,
   /// The start a guest issued for the host's track ([`follow_track`]).
   start: Option<FollowStart>,
+  /// The host song this guest's player was last seen on, and since when it left it while the
+  /// host stayed.
+  on: Option<String>,
+  left_at: Option<Instant>,
+  /// The place the next start begins at ([`App::party_start`]).
+  begin: Option<PartyStart>,
+  /// The guest's own queue and modes while it follows.
+  parked: Option<Parked>,
+  /// The last guest's pick this host started, and when.
+  picked: Option<(String, Instant)>,
+  /// The version of the `party` object in the host's last state; 0 for an older host.
+  host_v: u8,
   /// The smallest `now - sent` seen: the clock skew plus the least latency.
   clock_floor_ms: Option<i64>,
 }
@@ -421,76 +722,137 @@ const SYNC_START_WINDOW: Duration = Duration::from_secs(6);
 /// A start that never took is tried this often for one host track, then left alone.
 const SYNC_START_ATTEMPTS: u8 = 3;
 
+/// A guest whose player ran on into another song waits this long for the host to follow before
+/// it is brought back: two players never end a song at the same moment.
+const RUN_ON_GRACE: Duration = Duration::from_secs(5);
+/// Two reports of one song's length differ by no more than this (ms); the same rule as the play
+/// counter's (`core/driver/play_count.rs`).
+const SAME_LENGTH_MS: u64 = 2000;
+
 /// A start a guest issued because the host plays `host_uri`.
 struct FollowStart {
   host_uri: String,
   at: Instant,
   /// What the player reported when it was issued: a different report later means it took.
   before: Option<String>,
+  /// The uri the player reports for the host's song: Spotify relinks a track to another one.
+  alias: Option<String>,
   attempts: u8,
 }
 
 /// What [`follow_track`] decided for one host state.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct TrackFollow {
-  /// The guest plays the host's song: its player reports that uri, or a song other than the one
-  /// before our start (the same song under another uri, since Spotify relinks tracks).
+  /// The guest plays the host's song, under the host's uri or another one of the same song.
   pub on_track: bool,
   /// The start has to be issued now.
   pub start: bool,
+  /// This player ran on before the host did: neither a start nor a pause, the host's next
+  /// state settles it.
+  pub hold: bool,
 }
 
-/// The decision behind [`App::party_follow_track`]. `current` is what the player reports (not the
-/// polled item alone), `before` in [`FollowStart`] what it reported at the start. Why: judging
-/// by the polled item restarted the song at 0 every 6-8 s whenever that item stayed another uri
-/// than the host's (a late poll, a relinked track): the guest was told "other track" each time
-/// the window ran out. Now a start counts as taken as soon as the player moved off what it
-/// played, until the host's uri changes; it is repeated only when it did not take.
+impl TrackFollow {
+  const ON: Self = Self {
+    on_track: true,
+    start: false,
+    hold: false,
+  };
+  const START: Self = Self {
+    on_track: false,
+    start: true,
+    hold: false,
+  };
+  const WAIT: Self = Self {
+    on_track: false,
+    start: false,
+    hold: false,
+  };
+  const HOLD: Self = Self {
+    on_track: false,
+    start: false,
+    hold: true,
+  };
+}
+
+/// Whether two songs have the same title and length; `None` when one of them does not say.
+fn same_by_name(host: &PartyNow, guest: &PartyNow) -> Option<bool> {
+  let (a, b) = (host.title.as_deref()?, guest.title.as_deref()?);
+  let (x, y) = (host.duration_ms?, guest.duration_ms?);
+  // The host cleaned its title for the message.
+  Some(a == clean_text(b) && x.abs_diff(y) <= SAME_LENGTH_MS)
+}
+
+/// The decision behind [`App::party_follow_track`]. Why it is not a plain comparison of uris:
+/// judging by the polled item restarted the song at 0 every 6-8 s whenever that item stayed
+/// another uri than the host's (a late poll, a relinked track). The song is the host's when
+/// the player reports the host's uri, the same title and length, or the uri it changed to when
+/// our start took (its `alias`). A player that then moves on to something else has run past the
+/// song's end: it is given [`RUN_ON_GRACE`], then started again.
 fn follow_track(
   state: &mut PartyFollowState,
   now: Instant,
-  host_uri: &str,
-  current: Option<String>,
+  host: &PartyNow,
+  guest: &PartyNow,
 ) -> TrackFollow {
-  if current.as_deref() == Some(host_uri) {
-    state.start = None;
-    return TrackFollow {
-      on_track: true,
-      start: false,
-    };
-  }
-  if let Some(start) = state.start.as_mut().filter(|s| s.host_uri == host_uri) {
-    if current.is_some() && current != start.before {
-      return TrackFollow {
-        on_track: true,
-        start: false,
-      };
+  let Some(host_uri) = host.uri.as_deref() else {
+    return TrackFollow::WAIT;
+  };
+  let current = guest.uri.as_deref();
+  // A start for another song is still on its way: what plays now is about to go.
+  let superseded = state.start.as_ref().is_some_and(|start| {
+    start.host_uri != host_uri
+      && start.alias.is_none()
+      && start.before.as_deref() == current
+      && now.saturating_duration_since(start.at) < SYNC_START_WINDOW
+  });
+  let mut took = false;
+  if !superseded {
+    let by_name = same_by_name(host, guest);
+    if let Some(start) = state.start.as_mut().filter(|s| s.host_uri == host_uri) {
+      if start.alias.is_none()
+        && current.is_some()
+        && current != start.before.as_deref()
+        && by_name != Some(false)
+      {
+        start.alias = current.map(str::to_owned);
+      }
+      took = current.is_some() && start.alias.as_deref() == current;
     }
-    if now.saturating_duration_since(start.at) < SYNC_START_WINDOW
-      || start.attempts >= SYNC_START_ATTEMPTS
-    {
-      return TrackFollow {
-        on_track: false,
-        start: false,
-      };
+    if current == Some(host_uri) || (current.is_some() && by_name == Some(true)) || took {
+      if !took {
+        state.start = None;
+      }
+      state.on = Some(host_uri.to_string());
+      state.left_at = None;
+      return TrackFollow::ON;
     }
-    start.attempts += 1;
-    start.at = now;
-    return TrackFollow {
-      on_track: false,
-      start: true,
-    };
+    if state.on.as_deref() == Some(host_uri) {
+      let left = *state.left_at.get_or_insert(now);
+      if now.saturating_duration_since(left) < RUN_ON_GRACE {
+        return TrackFollow::HOLD;
+      }
+    } else if let Some(start) = state.start.as_mut().filter(|s| s.host_uri == host_uri) {
+      if now.saturating_duration_since(start.at) < SYNC_START_WINDOW
+        || start.attempts >= SYNC_START_ATTEMPTS
+      {
+        return TrackFollow::WAIT;
+      }
+      start.attempts += 1;
+      start.at = now;
+      return TrackFollow::START;
+    }
   }
+  state.on = None;
+  state.left_at = None;
   state.start = Some(FollowStart {
     host_uri: host_uri.to_string(),
     at: now,
-    before: current,
+    before: guest.uri.clone(),
+    alias: None,
     attempts: 1,
   });
-  TrackFollow {
-    on_track: false,
-    start: true,
-  }
+  TrackFollow::START
 }
 
 #[cfg(test)]
@@ -1009,6 +1371,22 @@ mod tests {
 
   // ---- following a track ----
 
+  fn song(uri: &str) -> PartyNow {
+    PartyNow {
+      uri: Some(uri.to_string()),
+      is_playing: true,
+      ..PartyNow::default()
+    }
+  }
+
+  fn named(uri: &str, title: &str, duration_ms: u64) -> PartyNow {
+    PartyNow {
+      title: Some(title.to_string()),
+      duration_ms: Some(duration_ms),
+      ..song(uri)
+    }
+  }
+
   fn started(f: TrackFollow) -> bool {
     f.start
   }
@@ -1022,11 +1400,11 @@ mod tests {
     assert!(started(follow_track(
       &mut state,
       t0,
-      "new",
-      Some("old".into())
+      &song("new"),
+      &song("old")
     )));
     for t in [2.0, 4.0, 6.0, 8.0] {
-      let f = follow_track(&mut state, at(t0, t), "new", Some("old".into()));
+      let f = follow_track(&mut state, at(t0, t), &song("new"), &song("old"));
       assert!(!f.start || t >= 6.0, "no repeat inside the window");
       if f.start {
         // The window ran out and the player still plays the old song: a real retry.
@@ -1035,14 +1413,8 @@ mod tests {
     }
     // Once it reports the new song nothing starts again.
     for t in (10..60).step_by(2) {
-      let f = follow_track(&mut state, at(t0, f64::from(t)), "new", Some("new".into()));
-      assert_eq!(
-        f,
-        TrackFollow {
-          on_track: true,
-          start: false
-        }
-      );
+      let f = follow_track(&mut state, at(t0, f64::from(t)), &song("new"), &song("new"));
+      assert_eq!(f, TrackFollow::ON);
     }
   }
 
@@ -1053,25 +1425,18 @@ mod tests {
     assert!(started(follow_track(
       &mut state,
       t0,
-      "host",
-      Some("old".into())
+      &song("host"),
+      &song("old")
     )));
     // The player plays the song under another uri for a minute of states.
     for t in (2..62).step_by(2) {
       let f = follow_track(
         &mut state,
         at(t0, f64::from(t)),
-        "host",
-        Some("relinked".into()),
+        &song("host"),
+        &song("relinked"),
       );
-      assert_eq!(
-        f,
-        TrackFollow {
-          on_track: true,
-          start: false
-        },
-        "t={t}"
-      );
+      assert_eq!(f, TrackFollow::ON, "t={t}");
     }
   }
 
@@ -1081,7 +1446,14 @@ mod tests {
     let mut state = PartyFollowState::default();
     let mut starts = 0;
     for t in (0..40).step_by(2) {
-      if follow_track(&mut state, at(t0, f64::from(t)), "host", Some("old".into())).start {
+      if follow_track(
+        &mut state,
+        at(t0, f64::from(t)),
+        &song("host"),
+        &song("old"),
+      )
+      .start
+      {
         starts += 1;
       }
     }
@@ -1090,8 +1462,173 @@ mod tests {
     assert!(started(follow_track(
       &mut state,
       at(t0, 41.0),
-      "next",
-      None
+      &song("next"),
+      &PartyNow::default()
     )));
+  }
+
+  #[test]
+  fn a_player_that_runs_on_past_the_song_is_held_then_brought_back() {
+    let t0 = Instant::now();
+    let mut state = PartyFollowState::default();
+    follow_track(&mut state, t0, &song("host"), &song("old"));
+    // The start took under another uri; then the player went on to the next song.
+    assert_eq!(
+      follow_track(&mut state, at(t0, 2.0), &song("host"), &song("relinked")),
+      TrackFollow::ON
+    );
+    assert_eq!(
+      follow_track(&mut state, at(t0, 4.0), &song("host"), &song("other")),
+      TrackFollow::HOLD
+    );
+    // The usual end: the host arrives there too.
+    assert_eq!(
+      follow_track(&mut state, at(t0, 5.0), &song("other"), &song("other")),
+      TrackFollow::ON
+    );
+    // Not the usual end: the host stays.
+    assert_eq!(
+      follow_track(&mut state, at(t0, 7.0), &song("other"), &song("else")),
+      TrackFollow::HOLD
+    );
+    assert_eq!(
+      follow_track(&mut state, at(t0, 13.0), &song("other"), &song("else")),
+      TrackFollow::START
+    );
+  }
+
+  #[test]
+  fn another_song_after_a_start_is_not_taken_for_the_hosts() {
+    let t0 = Instant::now();
+    let mut state = PartyFollowState::default();
+    let host = named("host", "Song", 200_000);
+    follow_track(&mut state, t0, &host, &named("old", "Old", 180_000));
+    // The start was lost and the old song ended: the next one of the old list is no alias.
+    let after = named("old2", "Old two", 190_000);
+    assert_eq!(
+      follow_track(&mut state, at(t0, 2.0), &host, &after),
+      TrackFollow::WAIT
+    );
+    assert_eq!(
+      follow_track(&mut state, at(t0, 6.0), &host, &after),
+      TrackFollow::START
+    );
+    // The same title and length is the same song, whoever started it.
+    assert_eq!(
+      follow_track(&mut state, at(t0, 7.0), &host, &named("x", "Song", 201_500)),
+      TrackFollow::ON
+    );
+  }
+
+  #[test]
+  fn a_host_that_goes_there_and_back_is_followed_past_the_start_still_on_its_way() {
+    let t0 = Instant::now();
+    let mut state = PartyFollowState::default();
+    assert_eq!(
+      follow_track(&mut state, t0, &song("a"), &song("a")),
+      TrackFollow::ON
+    );
+    assert!(started(follow_track(
+      &mut state,
+      at(t0, 1.0),
+      &song("b"),
+      &song("a")
+    )));
+    // Back to "a" while this player still reports "a": the start of "b" would land after it.
+    assert!(started(follow_track(
+      &mut state,
+      at(t0, 1.5),
+      &song("a"),
+      &song("a")
+    )));
+    assert_eq!(
+      follow_track(&mut state, at(t0, 3.5), &song("a"), &song("a")),
+      TrackFollow::ON
+    );
+  }
+
+  #[test]
+  fn a_repeated_pick_starts_once_and_the_hosts_queue_does_not_correct_it() {
+    let (mut host, rx) = app_in_party(PartyRole::Host, ControlMode::SharedControl);
+    host.enable_queue_delegation();
+    host.native_queue = vec![crate::core::test_helpers::queued_track(
+      "spotify:track:q",
+      "Q",
+    )];
+    host.party_host_pick("spotify:track:a".into());
+    host.party_host_pick("spotify:track:a".into());
+    assert_eq!(starts(&rx), 1);
+    // The poll goes to the new song, back to the old one and there again.
+    for uri in ["spotify:track:a", "spotify:track:old", "spotify:track:a"] {
+      host.queue_track_started(uri, true);
+    }
+    assert_eq!(starts(&rx), 0);
+    assert_eq!(host.native_queue.len(), 1);
+  }
+
+  #[test]
+  fn text_for_the_party_has_no_control_characters_and_an_end() {
+    assert_eq!(clean_text(" a\u{7}b\n "), "ab");
+    assert_eq!(clean_text(&"x".repeat(500)).len(), MAX_TEXT);
+  }
+
+  #[test]
+  fn a_guests_own_queue_and_modes_come_back_when_the_party_ends() {
+    let (mut app, rx) = app_in_party(PartyRole::Guest, ControlMode::HostOnly);
+    let mut context = track_context();
+    context.shuffle_state = true;
+    context.repeat_state = RepeatState::Context;
+    app.current_playback_context = Some(context);
+    app.native_queue = vec![crate::core::test_helpers::queued_track(
+      "spotify:track:q",
+      "Q",
+    )];
+
+    app.party_park();
+    app.party_park();
+    assert!(app.native_queue.is_empty());
+    let events: Vec<IoEvent> = rx.try_iter().collect();
+    assert!(matches!(
+      events.as_slice(),
+      [IoEvent::Shuffle(false), IoEvent::Repeat(RepeatState::Off)]
+    ));
+
+    // What goes to disk meanwhile is the user's own.
+    let saved = app.current_persisted_session().unwrap();
+    assert_eq!(saved.queue.len(), 1);
+    app.pending_state_save_patch = PersistedRuntimeState::default();
+    app.schedule_state_save(PersistedRuntimeState::shuffle_enabled(false));
+    assert!(app.pending_state_save_patch.is_empty());
+
+    app.set_party_session(None);
+    assert_eq!(app.native_queue.len(), 1);
+    assert!(app.runtime_state.shuffle_enabled);
+    let events: Vec<IoEvent> = rx.try_iter().collect();
+    assert!(matches!(
+      events.as_slice(),
+      [
+        IoEvent::Shuffle(true),
+        IoEvent::Repeat(RepeatState::Context)
+      ]
+    ));
+  }
+
+  #[test]
+  fn a_party_start_begins_at_the_hosts_place_and_no_other_start_does() {
+    let (mut app, _rx) = app_in_party(PartyRole::Guest, ControlMode::HostOnly);
+    let uris = vec!["spotify:track:a".to_string()];
+    app.party_start(uris.clone(), 61_000, true);
+    let start = app.party_start_for(&uris).unwrap();
+    assert!(start.position_ms >= 61_000 && start.position_ms < 63_000);
+    assert!(!start.paused);
+    assert_eq!(app.party_start_for(&["spotify:track:b".to_string()]), None);
+    app.party_start(uris.clone(), 5_000, false);
+    assert_eq!(
+      app.party_start_for(&uris),
+      Some(PartyStartAt {
+        position_ms: 5_000,
+        paused: true
+      })
+    );
   }
 }

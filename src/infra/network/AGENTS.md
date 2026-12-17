@@ -102,18 +102,15 @@ worth knowing before adding an event:
 dispatch `StartParty` / `JoinParty` / `SetPartyControlMode` / `LeaveParty`;
 `SyncPlayback` is fired by `App::on_tick` every 2s while hosting, not by a handler.
 
-A guest follows the host's `SyncState` (every 2 s) with `start_playback_uris`. Which song plays
-is judged by the player's own report first (`App::party_current_uri`: Soloist, librespot, then the
-polled item), through `core/app/party.rs:follow_track`: a start is issued once per host track, counts
-as taken as soon as the player reports a song other than the one before it (so a relinked uri, or a
-poll that lags, never restarts the song at 0), and is repeated only if it did not take, after 6 s,
-at most 3 times. Once it took, the drift correction below puts the guest at the host's place. A guest's own pick (`Action::PlayUris`,
-`PlayUrisInContext`, `PlayTrackInContext`) in Everyone controls with a fresh host state is sent
-as `PlaybackAction::PlayTrack` (`App::relay_party_play_track`) and the host plays it; in Host
-controls it is refused with a status (`App::party_guest_pick`). Why: a local start would be
-overwritten by the next sync state. Soloist drops a play with an empty context uri, so a
-uris-only play gets its first track as context uri (`infra/spotify/player.rs:play_command`).
-Debug logs are prefixed `[party]` (`RUST_LOG=spotatui=debug`-style filter).
+A guest follows the host's `SyncState` through `core/app/party.rs:follow_track` (which song is the
+host's, one start, 3 tries) and starts at the host's place (`App::party_start`, picked up by
+`start_playback` through `party_start_for`). Its own queue, shuffle and repeat are parked meanwhile
+and never saved over (`party_park`). What newer versions send beyond the old fields is the optional
+`party` object (`sync.rs:PartyInfo`), parsed leniently; a uri an older version must ignore must fail
+`ids::playable_id` (an empty string passes it, so an idle host sends `NO_SONG`). Everything in it
+comes from other people: bound it. The whole design with its reasons:
+`superdoc/features/pages/party-sync.md`. The room is tested over a loopback relay in
+`party_tests.rs`; never connect a test to the real one. Debug logs are prefixed `[party]`.
 
 Seeking (`core/app/party.rs`, `core/app/seek.rs`): a guest's drift (> 3 s) is corrected by
 `follow_seek` through `App::party_seek_player`, which records the seek like a user's (progress,

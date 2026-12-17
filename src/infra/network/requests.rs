@@ -277,6 +277,16 @@ impl std::fmt::Display for SpotifyApiError {
 
 impl std::error::Error for SpotifyApiError {}
 
+/// The text for a player command Spotify does not know the player of; the raw answer stays in
+/// the log.
+pub(super) fn player_unreachable_text(
+  error: &anyhow::Error,
+  strings: &crate::core::i18n::Strings,
+) -> Option<String> {
+  super::playback::is_unknown_player_error(error)
+    .then(|| strings.status.infra.player_unreachable.to_string())
+}
+
 /// Render known application errors without changing their diagnostic text or classification.
 pub(super) fn error_text(error: &anyhow::Error, language: crate::core::i18n::Language) -> String {
   if language == crate::core::i18n::Language::En {

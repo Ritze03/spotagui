@@ -34,9 +34,22 @@ const QUEUE_LENGTH: usize = 20;
 
 pub struct Observer {
   cluster: Mutex<Cluster>,
+  /// When this session last registered itself; only for the log of a refused command.
+  registered: Mutex<Instant>,
 }
 
 impl Observer {
+  /// Registers this session again: Spotify did not know one side of a command.
+  async fn register_again(&self, session: &Session) {
+    match register(session).await {
+      Ok(cluster) => {
+        *self.cluster.lock().unwrap_or_else(|e| e.into_inner()) = cluster;
+        *self.registered.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+      }
+      Err(e) => log::warn!("connect-state observer failed to register again: {e:#}"),
+    }
+  }
+
   pub async fn start(session: &Session) -> anyhow::Result<Arc<Self>> {
     lan::start();
     let mut connection_ids =
@@ -63,18 +76,23 @@ impl Observer {
     session.set_connection_id(&connection_id);
     let observer = Arc::new(Self {
       cluster: Mutex::new(register(session).await?),
+      registered: Mutex::new(Instant::now()),
     });
 
     let weak = Arc::downgrade(&observer);
     let session = session.clone();
     tokio::spawn(async move {
       loop {
+        let mut registered = false;
         let cluster = tokio::select! {
           id = connection_ids.next() => match id {
             Some(Ok(id)) => {
               session.set_connection_id(&id);
               match register(&session).await {
-                Ok(cluster) => Some(cluster),
+                Ok(cluster) => {
+                  registered = true;
+                  Some(cluster)
+                }
                 Err(e) => {
                   log::warn!("connect-state observer failed to register again: {e:#}");
                   None
@@ -93,6 +111,12 @@ impl Observer {
         let Some(observer) = weak.upgrade() else {
           break;
         };
+        if registered {
+          *observer
+            .registered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        }
         if let Some(cluster) = cluster {
           *observer.cluster.lock().unwrap_or_else(|e| e.into_inner()) = cluster;
         }
@@ -513,12 +537,34 @@ async fn command(
 ) -> anyhow::Result<Value> {
   let observer = observer(session).await?;
   let to = target(&observer.cluster(), query)?;
-  session
+  let endpoint = command["endpoint"].as_str().unwrap_or_default().to_string();
+  let sent = session
     .session()
     .spclient()
     .send_player_command(&to, command)
-    .await
-    .map_err(command_error)?;
+    .await;
+  if let Err(error) = sent {
+    if error.kind == librespot_core::error::ErrorKind::NotFound {
+      // Which side is unknown decides the cause: the target gone from the cluster is the player,
+      // this session gone from it is our own registration.
+      let cluster = observer.cluster();
+      let own = session.session().device_id().to_string();
+      log::warn!(
+        "player command {endpoint} got 404: target known={} target active={} own device known={} registered {} s ago",
+        cluster.device.contains_key(&to),
+        cluster.active_device_id == to,
+        cluster.device.contains_key(&own),
+        observer
+          .registered
+          .lock()
+          .unwrap_or_else(|e| e.into_inner())
+          .elapsed()
+          .as_secs()
+      );
+      observer.register_again(session.session()).await;
+    }
+    return Err(command_error(error));
+  }
   if query_value(query, "device_id").is_some() {
     observer.assume_active(&to, None);
   }
@@ -589,16 +635,30 @@ fn play_command(body: Option<&Value>) -> Option<Value> {
       skip_to["track_uri"] = json!(uri);
     }
   }
-  Some(json!({
+  let options_override = if body["plain_order"] == true {
+    json!({ "shuffling_context": false, "repeating_context": false, "repeating_track": false })
+  } else {
+    json!({})
+  };
+  let mut play = json!({
     "endpoint": "play",
     "context": context,
     "play_origin": { "feature_identifier": "spotatui", "feature_version": env!("CARGO_PKG_VERSION") },
     "options": {
       "license": "premium",
       "skip_to": skip_to,
-      "player_options_override": {},
+      "player_options_override": options_override,
     },
-  }))
+  });
+  // A start at a place, or a paused one (a party guest joining the host's song). UNVERIFIED
+  // against a real Soloist: a player that ignores them starts at 0 and is corrected by a seek.
+  if let Some(position) = body["position_ms"].as_u64() {
+    play["options"]["seek_to"] = json!(position);
+  }
+  if let Some(paused) = body["paused"].as_bool() {
+    play["options"]["initially_paused"] = json!(paused);
+  }
+  Some(play)
 }
 
 pub async fn play(
@@ -1316,6 +1376,30 @@ mod tests {
   }
 
   #[test]
+  fn a_party_start_carries_the_place_the_pause_and_the_plain_order() {
+    let command = play_command(Some(&json!({
+      "uris": ["spotify:track:a", "spotify:track:b"],
+      "position_ms": 61_000,
+      "paused": true,
+      "plain_order": true,
+    })))
+    .unwrap();
+    let options = &command["options"];
+    assert_eq!(options["seek_to"], 61_000);
+    assert_eq!(options["initially_paused"], true);
+    assert_eq!(
+      options["player_options_override"]["shuffling_context"],
+      false
+    );
+    assert_eq!(options["player_options_override"]["repeating_track"], false);
+    // Every other start keeps its shape.
+    let plain = play_command(Some(&json!({ "uris": ["spotify:track:a"] }))).unwrap();
+    assert!(plain["options"].get("seek_to").is_none());
+    assert!(plain["options"].get("initially_paused").is_none());
+    assert_eq!(plain["options"]["player_options_override"], json!({}));
+  }
+
+  #[test]
   fn with_nothing_active_a_transfer_starts_from_its_target() {
     let mut cluster = Cluster::new();
     assert_eq!(transfer_source(&cluster, "phone"), "phone");
@@ -1327,6 +1411,7 @@ mod tests {
   fn an_assumed_device_is_active_before_the_dealer_says_so() {
     let observer = Observer {
       cluster: Mutex::new(Cluster::new()),
+      registered: Mutex::new(Instant::now()),
     };
     observer.assume_active("phone", Some(false));
     let cluster = observer.cluster();

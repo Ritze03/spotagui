@@ -195,6 +195,13 @@ impl App {
   pub fn current_persisted_session(
     &self,
   ) -> Option<crate::core::persisted_playback::PersistedSession> {
+    // A guest's player and queue are the party's: what is saved is the queue it put aside.
+    if let Some(own) = self.party_parked_queue() {
+      return (!own.is_empty()).then(|| crate::core::persisted_playback::PersistedSession {
+        playback: None,
+        queue: own.to_vec(),
+      });
+    }
     let playback = self.current_persisted_playback();
     let queue_now_track = self.queue_now_track();
     if playback.is_none() && self.native_queue.is_empty() && queue_now_track.is_none() {
@@ -214,6 +221,9 @@ impl App {
   /// logic, no snapshot allocation. Lets the tick loop skip building the
   /// snapshot (which clones the whole native queue) unless a save is due.
   pub fn has_persistable_session(&self) -> bool {
+    if let Some(own) = self.party_parked_queue() {
+      return !own.is_empty();
+    }
     self.has_persistable_playback()
       || !self.native_queue.is_empty()
       || self.queue_now_track().is_some()
@@ -256,7 +266,11 @@ impl App {
   /// instead of `save_runtime_state()` so a held key doesn't pay
   /// disk + YAML work on every auto-repeat; the save lands once, shortly
   /// after the last change.
-  pub fn schedule_state_save(&mut self, patch: PersistedRuntimeState) {
+  pub fn schedule_state_save(&mut self, mut patch: PersistedRuntimeState) {
+    // The party turned a guest's shuffle off; its own comes back when the party ends.
+    if self.party_parked_queue().is_some() {
+      patch.shuffle_enabled = None;
+    }
     if patch.is_empty() {
       return;
     }

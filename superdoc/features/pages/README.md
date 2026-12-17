@@ -20,6 +20,7 @@ The pages of spotagui's content area (`src/egui_ui/pages/`, plus the context men
 - [Lyrics](lyrics.md) — synced lyrics, timing, layout, backdrop, the sync menu (`lyrics/`).
 - [Visualizer](visualizer.md) — bars and glow, the audio feed, probe flag (`visualizer/`, `viz.rs`).
 - [Party](party.md) — listening party start, join and room (`party.rs`).
+- [Party sync](party-sync.md) — how a host and its guests stay on the same song (`core/app/party.rs`, the messages, the fallbacks).
 - [Fullscreen](fullscreen.md) — the ambient now-playing view, its clock and idle rules (`fullscreen.rs`).
 
 ## Shared rules of the content area

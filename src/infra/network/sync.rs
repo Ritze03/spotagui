@@ -51,6 +51,35 @@ pub enum PlaybackAction {
   },
 }
 
+/// The song of a host that plays nothing a guest can follow. Why not an empty string: an older
+/// guest takes that for a track id and starts it; this is no id in any version.
+pub const NO_SONG: &str = "-";
+
+/// What newer versions add to [`SyncMessage::SyncState`] (the host's side) and
+/// [`SyncMessage::PlaybackCommand`] (a guest's side): one optional object, so a version that does
+/// not know it ignores it and one that does treats a broken one as absent. It comes from other
+/// people: every reader bounds it (`core/party_plan.rs`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PartyInfo {
+  /// The sender speaks this object (1).
+  pub v: u8,
+  /// The playing song's title and length: how a guest knows the same song under another uri.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub title: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub dur: Option<u64>,
+}
+
+/// The `party` object, or `None` when it is missing or not what this version expects: a message
+/// must never be lost because of it.
+fn lenient_party<'de, D: serde::Deserializer<'de>>(
+  deserializer: D,
+) -> Result<Option<Box<PartyInfo>>, D::Error> {
+  let value = serde_json::Value::deserialize(deserializer)?;
+  Ok(serde_json::from_value(value).ok())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SyncMessage {
@@ -71,14 +100,31 @@ pub enum SyncMessage {
     name: String,
   },
   SyncState {
+    /// [`NO_SONG`] when the host plays nothing a guest can follow.
     track_uri: String,
     position_ms: u64,
     is_playing: bool,
     timestamp: u64,
+    #[serde(
+      default,
+      deserialize_with = "lenient_party",
+      skip_serializing_if = "Option::is_none"
+    )]
+    party: Option<Box<PartyInfo>>,
+    /// When the socket read it, set by [`start_party_reader`]: the pump may only get to it
+    /// seconds later, and that wait is not the network's.
+    #[serde(skip)]
+    received: Option<std::time::Instant>,
   },
   PlaybackCommand {
     action: PlaybackAction,
     from: Option<String>,
+    #[serde(
+      default,
+      deserialize_with = "lenient_party",
+      skip_serializing_if = "Option::is_none"
+    )]
+    party: Option<Box<PartyInfo>>,
   },
   SetControlMode {
     control_mode: String,
@@ -193,7 +239,10 @@ pub async fn start_party_reader(
   while let Some(result) = read.next().await {
     match result {
       Ok(Message::Text(text)) => {
-        if let Some(msg) = parse_sync_message(&text) {
+        if let Some(mut msg) = parse_sync_message(&text) {
+          if let SyncMessage::SyncState { received, .. } = &mut msg {
+            *received = Some(std::time::Instant::now());
+          }
           if incoming_tx.send(msg).is_err() {
             break;
           }
@@ -227,6 +276,42 @@ mod tests {
     assert!(matches!(
       msg,
       Some(SyncMessage::JoinedRoom { control_mode: Some(mode), .. }) if mode == "shared_control"
+    ));
+  }
+
+  #[test]
+  fn a_state_from_an_older_host_parses_without_the_party_object() {
+    let msg = parse_sync_message(
+      r#"{"type":"sync_state","track_uri":"spotify:track:x","position_ms":5,"is_playing":true,"timestamp":9}"#,
+    );
+    assert!(matches!(
+      msg,
+      Some(SyncMessage::SyncState {
+        party: None,
+        position_ms: 5,
+        ..
+      })
+    ));
+  }
+
+  #[test]
+  fn a_broken_party_object_does_not_lose_the_message() {
+    for party in [r#""x""#, "null", r#"{"v":"one"}"#, r#"{"dur":-3}"#] {
+      let msg = parse_sync_message(&format!(
+        r#"{{"type":"sync_state","track_uri":"u","position_ms":0,"is_playing":true,"timestamp":0,"party":{party}}}"#,
+      ));
+      assert!(
+        matches!(msg, Some(SyncMessage::SyncState { party: None, .. })),
+        "{party}"
+      );
+    }
+    // Fields this version does not know are skipped, the known ones are kept.
+    let msg = parse_sync_message(
+      r#"{"type":"playback_command","action":"pause","from":"A","party":{"v":7,"later":{"x":1}}}"#,
+    );
+    assert!(matches!(
+      msg,
+      Some(SyncMessage::PlaybackCommand { party: Some(party), .. }) if party.v == 7
     ));
   }
 

@@ -171,6 +171,35 @@ fn with_context_uri(body: &mut Value, context_uri: &str, sort: Option<&str>) {
   }
 }
 
+/// How a party start begins: at the host's place, paused when the host is, shuffle and repeat
+/// off ([`crate::infra::spotify::player`] puts them into the play command's options).
+fn with_party_start(body: &mut Value, start: crate::core::app::PartyStartAt) {
+  body["position_ms"] = json!(start.position_ms);
+  body["paused"] = json!(start.paused);
+  body["plain_order"] = json!(true);
+}
+
+/// The party twin of [`native_load_request`].
+#[cfg(feature = "streaming")]
+fn native_party_load_request(
+  uris: &[String],
+  start: crate::core::app::PartyStartAt,
+) -> LoadRequest {
+  LoadRequest::from_tracks(
+    uris.to_vec(),
+    LoadRequestOptions {
+      start_playing: !start.paused,
+      seek_to: start.position_ms,
+      context_options: Some(LoadContextOptions::Options(LoadOptions {
+        shuffle: false,
+        repeat: false,
+        repeat_track: false,
+      })),
+      playing_track: Some(PlayingTrack::Index(0)),
+    },
+  )
+}
+
 fn playable_item_id(item: &PlayableItem) -> Option<String> {
   match item {
     PlayableItem::Track(track) => track.id.as_ref().map(|id| id.id().to_string()),
@@ -517,6 +546,26 @@ fn force_previous_needs_restart_skip(position_ms: Option<u64>) -> bool {
   position_ms.is_none_or(|position| position >= SOLOIST_RESTART_MS)
 }
 
+/// Spotify answered 404 for the player command itself: it does not know the device the command
+/// goes to, or the one it comes from. Not the Web API's "no active device", which has its own
+/// handling.
+pub(super) fn is_unknown_player_error(e: &anyhow::Error) -> bool {
+  !is_no_active_device_error(e)
+    && e
+      .downcast_ref::<super::requests::SpotifyApiError>()
+      .is_some_and(|api| {
+        api.status == reqwest::StatusCode::NOT_FOUND
+          && api.body.contains("Requested entity was not found")
+          && api
+            .endpoint
+            .as_deref()
+            .is_some_and(|endpoint| endpoint.contains("me/player"))
+      })
+}
+
+/// How long the player gets to announce itself again before the one resend.
+const PLAYER_ANNOUNCE: Duration = Duration::from_millis(700);
+
 /// The Soloist link, when a Spotify command goes to Soloist over its WebSocket.
 #[cfg(feature = "soloist")]
 async fn soloist_target(network: &Network) -> Option<Arc<crate::infra::soloist::SoloistLink>> {
@@ -559,6 +608,27 @@ async fn player_command_with_saved_device_retry(
     network.app.lock().await.poll_playback_soon();
     return result;
   };
+  // Why: a play can meet a device Spotify just forgot (seen with Soloist in a party). The
+  // command layer has registered this session again by now; Soloist is asked to announce itself
+  // too, then the command goes out once more. Never a second time.
+  if is_unknown_player_error(&e) {
+    #[cfg(feature = "soloist")]
+    if let Some(link) = network.app.lock().await.soloist_link() {
+      link.send(crate::infra::soloist::protocol::Command::Activate);
+    }
+    tokio::time::sleep(PLAYER_ANNOUNCE).await;
+    let retried = network
+      .spotify_api_request_json(method, path, query, body)
+      .await;
+    log::info!(
+      "{path}: sent again after Spotify did not know the player: {}",
+      retried
+        .as_ref()
+        .map_or_else(|e| e.to_string(), |_| "taken".to_string())
+    );
+    network.app.lock().await.poll_playback_soon();
+    return retried;
+  }
 
   let saved_device_id = network.app.lock().await.saved_spotify_device_id();
   let Some(device_id) = saved_device_retry(
@@ -1626,6 +1696,14 @@ impl PlaybackNetwork for Network {
       }
       _ => None,
     };
+    // A guest's start of the host's song: at the host's place, in plain order.
+    let party_start = match (&context_id, &uris) {
+      (None, Some(track_uris)) => {
+        let shown: Vec<String> = track_uris.iter().map(|uri| uri.uri()).collect();
+        self.app.lock().await.party_start_for(&shown)
+      }
+      _ => None,
+    };
     let (uris, offset) = if context_id.is_none() {
       match uris {
         Some(track_uris) => {
@@ -1645,6 +1723,7 @@ impl PlaybackNetwork for Network {
         .as_ref()
         .map(|ctx| ctx.shuffle_state)
         .unwrap_or(app.runtime_state.shuffle_enabled)
+        && party_start.is_none()
     };
 
     // Any explicit new playback target invalidates the app-owned shuffle
@@ -1738,6 +1817,7 @@ impl PlaybackNetwork for Network {
           let repeat = app
             .current_playback_context
             .as_ref()
+            .filter(|_| party_start.is_none())
             .map_or(RepeatState::Off, |ctx| ctx.repeat_state);
           app.record_native_playback_request(
             context_id.as_ref().map(|context| context.uri()),
@@ -1872,7 +1952,11 @@ impl PlaybackNetwork for Network {
         }
       }
 
-      let Some(request) = native_load_request(context_id, uris.clone(), offset) else {
+      let request = match (party_start, &parked_uris) {
+        (Some(start), Some(list)) => Some(native_party_load_request(list, start)),
+        _ => native_load_request(context_id, uris.clone(), offset),
+      };
+      let Some(request) = request else {
         return;
       };
 
@@ -1886,7 +1970,7 @@ impl PlaybackNetwork for Network {
           app.park_start_playback(parked_context, parked_uris, offset);
           app.native_load_watchdog = Some(Instant::now());
           if let Some(ctx) = &mut app.current_playback_context {
-            ctx.is_playing = true;
+            ctx.is_playing = !party_start.is_some_and(|start| start.paused);
             ctx.shuffle_state = desired_shuffle_state;
           }
           app.runtime_state.shuffle_enabled = desired_shuffle_state;
@@ -1929,6 +2013,9 @@ impl PlaybackNetwork for Network {
     let mut body = api_playback_body(context_id.as_ref(), uris.as_deref(), offset);
     if let (Some(body), Some((context, sort))) = (body.as_mut(), ordered_context) {
       with_context_uri(body, &context, sort.as_deref());
+    }
+    if let (Some(body), Some(start)) = (body.as_mut(), party_start) {
+      with_party_start(body, start);
     }
     // WS `play` takes no offset, so Soloist starts go over connect-state, aimed at its id.
     #[cfg(feature = "soloist")]
@@ -1974,7 +2061,7 @@ impl PlaybackNetwork for Network {
 
         let mut app = self.app.lock().await;
         if let Some(ctx) = &mut app.current_playback_context {
-          ctx.is_playing = true;
+          ctx.is_playing = !party_start.is_some_and(|start| start.paused);
           if shuffle_applied {
             ctx.shuffle_state = desired_shuffle_state;
           }
@@ -3260,6 +3347,36 @@ mod tests {
   /// active device" at runtime while all of those tests still passed. This one
   /// renders a real error value through the real `Display` — endpoint and all
   /// — and re-asks the classifiers.
+  #[test]
+  fn a_player_spotify_does_not_know_is_told_in_plain_words() {
+    use super::super::requests::{player_unreachable_text, SpotifyApiError};
+    let answer = |endpoint: &str, body: &str| -> anyhow::Error {
+      SpotifyApiError {
+        status: reqwest::StatusCode::NOT_FOUND,
+        body: body.to_string(),
+        localized_body: None,
+        detail: None,
+        endpoint: Some(endpoint.to_string()),
+      }
+      .into()
+    };
+    let body = "Requested entity was not found { Response status code: 404 Not Found }";
+    let play = answer("PUT /v1/me/player/play?device_id=x", body);
+    let strings = crate::core::i18n::Language::En.strings();
+    let text = player_unreachable_text(&play, strings).unwrap();
+    assert!(!text.contains("/v1/") && !text.contains("404"), "{text}");
+    // No active device keeps its own handling, and a missing playlist is no player.
+    let idle = answer(
+      "PUT /v1/me/player/play",
+      r#"{"error":{"status":404,"message":"Player command failed: No active device found","reason":"NO_ACTIVE_DEVICE"}}"#,
+    );
+    assert!(!is_unknown_player_error(&idle));
+    assert!(!is_unknown_player_error(&answer(
+      "GET /v1/playlists/x",
+      body
+    )));
+  }
+
   #[test]
   fn the_real_error_text_still_reads_as_no_active_device() {
     let error: anyhow::Error = crate::infra::network::requests::SpotifyApiError {

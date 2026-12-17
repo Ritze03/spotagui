@@ -1815,42 +1815,22 @@ impl Network {
   async fn sync_playback(&mut self) {
     let sync_state = {
       let app = self.app.lock().await;
-      let session = match app.party_session() {
-        Some(s) if s.role == sync::PartyRole::Host => s,
-        _ => return,
-      };
-      let _ = session;
-      // Publish only what a guest can follow: the same owner rule as the
-      // command relay, and a Spotify URI (a native `spotify:local:` track has none).
-      let followable = if app.party_yields_to_local_playback() {
-        None
-      } else {
-        crate::infra::media_metadata::current_playback_snapshot(&app).and_then(|snapshot| {
-          let track_uri = snapshot
-            .item_uri
-            .and_then(|uri| ids::playable_id(&uri).map(|id| id.uri()))?;
-          Some(sync::SyncMessage::SyncState {
-            track_uri,
-            position_ms: snapshot.progress_ms as u64,
-            is_playing: snapshot.is_playing,
-            timestamp: sync::now_ms(),
-          })
-        })
-      };
-      // The relay closes a room after 5 minutes without a message, so a host
-      // playing nothing a guest can follow still keeps the room open.
-      let message = followable.unwrap_or(sync::SyncMessage::Heartbeat);
-      log::debug!(
-        "[party] host sends {}: yields_to_local={}",
-        if matches!(message, sync::SyncMessage::Heartbeat) {
-          "heartbeat"
-        } else {
-          "state"
-        },
-        app.party_yields_to_local_playback()
-      );
-      message
+      if !matches!(app.party_session(), Some(s) if s.role == sync::PartyRole::Host) {
+        return;
+      }
+      app.party_host_state()
     };
+    if let sync::SyncMessage::SyncState {
+      track_uri,
+      position_ms,
+      is_playing,
+      ..
+    } = &sync_state
+    {
+      log::debug!(
+        "[party] host sends song={track_uri:?} position={position_ms} playing={is_playing}"
+      );
+    }
 
     if let Some(conn) = &mut self.party_connection {
       if let Err(e) = conn.send(&sync_state).await {
@@ -1878,7 +1858,11 @@ impl Network {
 
   async fn party_playback_command(&mut self, action: sync::PlaybackAction) {
     log::debug!("[party] guest sends command {action:?}");
-    let msg = sync::SyncMessage::PlaybackCommand { action, from: None };
+    let msg = sync::SyncMessage::PlaybackCommand {
+      action,
+      from: None,
+      party: None,
+    };
     if let Some(conn) = &mut self.party_connection {
       if let Err(e) = conn.send(&msg).await {
         log::error!("Failed to send playback command: {}", e);
@@ -1977,6 +1961,7 @@ impl Network {
         }
         sync::SyncMessage::RoomClosed => {
           self.party_connection = None;
+          self.party_incoming_rx = None;
           let mut app = self.app.lock().await;
           app.set_party_status(sync::PartyStatus::Disconnected);
           app.set_party_session(None);
@@ -2000,82 +1985,89 @@ impl Network {
         _ => {}
       }
     }
-    if let Some(sync::SyncMessage::SyncState {
+    if let Some(state) = latest_state {
+      self.handle_incoming_sync_state(state).await;
+    }
+  }
+
+  async fn handle_incoming_sync_state(&mut self, state: sync::SyncMessage) {
+    let sync::SyncMessage::SyncState {
       track_uri,
       position_ms,
       is_playing,
       timestamp,
-    }) = latest_state
-    {
-      self
-        .handle_incoming_sync_state(track_uri, position_ms, is_playing, timestamp)
-        .await;
+      party,
+      received,
+    } = state
+    else {
+      return;
+    };
+    let mut app = self.app.lock().await;
+    if !matches!(app.party_session(), Some(s) if s.role == sync::PartyRole::Guest) {
+      return;
     }
-  }
-
-  async fn handle_incoming_sync_state(
-    &mut self,
-    track_uri: String,
-    position_ms: u64,
-    is_playing: bool,
-    timestamp: u64,
-  ) {
+    let party = party.map(|party| *party).unwrap_or_default();
+    app.party_note_host_version(party.v);
+    if !app.party_follows_host() {
+      log::debug!("[party] guest sync ignored: another player owns the sound here");
+      return;
+    }
+    // A host that plays nothing to follow: it is there, and that is all.
+    if track_uri == sync::NO_SONG {
+      app.note_host_state();
+      return;
+    }
     // The canonical URI: a bare id would compare unequal to the current
     // track's URI and restart it on every state.
     let Some(track_uri) = ids::playable_id(&track_uri).map(|id| id.uri()) else {
       return;
     };
-    let mut app = self.app.lock().await;
-    let follows_host = matches!(
-      app.party_session(),
-      Some(s) if s.role == sync::PartyRole::Guest
-    ) && !app.party_yields_to_local_playback();
-    if !follows_host {
-      log::debug!(
-        "[party] guest sync ignored: not a following guest (yields={})",
-        app.party_yields_to_local_playback()
-      );
-      return;
-    }
     app.note_host_state();
+    app.party_park();
 
     // Latency compensation: estimate how much time passed since the host sent this state
     // The smallest difference seen in this party is the clock skew, so a guest whose clock is
-    // minutes off is not told every state is old; the cap stays for what is left.
-    let transit_ms = app.party_transit_ms(sync::now_ms(), timestamp);
-    let compensated_position = if is_playing {
-      position_ms.saturating_add(transit_ms)
-    } else {
-      position_ms
+    // minutes off is not told every state is old; the cap stays for what is left. The time the
+    // state waited here for the pump is known exactly and added on top.
+    let waited_ms = received.map_or(0, |at| at.elapsed().as_millis() as u64);
+    let transit_ms = app.party_transit_ms(sync::now_ms().saturating_sub(waited_ms), timestamp);
+    let host = crate::core::app::PartyNow {
+      uri: Some(track_uri.clone()),
+      title: party
+        .title
+        .map(|title| crate::core::app::clean_text(&title)),
+      duration_ms: party.dur,
+      position_ms: if is_playing {
+        position_ms
+          .saturating_add(transit_ms)
+          .saturating_add(waited_ms)
+      } else {
+        position_ms
+      },
+      is_playing,
     };
 
-    let (current_is_playing, current_progress) = (
-      app
-        .current_playback_context
-        .as_ref()
-        .map(|c| c.is_playing)
-        .unwrap_or(false),
-      app.song_progress_ms as u64,
-    );
-
-    // Which song plays is the player's own report first, not the polled item alone.
-    let current_uri = app.party_current_uri();
-    let follow = app.party_follow_track(&track_uri, current_uri.clone());
-    let switched_track = !follow.on_track;
+    let guest = app.party_now();
+    let follow = app.party_follow_track(&host, &guest);
     log::debug!(
-      "[party] guest sync: host_track={track_uri} current={current_uri:?} on_track={} start={} playing={is_playing}",
-      follow.on_track,
-      follow.start
+      "[party] guest sync: host={track_uri} at {} playing={is_playing}, here={:?} at {} playing={}, {follow:?}",
+      host.position_ms,
+      guest.uri,
+      guest.position_ms,
+      guest.is_playing
     );
+    if follow.hold {
+      return;
+    }
     if follow.start {
       app.party_forget_seeks();
-      app.start_playback_uris(vec![track_uri], None);
+      app.party_start(vec![track_uri], host.position_ms, is_playing);
     }
 
     // Play/pause sync
     // After a track switch, explicitly apply host pause state since starting playback may
     // begin playing even when host is paused.
-    if (switched_track && !is_playing) || (!switched_track && current_is_playing != is_playing) {
+    if (!follow.on_track && !is_playing) || (follow.on_track && guest.is_playing != is_playing) {
       if is_playing {
         app.dispatch(IoEvent::StartPlayback(None, None, None));
       } else {
@@ -2084,9 +2076,9 @@ impl Network {
     }
 
     // Position drift correction (>3s triggers one seek, then the guest waits for it to settle)
-    if !switched_track {
+    if follow.on_track {
       if let Some(position_ms) =
-        app.party_follow_seek(compensated_position, current_progress, is_playing)
+        app.party_follow_seek(host.position_ms, guest.position_ms, is_playing)
       {
         log::debug!("[party] guest follows the host to {position_ms} ms");
         app.party_seek_player(position_ms);
@@ -2123,7 +2115,7 @@ impl Network {
       }
       sync::PlaybackAction::PlayTrack { uri } => {
         if let Some(uri) = ids::playable_id(&uri).map(|id| id.uri()) {
-          app.start_playback_uris(vec![uri], None);
+          app.party_host_pick(uri);
         }
       }
     }
@@ -2135,13 +2127,18 @@ impl Network {
 
 /// Keep diagnostics and the CLI byte-identical while giving the UI a localized context.
 fn report_request_error(app: &mut App, error: anyhow::Error) {
-  let message = app
-    .strings()
-    .status
-    .infra
-    .network_error(&requests::error_text(&error, app.language()));
+  let message = requests::player_unreachable_text(&error, app.strings()).unwrap_or_else(|| {
+    app
+      .strings()
+      .status
+      .infra
+      .network_error(&requests::error_text(&error, app.language()))
+  });
   app.handle_error_with_message(error, message);
 }
+
+#[cfg(test)]
+mod party_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2908,6 +2905,8 @@ mod tests {
       position_ms: 0,
       is_playing: true,
       timestamp: sync::now_ms(),
+      party: None,
+      received: None,
     }
   }
 
@@ -2915,6 +2914,7 @@ mod tests {
     sync::SyncMessage::PlaybackCommand {
       action: sync::PlaybackAction::Pause,
       from: None,
+      party: None,
     }
   }
 
@@ -3000,6 +3000,7 @@ mod tests {
           position_ms: u64::MAX,
         },
         from: None,
+        party: None,
       },
     )
     .await;
@@ -3070,6 +3071,8 @@ mod tests {
       position_ms,
       is_playing: playing,
       timestamp: sync::now_ms() - age_ms,
+      party: None,
+      received: None,
     }
   }
 
@@ -3077,6 +3080,7 @@ mod tests {
     sync::SyncMessage::PlaybackCommand {
       action: sync::PlaybackAction::Seek { position_ms },
       from: None,
+      party: None,
     }
   }
 
@@ -3230,7 +3234,11 @@ mod tests {
     for action in sent {
       relay(
         &mut host,
-        sync::SyncMessage::PlaybackCommand { action, from: None },
+        sync::SyncMessage::PlaybackCommand {
+          action,
+          from: None,
+          party: None,
+        },
       )
       .await;
     }
