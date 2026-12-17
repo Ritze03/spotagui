@@ -52,10 +52,14 @@ pub enum Command {
   LocalSwitch(LocalSwitch, bool),
   /// How the Local files page shows the music folder, spotagui's own setting; applies at once.
   LocalView(super::settings::LocalView),
-  /// How the Playlists tab is ordered, spotagui's own setting.
-  PlaylistsTabOrder(super::pages::TabOrder),
-  /// Whether pinned playlists lead the Playlists tab in "Last listened", spotagui's own setting.
-  PlaylistsPinnedFirst(bool),
+  /// "Same order as the Library page" for the sidebar, spotagui's own setting.
+  SidebarFollow(bool),
+  /// The sidebar's own sort (used with the switch off), spotagui's own setting.
+  SidebarSort(super::pages::SidebarSort),
+  /// Whether pinned playlists lead the sidebar's own order, spotagui's own setting.
+  SidebarPinnedFirst(bool),
+  /// Whether folders lead the sidebar's own order, spotagui's own setting.
+  SidebarFoldersFirst(bool),
   /// The Library's sort for the playlists, remembered in `settings.yml`.
   LibrarySort(super::pages::Sort),
   /// A collection page's sort changed: remember it under the page's key (`settings.yml`,

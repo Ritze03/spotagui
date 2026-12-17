@@ -1,8 +1,9 @@
 //! The Playlists tab of the left column: the library tree as a compact list. Liked Songs on top,
 //! then the rootlist in the Library page's own order ([`arrange`], so the sort and "Folders first"
-//! are the page's) or, when Preferences chose "Last listened", each level by last listened to
-//! ([`level_order`]: the newest play first, pinned playlists above when asked, never-played ones
-//! after in the library's own order). Folders open and close in place. A click opens the playlist's
+//! are the page's) while "Same order as the Library page" is on, else in the sidebar's own order
+//! ([`Sidebar::resolve`] decides; [`own_level`] ranks Last listened and Name: the newest play
+//! first or A to Z, folders and pinned playlists above when asked, never-played ones after in the
+//! library's own order). Folders open and close in place. A click opens the playlist's
 //! page, a double click plays it, a folder's click opens or closes it, and the playlist that plays
 //! is in the accent colour.
 //! In the small layout a click plays the playlist at once (there the page would take the window
@@ -14,7 +15,9 @@ use crate::egui_ui::cache::{Covers, Size};
 use crate::egui_ui::link::Command;
 use crate::egui_ui::model::{Card, CardKind, LibraryView, Node, Snapshot};
 use crate::egui_ui::pages::library_order::{self, Dragged, Spot};
-use crate::egui_ui::pages::{arrange, Order, PlaylistsTab, Sort, TabOrder, LIKED_URI};
+use crate::egui_ui::pages::{arrange, Order, Ranking, Sidebar, SidebarOrder, LIKED_URI};
+#[cfg(test)]
+use crate::egui_ui::pages::{SidebarSort, Sort};
 use crate::egui_ui::style::{self, mix, Palette};
 use crate::egui_ui::widgets::{
   dnd, image_menu, menu_took_click, paint_cover, Icon, ROW_HEIGHT as HEIGHT,
@@ -23,8 +26,17 @@ use eframe::egui::{self, pos2, vec2, Color32, Id, Rect, Sense, Ui};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
-/// The toast for a drag in the tab while it is ordered by last listened to.
-const LAST_LISTENED_NOTICE: &str = "Set the Playlists tab to Library order to rearrange";
+/// The toast for a drag the sidebar's order does not allow, naming the real place and setting;
+/// `None` when the order is Custom (the drag works).
+fn drag_notice(order: &SidebarOrder) -> Option<&'static str> {
+  if order.custom() {
+    None
+  } else if order.follows {
+    Some("Sort the Library page by Custom order to rearrange")
+  } else {
+    Some("Set the sidebar to Custom order (Preferences > Library > Sidebar) to rearrange")
+  }
+}
 
 const COVER: f32 = 34.0;
 const GAP: f32 = 10.0;
@@ -57,23 +69,24 @@ impl Row<'_> {
   }
 }
 
-/// The rows of the tab: Liked Songs, then each level in the order `tab` names ([`arrange`] with
-/// `order`, or [`level_order`]), the folders in `open` unfolded in place under their own row.
+/// The rows of the tab: Liked Songs, then each level in the order `tab` resolves to with the
+/// Library page's `order` ([`Sidebar::resolve`]), the folders in `open` unfolded in place under
+/// their own row.
 pub fn rows<'a>(
   library: &'a LibraryView,
   open: &HashSet<String>,
   order: Order,
-  tab: PlaylistsTab,
+  tab: Sidebar,
 ) -> Vec<Row<'a>> {
   let mut out = vec![Row::Liked(library.liked_total)];
-  // Custom order draws from the rootlist's own tree; "Last listened" ignores the page's sort.
-  let custom = order.sort == Sort::Custom && tab.order == TabOrder::Library;
+  let resolved = tab.resolve(order);
+  // Custom order draws from the rootlist's own tree.
   walk(
-    library.tree(custom),
+    library.tree(resolved.custom()),
     0,
     library,
     open,
-    (order, tab),
+    resolved,
     &mut out,
   );
   out
@@ -84,16 +97,19 @@ fn walk<'a>(
   depth: usize,
   library: &'a LibraryView,
   open: &HashSet<String>,
-  (order, tab): (Order, PlaylistsTab),
+  resolved: SidebarOrder,
   out: &mut Vec<Row<'a>>,
 ) {
-  let cards = match tab.order {
-    TabOrder::Library => arrange(
+  let cards = match resolved.ranking {
+    Ranking::Page(sort) => arrange(
       nodes.iter().map(|node| &node.card).collect(),
-      order,
+      Order {
+        sort,
+        folders_first: resolved.folders_first,
+      },
       &library.played,
     ),
-    TabOrder::LastListened => level_order(nodes, tab, &library.played)
+    Ranking::LastListened | Ranking::Name => own_level(nodes, resolved, &library.played)
       .into_iter()
       .map(|node| &node.card)
       .collect(),
@@ -110,29 +126,35 @@ fn walk<'a>(
       open: unfolded,
     });
     if let (true, Some(node)) = (unfolded, nodes.iter().find(|n| n.card.uri == card.uri)) {
-      walk(&node.children, depth + 1, library, open, (order, tab), out);
+      walk(&node.children, depth + 1, library, open, resolved, out);
     }
   }
 }
 
-/// One level of the tab in "Last listened": the most recently listened to first; with
-/// `tab.pinned_first` the pinned playlists above the rest, each group in that order. A folder
-/// counts as its newest nested playlist ([`last_played`]), whatever the page's "Folders first",
-/// so a playlist played from inside a folder brings the folder up. What was never played keeps the
-/// library's order (the sort is stable).
+/// One level of the sidebar in its own Last listened or Name order. Folders lead when
+/// `folders_first`, pinned playlists next when `pinned_first`; then the most recently listened to
+/// first, or by name ignoring case. A folder counts as its newest nested playlist
+/// ([`last_played`]), so a playlist played from inside a folder brings the folder up. What was
+/// never played keeps the library's order (the sort is stable).
 ///
-/// Why: the tab is the quick way back to what was playing. It is an option, not the default,
-/// because the user wants the contributor's order available while the tab stays the Library page's
-/// order out of the box; it beats the page's sort (Custom included) because the user chose it.
-fn level_order<'a>(
+/// Why: the sidebar is the quick way back to what was playing. It is an option, not the default,
+/// because the user wants the contributor's order available while the sidebar follows the Library
+/// page out of the box.
+fn own_level<'a>(
   nodes: &'a [Node],
-  tab: PlaylistsTab,
+  resolved: SidebarOrder,
   played: &HashMap<String, u64>,
 ) -> Vec<&'a Node> {
   let mut level: Vec<&Node> = nodes.iter().collect();
   level.sort_by_cached_key(|node| {
-    let pinned = tab.pinned_first && node.card.pinned && node.card.kind != CardKind::Folder;
-    (!pinned, Reverse(last_played(node, played)))
+    let folder = node.card.kind == CardKind::Folder;
+    let lead = resolved.folders_first && folder;
+    let pinned = resolved.pinned_first && node.card.pinned && !folder;
+    let (recent, name) = match resolved.ranking {
+      Ranking::Name => (0, node.card.name.to_lowercase()),
+      _ => (last_played(node, played), String::new()),
+    };
+    (!lead, !pinned, Reverse(recent), name)
   });
   level
 }
@@ -222,26 +244,27 @@ pub fn show(
   covers: &Covers,
   palette: &Palette,
   order: Order,
-  tab: PlaylistsTab,
+  tab: Sidebar,
   click_plays: bool,
   open: &mut HashSet<String>,
   opens: &mut Vec<Card>,
   commands: &mut Vec<Command>,
 ) {
   let rows = rows(&view.library, open, order, tab);
+  let resolved = tab.resolve(order);
   let context = view.playback.context_uri.as_deref();
   let mut toggled = None;
-  // Custom order: a row can be dragged into a new place (the Library page's drag, see
-  // `library_order`); in any other order the drag says how to get there. "Last listened" shows
-  // no rootlist order, so there a drag could only name wrong neighbours: it moves nothing.
-  let last_listened = tab.order == TabOrder::LastListened;
-  let reorder = can_reorder(&view.library, order, tab);
+  // Custom order (the Library page's, followed, or the sidebar's own): a row can be dragged into
+  // a new place (the Library page's drag, see `library_order`); in any other order the drag says
+  // how to get there. Other orders show no rootlist order, so a drag there could only name wrong
+  // neighbours: it moves nothing.
+  let reorder = can_reorder(&view.library, &resolved);
   let ctx = ui.ctx().clone();
   let dragged = reorder
     .then(|| egui::DragAndDrop::payload::<Dragged>(&ctx))
     .flatten();
   let pointer = ctx.input(|input| input.pointer.latest_pos());
-  let rules = library_order::Rules::of(&view.library, order.folders_first);
+  let rules = library_order::Rules::of(&view.library, resolved.folders_first);
   let mut hot: Option<(Option<String>, Option<String>)> = None;
   // The insertion line of the last frame: (the row it hugs, on its top edge or its bottom one).
   let hugged: Option<(String, bool)> = ctx.data(|data| data.get_temp(line_id()));
@@ -290,14 +313,9 @@ pub fn show(
                 },
               },
             );
-          } else if last_listened {
+          } else if let Some(text) = drag_notice(&resolved) {
             commands.push(Command::Notice(Box::new(crate::egui_ui::toast::Notice {
-              text: LAST_LISTENED_NOTICE.to_owned(),
-              action: None,
-            })));
-          } else if order.sort != Sort::Custom {
-            commands.push(Command::Notice(Box::new(crate::egui_ui::toast::Notice {
-              text: "Switch to Custom order to rearrange".to_owned(),
+              text: text.to_owned(),
               action: None,
             })));
           }
@@ -400,10 +418,10 @@ fn paint_spot(ui: &Ui, palette: &Palette, rect: Rect, spot: Spot, index: usize) 
   }
 }
 
-/// Whether the tab's rows can be dragged into a new place: only in "Library order" while the page
-/// is in Custom order, and only once the rootlist's own tree is known.
-fn can_reorder(library: &LibraryView, order: Order, tab: PlaylistsTab) -> bool {
-  tab.order == TabOrder::Library && order.sort == Sort::Custom && library.has_custom()
+/// Whether the sidebar's rows can be dragged into a new place: only while the order in force is
+/// Custom (followed or its own), and only once the rootlist's own tree is known.
+fn can_reorder(library: &LibraryView, order: &SidebarOrder) -> bool {
+  order.custom() && library.has_custom()
 }
 
 /// The key of the last frame's drop target: the drag may end on a frame in which the Library
@@ -667,6 +685,7 @@ fn click_of(folder: bool, double: bool, click_plays: bool) -> Act {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::egui_ui::pages::SidebarSort;
   use crate::egui_ui::pages::Sort;
 
   /// Runs one frame with the primary button released and `set` called inside it; what the
@@ -873,14 +892,26 @@ mod tests {
   };
 
   /// "Last listened" with pinned playlists first, and without.
-  const LAST: PlaylistsTab = PlaylistsTab {
-    order: TabOrder::LastListened,
+  const LAST: Sidebar = Sidebar {
+    follow: false,
+    sort: SidebarSort::LastListened,
     pinned_first: true,
+    folders_first: false,
   };
-  const LAST_UNPINNED: PlaylistsTab = PlaylistsTab {
-    order: TabOrder::LastListened,
+  const LAST_UNPINNED: Sidebar = Sidebar {
     pinned_first: false,
+    ..LAST
   };
+
+  /// The sidebar with its own `sort`, pins and folders-first.
+  fn own(sort: SidebarSort, pinned_first: bool, folders_first: bool) -> Sidebar {
+    Sidebar {
+      follow: false,
+      sort,
+      pinned_first,
+      folders_first,
+    }
+  }
 
   fn playing_times(times: &[(&str, u64)]) -> LibraryView {
     LibraryView {
@@ -898,7 +929,7 @@ mod tests {
 
   /// The tab as the settings leave it by default: the Library page's order.
   fn rows<'a>(library: &'a LibraryView, open: &HashSet<String>, order: Order) -> Vec<Row<'a>> {
-    super::rows(library, open, order, PlaylistsTab::default())
+    super::rows(library, open, order, Sidebar::default())
   }
 
   #[test]
@@ -1047,7 +1078,7 @@ mod tests {
   #[test]
   fn liked_songs_is_always_the_first_row() {
     let library = playing_times(&[("p:zed", 9)]);
-    for tab in [PlaylistsTab::default(), LAST, LAST_UNPINNED] {
+    for tab in [Sidebar::default(), LAST, LAST_UNPINNED] {
       assert_eq!(
         shown(&super::rows(&library, &HashSet::new(), ORDER, tab))[0],
         "liked"
@@ -1079,18 +1110,170 @@ mod tests {
   }
 
   #[test]
-  fn a_drag_in_the_tab_moves_something_only_in_library_order_with_the_page_in_custom_order() {
+  fn following_the_page_ranks_every_level_exactly_as_the_page_does() {
+    let mut library = playing_times(&[("p:mid", 30), ("p:zed", 20)]);
+    library.playlists[0].card.pinned = true;
+    library.custom = vec![
+      node(CardKind::Playlist, "p:mid", "Mid", vec![]),
+      node(CardKind::Folder, "f:work", "Work", vec![]),
+      node(CardKind::Playlist, "p:zed", "Zed", vec![]),
+    ];
+    for sort in [Sort::Library, Sort::Custom, Sort::Name, Sort::Recent] {
+      for folders_first in [true, false] {
+        let order = Order {
+          sort,
+          folders_first,
+        };
+        let tree = library.tree(sort == Sort::Custom);
+        let page: Vec<&str> = arrange(
+          tree.iter().map(|n| &n.card).collect(),
+          order,
+          &library.played,
+        )
+        .iter()
+        .map(|c| c.uri.as_str())
+        .collect();
+        let rows = super::rows(&library, &HashSet::new(), order, Sidebar::default());
+        let side: Vec<&str> = rows[1..].iter().map(Row::uri).collect();
+        assert_eq!(side, page, "{sort:?} {folders_first}");
+      }
+    }
+  }
+
+  #[test]
+  fn the_pages_order_moves_the_sidebar_only_while_it_follows() {
+    let library = playing_times(&[("p:mid", 30), ("p:zed", 20)]);
+    let other = Order {
+      sort: Sort::Name,
+      folders_first: false,
+    };
+    let at =
+      |tab: Sidebar, order: Order| shown(&super::rows(&library, &HashSet::new(), order, tab));
+    assert_ne!(at(Sidebar::default(), ORDER), at(Sidebar::default(), other));
+    assert_eq!(at(LAST, ORDER), at(LAST, other));
+    // Off and on again: the own values are still there.
+    let back = Sidebar {
+      follow: true,
+      ..LAST_UNPINNED
+    };
+    assert_eq!(
+      Sidebar {
+        follow: false,
+        ..back
+      },
+      LAST_UNPINNED
+    );
+    assert_eq!(back.resolve(ORDER).ranking, Ranking::Page(Sort::Name));
+  }
+
+  #[test]
+  fn the_own_name_order_honours_folders_first_and_pinned_first_at_every_level() {
+    let mut library = nested();
+    library.playlists[2].card.pinned = true; // Mid
+    let at = |tab| shown(&super::rows(&library, &all_open(), ORDER, tab));
+    let name = SidebarSort::Name;
+    // Folders mixed, pins off: A to Z ignoring case.
+    assert_eq!(
+      at(own(name, false, false)),
+      [
+        "liked",
+        "Mid",
+        "Work (open)",
+        "-Alpha",
+        "-Bravo",
+        "-Deep (open)",
+        "--Delta",
+        "Zed"
+      ]
+    );
+    // Pins on: Mid leads.
+    assert_eq!(at(own(name, true, false))[1], "Mid");
+    assert_eq!(at(own(name, true, false))[2], "Work (open)");
+    // Folders first: Work leads (then pinned Mid, then Zed), Deep before Alpha's siblings.
+    assert_eq!(
+      at(own(name, true, true)),
+      [
+        "liked",
+        "Work (open)",
+        "-Deep (open)",
+        "--Delta",
+        "-Alpha",
+        "-Bravo",
+        "Mid",
+        "Zed"
+      ]
+    );
+  }
+
+  #[test]
+  fn the_own_last_listened_order_leads_with_folders_when_asked() {
+    let library = playing_times(&[("p:mid", 30), ("p:zed", 20)]);
+    let rows = super::rows(
+      &library,
+      &HashSet::new(),
+      ORDER,
+      own(SidebarSort::LastListened, true, true),
+    );
+    assert_eq!(shown(&rows), ["liked", "Work", "Mid", "Zed"]);
+    let rows = super::rows(&library, &HashSet::new(), ORDER, LAST);
+    assert_eq!(shown(&rows), ["liked", "Mid", "Zed", "Work"]);
+  }
+
+  #[test]
+  fn the_own_custom_order_draws_the_rootlist_with_folders_first_only_when_on() {
+    let mut library = nested();
+    library.custom = vec![
+      node(CardKind::Playlist, "p:mid", "Mid", vec![]),
+      node(CardKind::Folder, "f:work", "Work", vec![]),
+      node(CardKind::Playlist, "p:zed", "Zed", vec![]),
+    ];
+    // The page is sorted by name; the sidebar's own Custom order ignores that.
+    let at = |folders| {
+      shown(&super::rows(
+        &library,
+        &HashSet::new(),
+        ORDER,
+        own(SidebarSort::Custom, true, folders),
+      ))
+    };
+    assert_eq!(at(false), ["liked", "Mid", "Work", "Zed"]);
+    assert_eq!(at(true), ["liked", "Work", "Mid", "Zed"]);
+  }
+
+  #[test]
+  fn a_drag_moves_something_only_while_the_order_in_force_is_custom() {
     let mut library = nested();
     library.custom = library.playlists.clone();
-    assert!(can_reorder(&library, CUSTOM, PlaylistsTab::default()));
-    assert!(!can_reorder(&library, ORDER, PlaylistsTab::default()));
-    // The option wins over the page's Custom order: the tab is not the rootlist's order then.
-    assert!(!can_reorder(&library, CUSTOM, LAST));
-    assert!(!can_reorder(&library, CUSTOM, LAST_UNPINNED));
+    let can =
+      |library: &LibraryView, tab: Sidebar, order: Order| can_reorder(library, &tab.resolve(order));
+    // Following: the page's order decides.
+    assert!(can(&library, Sidebar::default(), CUSTOM));
+    assert!(!can(&library, Sidebar::default(), ORDER));
+    // Own: the page does not matter, the sidebar's sort does.
+    assert!(can(&library, own(SidebarSort::Custom, true, true), ORDER));
+    assert!(!can(&library, own(SidebarSort::Name, true, true), CUSTOM));
+    assert!(!can(&library, LAST, CUSTOM));
+    assert!(!can(&library, LAST_UNPINNED, CUSTOM));
+    // No custom tree (an old page cache): nothing to move.
+    library.custom.clear();
+    assert!(!can(&library, Sidebar::default(), CUSTOM));
+  }
+
+  #[test]
+  fn the_drag_notice_names_the_real_place_and_setting_in_every_combination() {
+    let notice = |tab: Sidebar, order: Order| drag_notice(&tab.resolve(order));
+    assert_eq!(notice(Sidebar::default(), CUSTOM), None);
     assert_eq!(
-      LAST_LISTENED_NOTICE,
-      "Set the Playlists tab to Library order to rearrange"
+      notice(Sidebar::default(), ORDER),
+      Some("Sort the Library page by Custom order to rearrange")
     );
+    assert_eq!(notice(own(SidebarSort::Custom, true, true), ORDER), None);
+    for tab in [LAST, own(SidebarSort::Name, true, true)] {
+      assert_eq!(
+        notice(tab, CUSTOM),
+        Some("Set the sidebar to Custom order (Preferences > Library > Sidebar) to rearrange")
+      );
+    }
   }
 
   #[test]

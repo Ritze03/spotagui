@@ -47,8 +47,8 @@ pub struct State {
   opens: Vec<Card>,
   /// The folders unfolded in the Playlists tab (their URIs); kept while the window runs.
   folders: std::collections::HashSet<String>,
-  /// How the Playlists tab is ordered; the shell copies it from the Library page's state each frame.
-  pub playlists_tab: crate::egui_ui::pages::PlaylistsTab,
+  /// How the sidebar's Playlists tab is ordered; the shell copies it from the Library page's state each frame.
+  pub playlists_tab: crate::egui_ui::pages::Sidebar,
 }
 
 impl State {
@@ -132,7 +132,7 @@ pub fn show(
 pub use head::cover;
 
 /// The Playlists | Queue | History switch and the list under it, filling the room the `ui` has
-/// left. `playlists` is the library page's order for the Playlists tab (used in "Library order"; `state.playlists_tab` picks the order);
+/// left. `playlists` is the library page's order for the Playlists tab (used while the sidebar follows it; `state.playlists_tab` says whether it does);
 /// `None` leaves the tab out (the small layout).
 #[allow(clippy::too_many_arguments)]
 pub fn queue_and_history(

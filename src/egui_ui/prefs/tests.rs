@@ -1,7 +1,7 @@
 use super::*;
 use crate::egui_ui::model::{ChoiceOption, Phase};
 use crate::egui_ui::offline;
-use crate::egui_ui::pages::{PlaylistsTab, TabOrder};
+use crate::egui_ui::pages::{Sidebar, SidebarSort};
 use crate::egui_ui::settings::{Colouring, GlowStyle, LocalSwitches, VizSmoothing, VizStyle};
 use eframe::egui::epaint::Shape;
 use eframe::egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
@@ -40,7 +40,7 @@ struct Harness {
   /// Frames in which the sheet asked to be closed.
   closes: u32,
   /// How the Playlists tab is ordered, as the settings hold it.
-  tab: PlaylistsTab,
+  tab: Sidebar,
   /// The Local files switches, as the settings hold them.
   local: LocalSwitches,
   /// Clicks that reached the 100 x 50 button drawn under the sheet at the window's top left.
@@ -71,7 +71,7 @@ impl Harness {
       smoothing: VizSmoothing::Medium,
       glow_style: GlowStyle::Smooth,
       page: Page::Home,
-      tab: PlaylistsTab::default(),
+      tab: Sidebar::default(),
       local: LocalSwitches::default(),
       resolved: Resolved::default(),
       texts: Vec::new(),
@@ -221,8 +221,7 @@ fn placement(view: &Snapshot) -> Vec<(String, Leaf)> {
     ("Glow style".into(), Leaf::Visualizer),
     ("Lyrics timing".into(), Leaf::Lyrics),
     ("Scroll speed".into(), Leaf::Keys),
-    ("Playlist order".into(), Leaf::Sidebar),
-    ("Pinned playlists first".into(), Leaf::Sidebar),
+    ("Same order as the Library page".into(), Leaf::Sidebar),
     ("Use local files".into(), Leaf::LocalFiles),
     ("Music folder".into(), Leaf::LocalFiles),
     ("Scan when spotagui starts".into(), Leaf::LocalFiles),
@@ -333,7 +332,7 @@ fn clicking_a_sub_tab_switches_the_page_and_a_category_returns_to_its_last_page(
   let at = h.text("Library").unwrap().center();
   h.click(at);
   assert_eq!(h.state.leaf, Leaf::Sidebar);
-  assert!(h.has("Pinned playlists first"));
+  assert!(h.has("Same order as the Library page"));
   let at = h.text("Appearance").unwrap().center();
   h.click(at);
   assert_eq!(h.state.leaf, Leaf::Visualizer, "back on the page last used");
@@ -379,7 +378,7 @@ fn the_modal_remembers_the_page_and_each_pages_scroll_while_closed_and_reopened(
   assert!(!h.has("Player"), "the page scrolled");
   let at = h.text("Library").unwrap().center();
   h.click(at);
-  assert!(h.has("Pinned playlists first"));
+  assert!(h.has("Same order as the Library page"));
   let at = h.text("Playback").unwrap().center();
   h.click(at);
   h.settle();
@@ -1401,8 +1400,16 @@ fn the_key_field_save_and_clear_have_an_8_point_gap_and_the_row_has_room_under_i
   }
 }
 
+/// The sidebar following the Library page, and with its own order.
+fn own() -> Sidebar {
+  Sidebar {
+    follow: false,
+    ..Sidebar::default()
+  }
+}
+
 /// The modal open on Library > Sidebar, with `tab` as the settings hold it.
-fn playlists_page(tab: PlaylistsTab) -> Harness {
+fn sidebar_page(tab: Sidebar) -> Harness {
   let mut h = Harness::modal(snapshot(&[]), WINDOW);
   h.tab = tab;
   h.settle();
@@ -1412,56 +1419,123 @@ fn playlists_page(tab: PlaylistsTab) -> Harness {
   h
 }
 
+const INTRO: &str = "The sidebar is the list of your playlists on the left of the window.";
+const FOLLOWING: &str = "The sidebar sorts your playlists exactly like the Library page. Turn this off to give the sidebar its own order.";
+const OWN: &str = "The sidebar uses its own order, set below. The Library page is not affected.";
+
 #[test]
-fn the_sidebar_page_has_the_order_row_and_the_pinned_switch_without_headings() {
-  let mut h = playlists_page(PlaylistsTab::default());
-  for text in [
-    "Playlist order",
-    "Pinned playlists first",
-    "Keeps pinned playlists above the others.",
-    "The same order as the Library page.",
-  ] {
+fn the_sidebar_page_says_what_the_sidebar_is_and_shows_only_the_switch_while_it_follows() {
+  let h = sidebar_page(Sidebar::default());
+  for text in [INTRO, "Same order as the Library page", FOLLOWING] {
     assert!(h.has(text), "{text}");
   }
-  assert!(!h.has("Playlists tab") && !h.has("Folders first"));
-  let at = |h: &Harness, text: &str| h.text(text).unwrap().top();
-  assert!(at(&h, "Playlist order") < at(&h, "Pinned playlists first"));
-  h.tab.order = TabOrder::LastListened;
-  h.settle();
-  assert!(h.has("The playlist you played most recently is at the top. Liked Songs stays first."));
-  assert!(!h.has("The same order as the Library page."));
+  for text in ["Sort by", "Pinned playlists first", "Folders first", OWN] {
+    assert!(!h.has(text), "{text} is shown while following");
+  }
+  assert!(!h.has("Playlists tab"));
+  let at = |text: &str| h.text(text).unwrap().top();
+  assert!(at(INTRO) < at("Same order as the Library page"));
 }
 
 #[test]
-fn the_library_page_sub_tab_holds_folders_first_alone() {
-  let mut h = playlists_page(PlaylistsTab::default());
+fn with_the_switch_off_the_three_own_rows_follow_in_order_with_their_notes() {
+  let mut h = sidebar_page(own());
+  for text in [
+    INTRO,
+    OWN,
+    "Sort by",
+    "Last listened",
+    "Name",
+    "Custom order",
+    "The playlist you played most recently is at the top.",
+    "Pinned playlists first",
+    "Keeps pinned playlists above the others.",
+    "Folders first",
+    "Lists folders above the playlists.",
+  ] {
+    assert!(h.has(text), "{text}");
+  }
+  assert!(!h.has(FOLLOWING));
+  let at = |h: &Harness, text: &str| h.text(text).unwrap().top();
+  assert!(at(&h, "Same order as the Library page") < at(&h, "Sort by"));
+  assert!(at(&h, "Sort by") < at(&h, "Pinned playlists first"));
+  assert!(at(&h, "Pinned playlists first") < at(&h, "Folders first"));
+  for (sort, note) in [
+    (SidebarSort::Name, "From A to Z."),
+    (
+      SidebarSort::Custom,
+      "The order you arranged yourself by dragging.",
+    ),
+  ] {
+    h.tab.sort = sort;
+    h.settle();
+    assert!(h.has(note), "{note}");
+  }
+  // Custom order: the pinned row says it is not used.
+  assert!(h.has("Not used with Custom order."));
+  assert!(!h.has("Keeps pinned playlists above the others."));
+}
+
+#[test]
+fn the_library_page_sub_tab_holds_folders_first_and_says_the_sidebar_follows_it_only_then() {
+  let mut h = sidebar_page(Sidebar::default());
   let at = h.text("Library page").unwrap().center();
   h.click(at);
   assert_eq!(h.state.leaf, Leaf::LibraryPage);
   assert!(h.has("Folders first"));
-  assert!(!h.has("Playlist order") && !h.has("Pinned playlists first"));
+  assert!(
+    h.has("Lists folders above the playlists on the Library page. The sidebar follows this too.")
+  );
+  assert!(!h.has("Same order as the Library page") && !h.has("Pinned playlists first"));
+  h.tab.follow = false;
+  h.settle();
+  assert!(h.has("Lists folders above the playlists on the Library page."));
+  assert!(!h.has("The sidebar follows this too."));
 }
 
 #[test]
-fn picking_an_order_sends_the_command_for_it() {
-  let mut h = playlists_page(PlaylistsTab::default());
+fn the_switch_sends_its_command() {
+  let mut h = sidebar_page(Sidebar::default());
+  let sent = h.click(switch_at(&h, "Same order as the Library page"));
+  assert!(sent
+    .iter()
+    .any(|c| matches!(c, Command::SidebarFollow(false))));
+  h.tab.follow = false;
+  h.settle();
+  let sent = h.click(switch_at(&h, "Same order as the Library page"));
+  assert!(sent
+    .iter()
+    .any(|c| matches!(c, Command::SidebarFollow(true))));
+}
+
+#[test]
+fn picking_a_sort_sends_the_command_for_it() {
+  let mut h = sidebar_page(own());
+  for (label, want) in [
+    ("Name", SidebarSort::Name),
+    ("Custom order", SidebarSort::Custom),
+  ] {
+    let at = h.text(label).unwrap().center();
+    let sent = h.click(at);
+    assert!(
+      sent
+        .iter()
+        .any(|c| matches!(c, Command::SidebarSort(s) if *s == want)),
+      "{label}"
+    );
+  }
+  h.tab.sort = SidebarSort::Name;
+  h.settle();
   let at = h.text("Last listened").unwrap().center();
   let sent = h.click(at);
   assert!(sent
     .iter()
-    .any(|c| matches!(c, Command::PlaylistsTabOrder(TabOrder::LastListened))));
-  h.tab.order = TabOrder::LastListened;
-  h.settle();
-  let at = h.text("Library order").unwrap().center();
-  let sent = h.click(at);
-  assert!(sent
-    .iter()
-    .any(|c| matches!(c, Command::PlaylistsTabOrder(TabOrder::Library))));
+    .any(|c| matches!(c, Command::SidebarSort(SidebarSort::LastListened))));
 }
 
-/// Where the pinned switch is: the control at the right end of the row's line.
-fn pinned_switch(h: &Harness) -> Pos2 {
-  let text = h.text("Pinned playlists first").unwrap();
+/// Where the switch of the row called `name` is: the control at the right end of the row's line.
+fn switch_at(h: &Harness, name: &str) -> Pos2 {
+  let text = h.text(name).unwrap();
   let right = h
     .rects
     .iter()
@@ -1472,23 +1546,30 @@ fn pinned_switch(h: &Harness) -> Pos2 {
 }
 
 #[test]
-fn the_pinned_switch_is_greyed_out_with_library_order_and_works_with_last_listened() {
-  let mut h = playlists_page(PlaylistsTab::default());
-  let at = pinned_switch(&h);
-  let sent = h.click(at);
+fn the_pinned_switch_works_except_in_custom_order_where_it_is_greyed_out() {
+  let mut h = sidebar_page(own());
+  let sent = h.click(switch_at(&h, "Pinned playlists first"));
+  assert!(sent
+    .iter()
+    .any(|c| matches!(c, Command::SidebarPinnedFirst(false))));
+  h.tab.sort = SidebarSort::Custom;
+  h.settle();
+  let sent = h.click(switch_at(&h, "Pinned playlists first"));
   assert!(
     !sent
       .iter()
-      .any(|c| matches!(c, Command::PlaylistsPinnedFirst(_))),
-    "disabled with Library order"
+      .any(|c| matches!(c, Command::SidebarPinnedFirst(_))),
+    "disabled in Custom order"
   );
-  h.tab.order = TabOrder::LastListened;
-  h.settle();
-  let at = pinned_switch(&h);
-  let sent = h.click(at);
+}
+
+#[test]
+fn the_sidebars_folders_switch_sends_its_own_command() {
+  let mut h = sidebar_page(own());
+  let sent = h.click(switch_at(&h, "Folders first"));
   assert!(sent
     .iter()
-    .any(|c| matches!(c, Command::PlaylistsPinnedFirst(false))));
+    .any(|c| matches!(c, Command::SidebarFoldersFirst(true))));
 }
 
 /// All four Local files switches on.

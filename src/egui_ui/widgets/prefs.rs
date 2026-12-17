@@ -527,6 +527,12 @@ pub fn busy(ui: &mut Ui, palette: &Palette, size: f32) {
   ui.ctx().request_repaint_after(BUSY_FRAME);
 }
 
+/// A quiet line of running text at the top of a page that says what the page is about.
+pub fn intro(ui: &mut Ui, palette: &Palette, text: &str) {
+  ui.label(RichText::new(text).size(13.0).color(palette.text_3));
+  ui.add_space(6.0);
+}
+
 /// A quiet section heading (`.sheet h3`).
 pub fn heading(ui: &mut Ui, palette: &Palette, text: &str) {
   heading_after(ui, palette, text, 22.0);

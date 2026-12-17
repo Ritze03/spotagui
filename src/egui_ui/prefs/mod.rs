@@ -15,7 +15,7 @@ use super::keys::Cmd;
 use super::link::Command;
 use super::model::{RowValue, SettingRow, Snapshot};
 use super::nav::Page;
-use super::pages::{lyrics_sync, lyrics_timing, PlaylistsTab, TabOrder};
+use super::pages::{lyrics_sync, lyrics_timing, Sidebar, SidebarSort};
 use super::settings::{ColourAmount, Colouring, GlowStyle, LocalSwitches, VizSmoothing, VizStyle};
 use super::soloist;
 use super::style::{self, Palette};
@@ -130,8 +130,8 @@ pub struct Env<'a> {
   pub page: &'a Page,
   /// The Library lists folders first.
   pub folders_first: bool,
-  /// How the left column's Playlists tab is ordered.
-  pub tab: PlaylistsTab,
+  /// How the sidebar is ordered.
+  pub tab: Sidebar,
   /// The Local files switches.
   pub local: LocalSwitches,
   /// Which sources the theme had a palette for this frame.
@@ -472,10 +472,7 @@ fn leaf_content(
         &mut out.commands,
       );
     }
-    Leaf::Sidebar => {
-      tab_order_row(ui, palette, env, &mut out.commands);
-      pinned_first_row(ui, palette, env, &mut out.commands);
-    }
+    Leaf::Sidebar => sidebar_rows(ui, palette, env, &mut out.commands),
     Leaf::LibraryPage => folders_row(ui, palette, env, &mut out.commands),
     Leaf::LocalFiles => music::rows(ui, view, state, palette, env, out),
     Leaf::Colours => colour_rows(ui, view, palette, env, &mut out.commands),
@@ -906,26 +903,92 @@ fn max_volume_row(ui: &mut Ui, palette: &Palette, soloist: bool, commands: &mut 
   );
 }
 
-/// How the left column's Playlists tab is ordered: like the Library page, or the last listened
-/// playlist first.
-fn tab_order_row(ui: &mut Ui, palette: &Palette, env: &Env, commands: &mut Vec<Command>) {
-  let options = [
-    (LIBRARY_ORDER.to_owned(), "Library order".to_owned()),
-    (LAST_LISTENED.to_owned(), "Last listened".to_owned()),
-  ];
-  let (value, description) = match env.tab.order {
-    TabOrder::Library => (LIBRARY_ORDER, "The same order as the Library page."),
-    TabOrder::LastListened => (
-      LAST_LISTENED,
-      "The playlist you played most recently is at the top. Liked Songs stays first.",
-    ),
-  };
+const SIDEBAR_INTRO: &str = "The sidebar is the list of your playlists on the left of the window.";
+const FOLLOWING: &str = "The sidebar sorts your playlists exactly like the Library page. Turn this off to give the sidebar its own order.";
+const OWN: &str = "The sidebar uses its own order, set below. The Library page is not affected.";
+
+/// The Sidebar page: what the sidebar is, the "same order" switch, and, only with it off, the
+/// sidebar's own sort, pins and folders. *Why the rows are absent, not greyed, while it is on:* a
+/// new user must understand the page by reading it; rows that show values that are not the
+/// sidebar's own read as settings that do nothing.
+fn sidebar_rows(ui: &mut Ui, palette: &Palette, env: &Env, commands: &mut Vec<Command>) {
+  prefs::intro(ui, palette, SIDEBAR_INTRO);
+  prefs::row(
+    ui,
+    palette,
+    "Same order as the Library page",
+    if env.tab.follow { FOLLOWING } else { OWN },
+    &[],
+    40.0,
+    |ui| {
+      if let Some(next) = prefs::switch(
+        ui,
+        palette,
+        env.tab.follow,
+        true,
+        Id::unique("prefs-sidebar-follow"),
+      ) {
+        commands.push(Command::SidebarFollow(next));
+      }
+    },
+  );
+  if env.tab.follow {
+    return;
+  }
+  sidebar_sort_row(ui, palette, env, commands);
+  sidebar_pinned_row(ui, palette, env, commands);
+  prefs::row(
+    ui,
+    palette,
+    "Folders first",
+    "Lists folders above the playlists.",
+    &[],
+    40.0,
+    |ui| {
+      if let Some(next) = prefs::switch(
+        ui,
+        palette,
+        env.tab.folders_first,
+        true,
+        Id::unique("prefs-sidebar-folders-first"),
+      ) {
+        commands.push(Command::SidebarFoldersFirst(next));
+      }
+    },
+  );
+}
+
+/// What a sidebar sort puts first, under the "Sort by" row.
+fn sort_description(sort: SidebarSort) -> &'static str {
+  match sort {
+    SidebarSort::LastListened => "The playlist you played most recently is at the top.",
+    SidebarSort::Name => "From A to Z.",
+    SidebarSort::Custom => "The order you arranged yourself by dragging.",
+  }
+}
+
+const SORTS: [(SidebarSort, &str, &str); 3] = [
+  (SidebarSort::LastListened, "last-listened", "Last listened"),
+  (SidebarSort::Name, "name", "Name"),
+  (SidebarSort::Custom, "custom", "Custom order"),
+];
+
+/// The sidebar's own sort.
+fn sidebar_sort_row(ui: &mut Ui, palette: &Palette, env: &Env, commands: &mut Vec<Command>) {
+  let options: Vec<(String, String)> = SORTS
+    .iter()
+    .map(|(_, value, label)| ((*value).to_owned(), (*label).to_owned()))
+    .collect();
+  let value = SORTS
+    .iter()
+    .find(|(sort, _, _)| *sort == env.tab.sort)
+    .map_or("last-listened", |(_, value, _)| *value);
   let width = prefs::segmented_width(ui, &options);
   prefs::row(
     ui,
     palette,
-    "Playlist order",
-    description,
+    "Sort by",
+    sort_description(env.tab.sort),
     &[],
     width,
     |ui| {
@@ -935,31 +998,30 @@ fn tab_order_row(ui: &mut Ui, palette: &Palette, env: &Env, commands: &mut Vec<C
         &options,
         value,
         true,
-        Id::unique("prefs-tab-order"),
+        Id::unique("prefs-sidebar-sort"),
       );
-      match picked.as_deref() {
-        Some(LIBRARY_ORDER) => commands.push(Command::PlaylistsTabOrder(TabOrder::Library)),
-        Some(LAST_LISTENED) => commands.push(Command::PlaylistsTabOrder(TabOrder::LastListened)),
-        _ => {}
+      if let Some((sort, _, _)) = SORTS.iter().find(|(_, v, _)| Some(*v) == picked.as_deref()) {
+        commands.push(Command::SidebarSort(*sort));
       }
     },
   );
 }
 
-const LIBRARY_ORDER: &str = "library";
-const LAST_LISTENED: &str = "last-listened";
-
-/// Pinned playlists above the others in the Playlists tab; only "Last listened" has a use for it,
-/// so the switch is greyed out with "Library order" (which follows the Library page's pins).
-fn pinned_first_row(ui: &mut Ui, palette: &Palette, env: &Env, commands: &mut Vec<Command>) {
-  let enabled = env.tab.order == TabOrder::LastListened;
+/// Pinned playlists above the others in the sidebar's own order; Custom order lifts none (as the
+/// Library page's), so the whole row is greyed out there.
+fn sidebar_pinned_row(ui: &mut Ui, palette: &Palette, env: &Env, commands: &mut Vec<Command>) {
+  let enabled = env.tab.sort != SidebarSort::Custom;
   // The whole row greys out, as the Local files rows do, not only its switch.
   ui.add_enabled_ui(enabled, |ui| {
     prefs::row(
       ui,
       palette,
       "Pinned playlists first",
-      "Keeps pinned playlists above the others.",
+      if enabled {
+        "Keeps pinned playlists above the others."
+      } else {
+        "Not used with Custom order."
+      },
       &[],
       40.0,
       |ui| {
@@ -970,34 +1032,32 @@ fn pinned_first_row(ui: &mut Ui, palette: &Palette, env: &Env, commands: &mut Ve
           enabled,
           Id::unique("prefs-pinned-first"),
         ) {
-          commands.push(Command::PlaylistsPinnedFirst(next));
+          commands.push(Command::SidebarPinnedFirst(next));
         }
       },
     );
   });
 }
 
-/// The Library's folders-first switch (its sort menu has the same one).
+/// The Library page's folders-first switch (its sort menu has the same one); it says so while the
+/// sidebar follows it.
 fn folders_row(ui: &mut Ui, palette: &Palette, env: &Env, commands: &mut Vec<Command>) {
-  prefs::row(
-    ui,
-    palette,
-    "Folders first",
-    "The Library lists playlist folders before the playlists, whatever the sort.",
-    &[],
-    40.0,
-    |ui| {
-      if let Some(next) = prefs::switch(
-        ui,
-        palette,
-        env.folders_first,
-        true,
-        Id::unique("prefs-folders-first"),
-      ) {
-        commands.push(Command::FoldersFirst(next));
-      }
-    },
-  );
+  let description = if env.tab.follow {
+    "Lists folders above the playlists on the Library page. The sidebar follows this too."
+  } else {
+    "Lists folders above the playlists on the Library page."
+  };
+  prefs::row(ui, palette, "Folders first", description, &[], 40.0, |ui| {
+    if let Some(next) = prefs::switch(
+      ui,
+      palette,
+      env.folders_first,
+      true,
+      Id::unique("prefs-folders-first"),
+    ) {
+      commands.push(Command::FoldersFirst(next));
+    }
+  });
 }
 
 /// How far one wheel notch scrolls the pages.

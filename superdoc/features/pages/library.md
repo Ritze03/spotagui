@@ -48,7 +48,7 @@ The saved music of the user as a grid of cover cards: Playlists (with Spotify's 
   playlist when the playing context changes to it (`playing_started`). Opening its page stamps
   nothing: a playlist that was only viewed is not "recently played" (round 4, N14); stamps saved
   for opened pages by older versions stay. Why: the engine has no per-playlist play time.
-- The left column's Playlists tab follows this sort and "Folders first" by default ("Library order"). Preferences > Library > Sidebar can set it to "Last listened" instead (newest play first, `now/rail.rs:level_order`, from the same `played` map; see [now-column.md](../shell/now-column.md)), which then ignores this page's sort, Custom included. `arrange` itself still orders this page and the default tab.
+- The sidebar's Playlists tab follows this sort and "Folders first" while "Same order as the Library page" is on (the default), and stops following when it is off: Preferences > Library > Sidebar then gives it its own sort (Last listened, Name, Custom order), pins and folders-first (`pages::Sidebar::resolve`; see [now-column.md](../shell/now-column.md)). Nothing set for the sidebar changes this page's sort or "Folders first"; changing them here moves the sidebar only while it follows. `arrange` itself orders this page, the followed sidebar and the sidebar's own Custom order.
 - "Folders first" lives in `settings.yml` (`folders_first`, default on). The sort menu entry and the
   Preferences row both send `Command::FoldersFirst`; `Window::ui` copies the setting into
   `library::State` each frame, so the settings are the single source.

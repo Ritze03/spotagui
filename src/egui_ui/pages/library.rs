@@ -74,29 +74,86 @@ pub enum Sort {
   Recent,
 }
 
-/// How the left column's Playlists tab is ordered (Preferences > Library > Sidebar).
+/// The sidebar's own sort, used when it does not follow the Library page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TabOrder {
-  /// The Library page's order, its sort and "Folders first" included.
+pub enum SidebarSort {
+  /// The playlist played most recently first (`now/rail.rs:own_level`); Liked Songs stays first.
   #[default]
-  Library,
-  /// The playlist played most recently first (`now/rail.rs:level_order`); Liked Songs stays first.
   LastListened,
+  Name,
+  /// The rootlist's own order, draggable.
+  Custom,
 }
 
-/// The Playlists tab's order and whether pinned playlists lead it (only "Last listened" reads it).
+/// The sidebar's settings (Preferences > Library > Sidebar): follow the Library page, or use
+/// its own sort, pins and folders-first. The own values are kept while it follows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PlaylistsTab {
-  pub order: TabOrder,
+pub struct Sidebar {
+  pub follow: bool,
+  pub sort: SidebarSort,
   pub pinned_first: bool,
+  pub folders_first: bool,
 }
 
-impl Default for PlaylistsTab {
+impl Default for Sidebar {
   fn default() -> Self {
-    PlaylistsTab {
-      order: TabOrder::Library,
+    Sidebar {
+      follow: true,
+      sort: SidebarSort::LastListened,
       pinned_first: true,
+      folders_first: false,
+    }
+  }
+}
+
+/// How one level of the sidebar is ranked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ranking {
+  /// [`arrange`] with this sort (the Library page's, or the sidebar's own Custom order).
+  Page(Sort),
+  LastListened,
+  Name,
+}
+
+/// What the sidebar draws, from the switch, the Library page's [`Order`] and its own values: the
+/// one place that decides, so the list, the drag and the notice cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SidebarOrder {
+  pub ranking: Ranking,
+  /// Pinned playlists lead (read by Last listened and Name; the Library order has its own).
+  pub pinned_first: bool,
+  pub folders_first: bool,
+  /// Following the Library page.
+  pub follows: bool,
+}
+
+impl SidebarOrder {
+  /// The rootlist's own order, the only one whose rows can be dragged.
+  pub fn custom(&self) -> bool {
+    self.ranking == Ranking::Page(Sort::Custom)
+  }
+}
+
+impl Sidebar {
+  pub fn resolve(&self, page: Order) -> SidebarOrder {
+    if self.follow {
+      return SidebarOrder {
+        ranking: Ranking::Page(page.sort),
+        pinned_first: true,
+        folders_first: page.folders_first,
+        follows: true,
+      };
+    }
+    SidebarOrder {
+      ranking: match self.sort {
+        SidebarSort::LastListened => Ranking::LastListened,
+        SidebarSort::Name => Ranking::Name,
+        SidebarSort::Custom => Ranking::Page(Sort::Custom),
+      },
+      pinned_first: self.pinned_first,
+      folders_first: self.folders_first,
+      follows: false,
     }
   }
 }
@@ -128,8 +185,8 @@ pub struct State {
   sort: Sort,
   /// "Folders first" (on by default); the window seeds it from the settings and saves a change.
   pub folders_first: bool,
-  /// How the left column's Playlists tab is ordered; the window copies it from the settings.
-  pub tab: PlaylistsTab,
+  /// How the sidebar is ordered; the window copies it from the settings.
+  pub tab: Sidebar,
   /// The Local files switches; the window copies them from the settings. The Local files tile is
   /// there only with "Use local files" on.
   pub local: LocalSwitches,
@@ -171,7 +228,7 @@ impl Default for State {
       filter: String::new(),
       sort: Sort::default(),
       folders_first: true,
-      tab: PlaylistsTab::default(),
+      tab: Sidebar::default(),
       local: LocalSwitches::default(),
       folders: Vec::new(),
       synced: Vec::new(),
@@ -195,8 +252,8 @@ impl State {
     self.sort = sort;
   }
 
-  /// The sort and "Folders first" the page shows its cards in. The left column's Playlists tab
-  /// follows them in "Library order"; "Last listened" ignores them (`now/rail.rs:level_order`).
+  /// The sort and "Folders first" the page shows its cards in. The sidebar follows them while
+  /// "Same order as the Library page" is on (see [`Sidebar::resolve`]).
   pub fn order(&self) -> Order {
     Order {
       sort: self.sort,

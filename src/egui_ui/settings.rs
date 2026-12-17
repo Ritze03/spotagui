@@ -7,8 +7,8 @@
 #![allow(dead_code)]
 
 use super::nav::Page;
+use super::pages::SidebarSort;
 use super::pages::Sort as LibrarySort;
-use super::pages::TabOrder;
 use super::pages::TrackSort;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -259,11 +259,13 @@ impl Settings {
     }
   }
 
-  /// The Playlists tab's order as the window uses it.
-  pub fn playlists_tab(&self) -> super::pages::PlaylistsTab {
-    super::pages::PlaylistsTab {
-      order: self.playlists_tab_order,
-      pinned_first: self.playlists_pinned_first,
+  /// The sidebar's settings as the window uses them.
+  pub fn sidebar(&self) -> super::pages::Sidebar {
+    super::pages::Sidebar {
+      follow: self.sidebar_follow_library,
+      sort: self.sidebar_sort,
+      pinned_first: self.sidebar_pinned_first,
+      folders_first: self.sidebar_folders_first,
     }
   }
 
@@ -341,13 +343,20 @@ settings! {
   /// damaged value reads as the default, the library's own order.
   #[serde(deserialize_with = "lenient")]
   library_sort: LibrarySort = LibrarySort::default(),
-  /// How the left column's Playlists tab is ordered: the Library page's order (the default) or the
-  /// last listened playlist first. A damaged value reads as the default.
-  #[serde(deserialize_with = "lenient")]
-  playlists_tab_order: TabOrder = TabOrder::default(),
-  /// With "Last listened", pinned playlists stay above the others (on by default).
+  /// The sidebar follows the Library page's order ("Same order as the Library page", on by
+  /// default). An older file's `playlists_tab_order: last_listened` reads as off (see
+  /// [`migrate_sidebar`]); a damaged value reads as on.
   #[serde(deserialize_with = "lenient_true")]
-  playlists_pinned_first: bool = true,
+  sidebar_follow_library: bool = true,
+  /// The sidebar's own sort, used with the switch off; kept while it is on.
+  #[serde(deserialize_with = "lenient")]
+  sidebar_sort: SidebarSort = SidebarSort::LastListened,
+  /// The sidebar's own order puts pinned playlists first (on by default; Custom order ignores it).
+  #[serde(deserialize_with = "lenient_true")]
+  sidebar_pinned_first: bool = true,
+  /// The sidebar's own order puts folders first (off by default: the old tab mixed them in).
+  #[serde(deserialize_with = "lenient")]
+  sidebar_folders_first: bool = false,
   /// Local files, off by default so an update changes nothing: the music folder is read, the
   /// Library shows its card and local rows of Spotify playlists are matched only when this is on.
   /// The three below mean nothing while it is off.
@@ -406,7 +415,13 @@ pub fn load(dir: &Path) -> Settings {
   };
   match serde_yaml::from_str::<Option<Settings>>(&text) {
     // An empty file parses as nothing.
-    Ok(settings) => settings.unwrap_or_default(),
+    Ok(settings) => {
+      let mut settings = settings.unwrap_or_default();
+      if let Ok(raw) = serde_yaml::from_str::<serde_yaml::Value>(&text) {
+        migrate_sidebar(&mut settings, &raw);
+      }
+      settings
+    }
     Err(e) => {
       let bad = dir.join(format!("{FILE}.bad"));
       let moved = std::fs::rename(&path, &bad).is_ok();
@@ -420,6 +435,24 @@ pub fn load(dir: &Path) -> Settings {
         }
       );
       Settings::default()
+    }
+  }
+}
+
+/// Reads the two keys the sidebar had before it got its own settings, `playlists_tab_order`
+/// (`library` | `last_listened`) and `playlists_pinned_first`, so updating changes nothing on
+/// screen: `last_listened` comes up as the switch off with Last listened and its saved pin value.
+/// Each is read only while its new key is absent; a saved file has the new keys, which win, and
+/// is never written with the old ones.
+fn migrate_sidebar(settings: &mut Settings, raw: &serde_yaml::Value) {
+  let has = |key: &str| raw.get(key).is_some();
+  if !has("sidebar_follow_library") {
+    let old = raw.get("playlists_tab_order").and_then(|v| v.as_str());
+    settings.sidebar_follow_library = old != Some("last_listened");
+  }
+  if !has("sidebar_pinned_first") {
+    if let Some(pinned) = raw.get("playlists_pinned_first").and_then(|v| v.as_bool()) {
+      settings.sidebar_pinned_first = pinned;
     }
   }
 }
@@ -645,30 +678,99 @@ mod tests {
   }
 
   #[test]
-  fn the_playlists_tab_order_defaults_to_the_librarys_survives_a_round_trip_and_reads_damage_as_default(
-  ) {
-    let default = Settings::default().playlists_tab();
-    assert_eq!(default, crate::egui_ui::pages::PlaylistsTab::default());
-    assert_eq!(default.order, TabOrder::Library);
-    assert!(default.pinned_first);
+  fn the_sidebar_defaults_to_following_the_library_and_survives_a_round_trip() {
+    let default = Settings::default().sidebar();
+    assert_eq!(default, crate::egui_ui::pages::Sidebar::default());
+    assert!(default.follow && default.pinned_first && !default.folders_first);
+    assert_eq!(default.sort, SidebarSort::LastListened);
+    let dir = tempfile::tempdir().unwrap();
+    let handle = SettingsHandle::new(dir.path().to_path_buf(), Settings::default());
+    handle.update(|s| {
+      s.sidebar_follow_library = false;
+      s.sidebar_sort = SidebarSort::Custom;
+      s.sidebar_pinned_first = false;
+      s.sidebar_folders_first = true;
+    });
+    handle.wait_saved();
+    let again = load(dir.path()).sidebar();
+    assert_eq!(
+      again,
+      crate::egui_ui::pages::Sidebar {
+        follow: false,
+        sort: SidebarSort::Custom,
+        pinned_first: false,
+        folders_first: true,
+      }
+    );
+  }
+
+  fn load_text(text: &str) -> Settings {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(FILE), text).unwrap();
+    load(dir.path())
+  }
+
+  #[test]
+  fn an_old_last_listened_file_comes_up_with_the_switch_off_and_the_look_it_had() {
+    let side = load_text(
+      "playlists_tab_order: last_listened
+playlists_pinned_first: false
+",
+    )
+    .sidebar();
+    assert!(!side.follow);
+    assert_eq!(side.sort, SidebarSort::LastListened);
+    assert!(!side.pinned_first);
+    assert!(!side.folders_first, "folders stay mixed in");
+  }
+
+  #[test]
+  fn an_old_library_or_missing_or_damaged_key_comes_up_following_the_library() {
+    for text in [
+      "playlists_tab_order: library
+",
+      "folders_first: false
+",
+      "playlists_tab_order: sideways
+playlists_pinned_first: sideways
+",
+      "",
+    ] {
+      let side = load_text(text).sidebar();
+      assert!(side.follow, "{text:?}");
+      assert!(side.pinned_first, "{text:?}");
+    }
+    // A damaged new value reads as its default, the others stay.
+    let side = load_text(
+      "sidebar_follow_library: sideways
+sidebar_sort: sideways
+sidebar_pinned_first: false
+",
+    )
+    .sidebar();
+    assert!(side.follow && !side.pinned_first);
+    assert_eq!(side.sort, SidebarSort::LastListened);
+  }
+
+  #[test]
+  fn a_saved_new_key_is_not_overridden_by_the_old_one_on_the_next_start() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
       dir.path().join(FILE),
-      "playlists_tab_order: sideways\nplaylists_pinned_first: sideways\nfolders_first: false\n",
+      "playlists_tab_order: last_listened\nplaylists_pinned_first: false\n",
     )
     .unwrap();
-    let loaded = load(dir.path());
-    assert_eq!(loaded.playlists_tab(), default);
-    assert!(!loaded.folders_first, "the other values are kept");
-    let handle = SettingsHandle::new(dir.path().to_path_buf(), loaded);
+    let handle = SettingsHandle::new(dir.path().to_path_buf(), load(dir.path()));
+    assert!(!handle.get().sidebar().follow);
     handle.update(|s| {
-      s.playlists_tab_order = TabOrder::LastListened;
-      s.playlists_pinned_first = false;
+      s.sidebar_follow_library = true;
+      s.sidebar_pinned_first = true;
     });
     handle.wait_saved();
-    let again = load(dir.path()).playlists_tab();
-    assert_eq!(again.order, TabOrder::LastListened);
-    assert!(!again.pinned_first);
+    let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+    assert!(!text.contains("playlists_tab_order") && !text.contains("playlists_pinned_first"));
+    let side = load(dir.path()).sidebar();
+    assert!(side.follow && side.pinned_first);
   }
 
   #[test]
