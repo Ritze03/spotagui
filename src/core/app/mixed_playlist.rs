@@ -2592,7 +2592,13 @@ impl App {
         }
       }
       Transport::Previous | Transport::ForcePrevious => {
-        if key == Transport::Previous && self.song_progress_ms >= 3_000 {
+        // The usual transport restarts the song from 3 s on, by the app's clock, and Soloist
+        // by its own: the cursor moves only when both say "go back", so a restart never
+        // leaves it a song too far back.
+        let position = self
+          .song_progress_ms
+          .max(u128::from(self.soloist_position_ms().unwrap_or(0)));
+        if key == Transport::Previous && position >= 3_000 {
           return false;
         }
         let session = self.mixed.session.as_mut().expect("checked above");

@@ -504,6 +504,19 @@ async fn native_can_claim_player_command(network: &Network) -> bool {
   }
 }
 
+/// Soloist's previous restarts a song played past this long instead of going back.
+#[cfg(feature = "soloist")]
+const SOLOIST_RESTART_MS: u64 = 3_000;
+
+/// Whether a forced previous on Soloist needs the second skip: the first only restarts a song
+/// played for 3 s or more, the second then goes back. Below that the first already goes back.
+/// An unknown position keeps both (a restart that is not followed by the skip back would defeat
+/// the force).
+#[cfg(feature = "soloist")]
+fn force_previous_needs_restart_skip(position_ms: Option<u64>) -> bool {
+  position_ms.is_none_or(|position| position >= SOLOIST_RESTART_MS)
+}
+
 /// The Soloist link, when a Spotify command goes to Soloist over its WebSocket.
 #[cfg(feature = "soloist")]
 async fn soloist_target(network: &Network) -> Option<Arc<crate::infra::soloist::SoloistLink>> {
@@ -2360,7 +2373,13 @@ impl PlaybackNetwork for Network {
     #[cfg(feature = "soloist")]
     if let Some(link) = soloist_target(self).await {
       use crate::infra::soloist::protocol::Command;
+      // Soloist's own report of the position decides: below the restart threshold the first
+      // skip already goes back, and a second would go back once more (two songs back).
+      let position = self.app.lock().await.soloist_position_ms();
       link.send(Command::SkipPrev);
+      if !force_previous_needs_restart_skip(position) {
+        return;
+      }
       // The second skip_prev moves back once the position reset to 0, off the pump.
       let app = Arc::clone(&self.app);
       tokio::spawn(async move {
@@ -3177,6 +3196,16 @@ impl PlaybackNetwork for Network {
 
 #[cfg(test)]
 mod tests {
+  #[cfg(feature = "soloist")]
+  #[test]
+  fn a_forced_previous_on_soloist_skips_twice_only_from_three_seconds_on() {
+    use super::force_previous_needs_restart_skip as two;
+    assert!(!two(Some(0)));
+    assert!(!two(Some(2_999)));
+    assert!(two(Some(3_000)));
+    assert!(two(None));
+  }
+
   use super::*;
   use rspotify::model::{
     artist::SimplifiedArtist, idtypes::TrackId, track::FullTrack, SimplifiedAlbum,

@@ -542,3 +542,44 @@ fn the_preview_after_a_walk_back_shows_the_line_ahead_and_next_plays_it() {
   assert!(next(&mut app));
   assert_eq!(words(&rx), vec!["file l2"]);
 }
+
+// The rhythm of a press every two seconds.
+
+#[test]
+fn s0_local_next_s1_heard_briefly_back_back_goes_one_song_back_with_one_forced_skip() {
+  let order = vec![sp("s0"), sp("s1"), sp("s2"), lo("l1")];
+  let (mut app, rx) = shuffled(order, "s0");
+  insert_local(&mut app, &rx, "s0", "l1");
+  holds(&mut app, "s0");
+  assert!(next(&mut app));
+  assert_eq!(words(&rx), vec!["next", "resume"]);
+  at(&mut app, sh("s1", 100_000));
+  holds(&mut app, "s1");
+  // s1 was heard for under 3 s.
+  assert!(back(&mut app));
+  assert_eq!(words(&rx), vec!["file l1"]);
+  at(&mut app, file_obs("l1", false, false));
+  assert!(back(&mut app));
+  // One forced previous (the network layer decides by Soloist's position whether a second
+  // skip is due), no plain previous, no context start.
+  assert_eq!(words(&rx), vec!["force-prev", "resume"]);
+  at(&mut app, sh("s0", 100_000));
+  assert_eq!((line(&app).position(), line(&app).len()), (0, 3));
+}
+
+#[test]
+fn a_previous_that_the_player_restarts_leaves_the_line_in_step_with_what_plays() {
+  let order = vec![sp("s0"), sp("s1"), sp("s2"), lo("z")];
+  let (mut app, rx) = shuffled(order, "s0");
+  at(&mut app, sh("s1", 100_000));
+  holds(&mut app, "s1");
+  // The cursor moves back and the player (by its own clock) only restarts s1.
+  assert!(!back(&mut app));
+  assert_eq!(line(&app).position(), 0);
+  // A Next within the patience goes to the player's own next: no song is skipped or replayed.
+  assert!(!next(&mut app));
+  assert_eq!(line(&app).position(), 1);
+  at(&mut app, sh("s2", 100_000));
+  assert_eq!((line(&app).position(), line(&app).len()), (2, 3));
+  assert!(drain(&rx).is_empty());
+}
