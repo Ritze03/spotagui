@@ -861,8 +861,8 @@ impl App {
   /// The player of whichever decoded source (local file, Subsonic, Qobuz,
   /// internet radio, or YouTube) currently owns the session, or `None` when
   /// Spotify (or nothing) owns it. All five decode through the same `LocalPlayer`
-  /// sink, so a single accessor covers transport/seek routing for every one.
-  /// Ordering mirrors [`Self::active_decoded_source`].
+  /// sink, so a single accessor covers transport/seek/volume routing for every one.
+  /// The per-source lookup is [`Self::decoded_player_of`], an exhaustive match.
   #[cfg(feature = "audio-decode")]
   pub fn active_decoded_player(&self) -> Option<&std::sync::Arc<crate::infra::audio::LocalPlayer>> {
     #[cfg(feature = "audio-decode-queue")]
@@ -874,27 +874,77 @@ impl App {
     if self.queue_now_is_spotify() {
       return None;
     }
-    #[cfg(feature = "local-files")]
-    if let Some(s) = &self.local_playback {
-      return Some(&s.player);
+    // One session at a time (`take_decoded_sessions_except`), so the order is free.
+    crate::core::source::Source::ALL
+      .iter()
+      .find_map(|source| self.decoded_player_of(*source))
+  }
+
+  /// The live session player of `source`, if it has one. The one place that
+  /// names every source's session field for a player lookup: the `match` has no
+  /// `_` arm, so a new `Source` variant does not compile until it is answered
+  /// here (a decoded source returns its `*_playback` player, anything else
+  /// `None`). That keeps a new source inside volume, transport and seek
+  /// routing instead of silently outside it.
+  #[cfg(feature = "audio-decode")]
+  pub(crate) fn decoded_player_of(
+    &self,
+    source: crate::core::source::Source,
+  ) -> Option<&std::sync::Arc<crate::infra::audio::LocalPlayer>> {
+    use crate::core::source::Source;
+    match source {
+      Source::Local => {
+        #[cfg(feature = "local-files")]
+        {
+          self.local_playback.as_ref().map(|s| &s.player)
+        }
+        #[cfg(not(feature = "local-files"))]
+        {
+          None
+        }
+      }
+      Source::Subsonic => {
+        #[cfg(feature = "subsonic")]
+        {
+          self.subsonic_playback.as_ref().map(|s| &s.player)
+        }
+        #[cfg(not(feature = "subsonic"))]
+        {
+          None
+        }
+      }
+      Source::Qobuz => {
+        #[cfg(feature = "qobuz")]
+        {
+          self.qobuz_playback.as_ref().map(|s| &s.player)
+        }
+        #[cfg(not(feature = "qobuz"))]
+        {
+          None
+        }
+      }
+      Source::Radio => {
+        #[cfg(feature = "internet-radio")]
+        {
+          self.radio_playback.as_ref().map(|s| &s.player)
+        }
+        #[cfg(not(feature = "internet-radio"))]
+        {
+          None
+        }
+      }
+      Source::YouTube => {
+        #[cfg(feature = "youtube")]
+        {
+          self.youtube_playback.as_ref().map(|s| &s.player)
+        }
+        #[cfg(not(feature = "youtube"))]
+        {
+          None
+        }
+      }
+      Source::Spotify | Source::AppleMusic => None,
     }
-    #[cfg(feature = "subsonic")]
-    if let Some(s) = &self.subsonic_playback {
-      return Some(&s.player);
-    }
-    #[cfg(feature = "qobuz")]
-    if let Some(s) = &self.qobuz_playback {
-      return Some(&s.player);
-    }
-    #[cfg(feature = "internet-radio")]
-    if let Some(s) = &self.radio_playback {
-      return Some(&s.player);
-    }
-    #[cfg(feature = "youtube")]
-    if let Some(s) = &self.youtube_playback {
-      return Some(&s.player);
-    }
-    None
   }
 
   /// The current playback position, in milliseconds, of the active *seekable*

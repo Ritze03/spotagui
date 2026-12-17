@@ -80,6 +80,20 @@ fixtures are `pub(super) fn`s in `test_support.rs`, imported as
   `active_queueable_decoded_source` (repeat/shuffle) and
   `active_source_position_ms` (seek).
 
+### Volume (`volume.rs`)
+
+- Set, increase and decrease share one commit step, `App::commit_volume`: an exhaustive `match` over
+  `PlaybackOwner` (no `_` arm). A decoded owner sets the gain directly on the active session's
+  `LocalPlayer` (`active_decoded_player`), writes `runtime_state.volume_percent`, saves it and tells MPRIS at
+  once; it never dispatches `IoEvent::ChangeVolume` (the serial pump would queue it behind starts and
+  downloads). librespot is set directly, Soloist (`hold_soloist_volume`) and an external device take the
+  coalesced Web API path (`queue_api_volume`). Apple Music keeps its own path in the callers.
+- **A new decoded source** needs one arm in `App::decoded_player_of` (an exhaustive `match` over `Source`,
+  no `_` arm): the build fails with "non-exhaustive patterns" until it answers with its `*_playback` player.
+  That one lookup serves volume, transport and seek (`active_decoded_player`). With no session yet the volume
+  is only recorded, and the source's start applies `runtime_state.volume_percent` to its new sink.
+- `LocalPlayer::set_volume` must stay non-blocking: it runs under the `App` lock. Never call a `bounded` method there.
+
 ### The mixed playlist session (`mixed_playlist.rs`)
 
 - A Spotify playlist with local entries plays in order by *watching and inserting*: Soloist (the only
