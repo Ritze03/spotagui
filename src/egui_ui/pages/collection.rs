@@ -8,6 +8,7 @@
 //! engine's content counts only for the page it belongs to, so a header is never drawn over
 //! another page's rows.
 
+use super::local_folders::{self, FolderPage};
 use super::name_dialog::{Answer, NameDialog};
 use super::table::{self, Sort};
 use super::{heading, scroll, Pick};
@@ -62,6 +63,7 @@ pub fn key_of(page: &Page) -> Option<(Kind, String)> {
     Page::Podcast(t) => Some((Kind::Podcast, t.id.clone())),
     Page::LikedSongs => Some((Kind::Liked, "liked".to_owned())),
     Page::LocalFiles => Some((Kind::Local, crate::egui_ui::model::LOCAL_KEY.to_owned())),
+    Page::LocalFolder(path) => Some((Kind::Local, super::local_folders::key_of(path))),
     Page::Home
     | Page::Library
     | Page::Lyrics
@@ -155,10 +157,19 @@ pub struct State {
   shelves_open: Vec<&'static str>,
   /// The artist's About text shows in full.
   about_open: bool,
+  /// The folder page of the Local files "Folders" view that is open (made once per folder and
+  /// scan, see `local_folders`).
+  folder: Option<Arc<FolderPage>>,
+}
+
+/// An empty row cache, for the tests of the pages that sit on this table.
+#[cfg(test)]
+pub(super) fn test_shown() -> Shown {
+  Shown::default()
 }
 
 #[derive(Default)]
-struct Shown {
+pub(super) struct Shown {
   view: Option<Arc<CollectionView>>,
   /// The dates the rows were ordered with (the engine's, by playlist position).
   info: Option<Arc<crate::egui_ui::model::InfoView>>,
@@ -168,12 +179,13 @@ struct Shown {
 }
 
 impl Shown {
-  fn rows(
+  pub(super) fn rows(
     &mut self,
     view: &Arc<CollectionView>,
     info: &Arc<crate::egui_ui::model::InfoView>,
     sort: Sort,
     filter: &str,
+    direct: Option<&[bool]>,
   ) -> &[usize] {
     // The dates only matter to a sort by them: any other order keeps its rows when they arrive.
     let dated = sort.column == table::Column::Added;
@@ -191,6 +203,13 @@ impl Shown {
     if !same {
       let added = table::added_dates(view, info);
       self.rows = table::order(view, sort, filter, &added);
+      // A folder page lists only the songs lying in the folder itself, until a filter is typed:
+      // then it searches everything below.
+      if let (Some(direct), true) = (direct, filter.trim().is_empty()) {
+        self
+          .rows
+          .retain(|&row| direct.get(row).copied().unwrap_or(false));
+      }
       self.info = Some(Arc::clone(info));
       self.view = Some(Arc::clone(view));
       self.sort = sort;
@@ -570,17 +589,30 @@ pub fn show(
   ui: &mut Ui,
   page: &Page,
   snapshot: &Snapshot,
-  state: &mut State,
+  (state, folders): (&mut State, bool),
   covers: &Covers,
   palette: &Palette,
   picks: &mut Vec<Pick>,
   commands: &mut Vec<Command>,
 ) {
   state.sync(page);
-  let content = content_of(page, snapshot);
-  let hero = hero(page, &content, snapshot);
   let key = key_of(page).map(|(_, key)| key).unwrap_or_default();
+  // The "Folders" view of the Local files page: the page of the folder, over the songs below it.
+  let folder = folders
+    .then(|| local_folders::page_for(page, &key, snapshot, &mut state.folder))
+    .flatten();
+  let content = match &folder {
+    Some(folder) => Content::Live(&folder.below),
+    None => content_of(page, snapshot),
+  };
+  let hero = match &folder {
+    Some(folder) => folder.hero(snapshot, page.kind()),
+    None => hero(page, &content, snapshot),
+  };
   scroll(ui, &format!("collection-{key}"), |ui| {
+    if let Some(folder) = &folder {
+      local_folders::crumb(ui, palette, folder, picks);
+    }
     let renamable = matches!(page, Page::Playlist(_))
       && content
         .view()
@@ -615,15 +647,24 @@ pub fn show(
     if state.shown.filter != state.filter {
       select::with(ui.ctx(), |selection| selection.clear());
     }
-    let shown = state
-      .shown
-      .rows(view, &snapshot.info, state.sort, &state.filter);
-    let artist = view.kind == Kind::Artist;
     let filtering = !state.filter.trim().is_empty();
+    if let Some(folder) = folder.as_ref().filter(|_| !filtering) {
+      local_folders::tiles(ui, palette, covers, folder, picks);
+    }
+    let shown = state.shown.rows(
+      view,
+      &snapshot.info,
+      state.sort,
+      &state.filter,
+      folder.as_ref().map(|folder| folder.direct.as_slice()),
+    );
+    let artist = view.kind == Kind::Artist;
+    // A folder that only has subfolders shows no empty table, nor a line saying it is empty.
+    let tiles_only = !filtering && folder.as_ref().is_some_and(|folder| folder.only_folders());
     if shown.is_empty() {
       // An artist with no top tracks simply has no Popular; its shelves follow.
       let nothing = !artist || filtering || (view.albums.is_empty() && view.related.is_empty());
-      if nothing {
+      if nothing && !tiles_only {
         let text = if !filtering {
           if view.kind == Kind::Local {
             local_empty_text(&snapshot.local)
@@ -1888,7 +1929,7 @@ mod tests {
           ui,
           &open,
           &snapshot,
-          &mut state,
+          (&mut state, false),
           &Covers::off(),
           &Palette::NEUTRAL,
           &mut picks,
@@ -2174,6 +2215,7 @@ mod tests {
       folder: "/music".into(),
       state: LocalState::Scanning { done: 1, total: 3 },
       songs: 3,
+      ..LocalStatus::default()
     });
     let content = content_of(&Page::LocalFiles, &snapshot);
     let hero = hero(&Page::LocalFiles, &content, &snapshot);
@@ -2201,6 +2243,7 @@ mod tests {
         folder: folder.into(),
         state,
         songs: 0,
+        ..LocalStatus::default()
       })
     };
     assert!(say(LocalState::NoFolder, "").contains("Preferences"));
@@ -2415,7 +2458,7 @@ mod tests {
           ui,
           &Page::LocalFiles,
           &snapshot,
-          &mut state,
+          (&mut state, false),
           &Covers::off(),
           &Palette::NEUTRAL,
           &mut picks,
@@ -2499,7 +2542,7 @@ mod tests {
           ui,
           &open,
           &snapshot,
-          &mut state,
+          (&mut state, false),
           &Covers::off(),
           &Palette::NEUTRAL,
           &mut picks,

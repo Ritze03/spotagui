@@ -875,13 +875,18 @@ pub fn local_page() -> CollectionView {
       let artist = ARTISTS[(n as usize / 10) % ARTISTS.len()];
       let album = format!("Album {}", n / 10 + 1);
       let name = TITLES[n as usize % TITLES.len()];
-      let uri = format!(
-        "file:///demo/Music/{}/{}/{:02}%20{}.mp3",
-        artist.replace(' ', "%20"),
-        album.replace(' ', "%20"),
-        n % 10 + 1,
-        name.replace(' ', "%20"),
-      );
+      // Mostly Artist/Album/NN Title; a few lie directly in the music folder and in an artist's
+      // folder, so a folder can hold songs beside its subfolders.
+      let file = format!("{:02}%20{}.mp3", n % 10 + 1, name.replace(' ', "%20"));
+      let artist_dir = artist.replace(' ', "%20");
+      let uri = match n {
+        0..=2 => format!("file:///demo/Music/{file}"),
+        10..=12 => format!("file:///demo/Music/{artist_dir}/{file}"),
+        _ => format!(
+          "file:///demo/Music/{artist_dir}/{}/{file}",
+          album.replace(' ', "%20")
+        ),
+      };
       TrackInfo {
         image_url: super::model::local_cover_key(&uri),
         uri: Some(uri),

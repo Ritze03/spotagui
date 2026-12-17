@@ -205,14 +205,27 @@ pub fn scroll_percent() -> u16 {
   SCROLL_PERCENT.load(Ordering::Relaxed)
 }
 
-/// The four Local files switches, as both threads read them: the window from its settings, the
-/// engine from [`super::link::Shared`].
+/// How the Local files page shows the music folder (Preferences > Library > Local files > Show as).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalView {
+  /// Every song of the folder and the folders below it in one list.
+  #[default]
+  OneList,
+  /// The folders as they are on disk: one page per folder, with its subfolders as tiles.
+  Folders,
+}
+
+/// The four Local files switches and the view, as both threads read them: the window from its
+/// settings, the engine from [`super::link::Shared`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalSwitches {
   pub enabled: bool,
   pub scan_at_start: bool,
   pub play_mixed: bool,
   pub allow_adding: bool,
+  /// "Show as": the Local files page lists the folders as on disk ([`LocalView::Folders`]).
+  pub folders: bool,
 }
 
 impl Default for LocalSwitches {
@@ -242,6 +255,7 @@ impl Settings {
       scan_at_start: self.local_scan_at_start,
       play_mixed: self.local_play_mixed,
       allow_adding: self.local_allow_adding,
+      folders: self.local_view == LocalView::Folders,
     }
   }
 
@@ -348,6 +362,10 @@ settings! {
   /// Local songs can be added to Spotify playlists (their tags go to Spotify, never the file).
   #[serde(deserialize_with = "lenient_true")]
   local_allow_adding: bool = true,
+  /// How the Local files page shows the music folder: one list (the default) or the folders as
+  /// they are on disk. A damaged value reads as the default.
+  #[serde(deserialize_with = "lenient")]
+  local_view: LocalView = LocalView::OneList,
   /// The sort each collection page was left in (a playlist sorted by Added, newest first, say),
   /// keyed by `collection::sort_key` (`playlist:<uri>`, `liked`, ...). Only the window's view is
   /// ordered: the playlist on Spotify keeps its own order. A page in its own order has no entry;
@@ -862,6 +880,23 @@ mod tests {
   }
 
   #[test]
+  fn the_local_view_defaults_to_one_list_reads_folders_and_reaches_the_switches() {
+    assert_eq!(Settings::default().local_view, LocalView::OneList);
+    assert!(!Settings::default().local_switches().folders);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(FILE), "local_view: folders\n").unwrap();
+    let loaded = load(dir.path());
+    assert_eq!(loaded.local_view, LocalView::Folders);
+    assert!(loaded.local_switches().folders);
+    std::fs::write(dir.path().join(FILE), "use_local_files: true\n").unwrap();
+    assert_eq!(
+      load(dir.path()).local_view,
+      LocalView::OneList,
+      "a missing key"
+    );
+  }
+
+  #[test]
   fn the_local_files_switches_default_to_off_on_on_on_and_a_damaged_value_reads_as_its_default() {
     let defaults = Settings::default().local_switches();
     assert_eq!(
@@ -880,10 +915,15 @@ mod tests {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
       dir.path().join(FILE),
-      "use_local_files: maybe\nlocal_scan_at_start: 7\nlocal_play_mixed: false\nviz_style: glow\n",
+      "use_local_files: maybe\nlocal_scan_at_start: 7\nlocal_play_mixed: false\nviz_style: glow\nlocal_view: sideways\n",
     )
     .unwrap();
     let loaded = load(dir.path());
+    assert_eq!(
+      loaded.local_view,
+      LocalView::OneList,
+      "a damaged view reads as the default"
+    );
     assert!(!loaded.use_local_files);
     assert!(loaded.local_scan_at_start);
     assert!(!loaded.local_play_mixed);

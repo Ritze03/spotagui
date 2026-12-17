@@ -4,6 +4,7 @@
 //! A new screen adds its view struct here, an `Arc` field on [`Snapshot`], and a
 //! builder in `publish.rs`. All of them derive serde so a later step can cache them on disk.
 
+use super::local_tree::LocalTree;
 use crate::core::plugin_api::{
   AlbumInfo, ArtistInfo, DeviceInfo, EpisodeInfo, PlaylistInfo, QueueSnapshot, ShowInfo, TrackInfo,
 };
@@ -1343,6 +1344,8 @@ pub struct LocalStatus {
   pub state: LocalState,
   /// How many songs the list holds.
   pub songs: usize,
+  /// The list's folders, made with the list ("Folders" view of the Local files page).
+  pub tree: Arc<LocalTree>,
 }
 
 impl Default for LocalStatus {
@@ -1353,6 +1356,7 @@ impl Default for LocalStatus {
       folder: String::new(),
       state: LocalState::Scanning { done: 0, total: 0 },
       songs: 0,
+      tree: Arc::default(),
     }
   }
 }
@@ -1738,6 +1742,7 @@ mod tests {
         folder: "/m".into(),
         state,
         songs,
+        ..LocalStatus::default()
       }
       .line()
     };

@@ -501,6 +501,10 @@ pub fn seed_local(snapshot: &mut Snapshot, scenario: &str) {
     folder: folder.to_owned(),
     state,
     songs: songs.len(),
+    tree: Arc::new(super::local_tree::LocalTree::build(
+      &format!("file://{DEMO_FOLDER}"),
+      &songs,
+    )),
   });
   let mut collections = (*snapshot.collections).clone();
   collections.local = Some(Arc::new(CollectionView {
