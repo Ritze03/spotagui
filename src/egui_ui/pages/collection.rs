@@ -904,8 +904,13 @@ fn hero_ui(ui: &mut Ui, palette: &Palette, covers: &Covers, hero: &Hero) {
       if hero.round { side / 2.0 } else { 18.0 },
       true,
     );
-    image_menu(ui, palette, rect, hero.image_url.as_deref(), &hero.title);
-    if let (None, Some(glyph)) = (hero.image_url.as_deref(), hero.glyph) {
+    // A glyph hero (a folder) whose picture cannot be shown has none: nothing to open.
+    let drawn = hero
+      .image_url
+      .as_deref()
+      .filter(|url| hero.glyph.is_none() || covers.get(url, Size::Large).is_some());
+    image_menu(ui, palette, rect, drawn, &hero.title);
+    if let (None, Some(glyph)) = (drawn, hero.glyph) {
       glyph.paint(
         ui.painter(),
         Rect::from_center_size(rect.center(), vec2(side * 0.444, side * 0.444)),

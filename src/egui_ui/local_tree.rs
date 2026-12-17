@@ -24,6 +24,8 @@ struct Node {
   direct: Vec<u32>,
   /// Every song in the folder and below it, as indices in the list's own order.
   below: Vec<u32>,
+  /// The folder's own `playlist-cover` picture, as a cover key (`cache::folder_art`).
+  cover: Option<String>,
 }
 
 /// The music folder's folders, each with its songs. Empty before a scan has answered.
@@ -75,6 +77,32 @@ impl LocalTree {
     LocalTree { nodes }
   }
 
+  /// Every folder of the tree below the top, by path.
+  pub fn folders(&self) -> impl Iterator<Item = &str> {
+    self
+      .nodes
+      .keys()
+      .map(String::as_str)
+      .filter(|path| !path.is_empty())
+  }
+
+  /// Gives folders their picture: `(path, key)` pairs from the scan. A path that is not a folder
+  /// of the tree, and the top, are ignored: only folders with songs below them matter, and the
+  /// top level keeps its glyph. *Why per folder only:* the user asked for a folder's own file, so
+  /// nothing is inherited from or by another folder.
+  pub fn set_covers(&mut self, found: impl IntoIterator<Item = (String, String)>) {
+    for (path, key) in found {
+      if let Some(node) = self.nodes.get_mut(&path).filter(|_| !path.is_empty()) {
+        node.cover = Some(key);
+      }
+    }
+  }
+
+  /// The cover key of the subfolder `path` (`None` for the top and for a folder without one).
+  pub fn cover(&self, path: &str) -> Option<&str> {
+    self.nodes.get(path)?.cover.as_deref()
+  }
+
   /// The folder itself when it is in the tree, else its nearest parent that is, else the top.
   /// *Why:* a folder can vanish between two scans, and a remembered one may no longer exist.
   pub fn nearest<'a>(&self, path: &'a str) -> &'a str {
@@ -120,7 +148,7 @@ impl LocalTree {
       uri: format!("{FOLDER_URI}{path}"),
       name: Self::name(path),
       sub: super::catalogue::count_label(self.below(path).len() as u32, "song", "songs"),
-      image_url: None,
+      image_url: self.cover(path).map(str::to_owned),
       pinned: false,
     }
   }
@@ -264,5 +292,47 @@ mod tests {
     assert!(!card.uri.starts_with("spotify:"));
     assert_eq!(folder_of(&card.uri), Some("a/b"));
     assert_eq!(folder_of("spotify:user:me:folder:f"), None);
+  }
+
+  #[test]
+  fn a_folder_cover_goes_on_that_folders_tile_only_and_never_on_the_top_or_a_stranger() {
+    let mut tree = tree(&[
+      "a/b/1.mp3",
+      "a/2.mp3",
+      "c/3.mp3",
+      "x/Live/4.mp3",
+      "y/Live/5.mp3",
+    ]);
+    tree.set_covers([
+      (
+        "a".to_owned(),
+        "foldercover:1:file:///music/a/playlist-cover.png".to_owned(),
+      ),
+      (
+        "".to_owned(),
+        "foldercover:1:file:///music/playlist-cover.png".to_owned(),
+      ),
+      (
+        "nowhere".to_owned(),
+        "foldercover:1:file:///music/nowhere/playlist-cover.png".to_owned(),
+      ),
+      (
+        "y/Live".to_owned(),
+        "foldercover:2:file:///music/y/Live/playlist-cover.jpg".to_owned(),
+      ),
+    ]);
+    assert_eq!(
+      tree.tile("a").image_url.as_deref(),
+      Some("foldercover:1:file:///music/a/playlist-cover.png")
+    );
+    // Not inherited by a subfolder, nor from it.
+    assert_eq!(tree.tile("a/b").image_url, None);
+    assert_eq!(tree.tile("c").image_url, None);
+    assert_eq!(tree.cover(""), None, "the top keeps its glyph");
+    assert_eq!(tree.cover("nowhere"), None);
+    // Two folders with one name at different places keep their own.
+    assert_eq!(tree.tile("x/Live").image_url, None);
+    assert!(tree.tile("y/Live").image_url.is_some());
+    assert_eq!(tree.folders().count(), 7);
   }
 }

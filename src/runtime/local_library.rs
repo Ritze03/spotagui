@@ -7,6 +7,7 @@
 //! (`Collections.local` and `Snapshot.local`); the view rules are in `egui_ui::model`.
 
 use crate::core::plugin_api::TrackInfo;
+use crate::egui_ui::cache::folder_art;
 use crate::egui_ui::link::Shared;
 use crate::egui_ui::local_match::Matcher;
 use crate::egui_ui::local_tree::LocalTree;
@@ -27,6 +28,12 @@ pub(super) enum Event {
     generation: u64,
     done: usize,
     total: usize,
+  },
+  /// The `playlist-cover` pictures the scan of `generation` found, as `(folder path, cover key)`;
+  /// sent just before its `Done`, found on the same blocking thread.
+  Covers {
+    generation: u64,
+    found: Vec<(String, String)>,
   },
   /// The scan of `generation` ended: its songs, or `None` when the folder could not be read,
   /// and the matcher for local rows of Spotify playlists, built over the songs by the scan itself.
@@ -56,6 +63,8 @@ pub(super) struct Library {
   /// spotagui starts" is about this first look only.
   launch: bool,
   view: Arc<CollectionView>,
+  /// The folder pictures of the running scan, waiting for its `Done`.
+  covers: Vec<(String, String)>,
   /// Resolves the local rows of Spotify playlists to the files of `view` (the `Publisher` takes it
   /// from [`Library::matcher`]).
   matcher: Matcher,
@@ -76,6 +85,7 @@ impl Library {
       active: false,
       launch: true,
       view: Arc::new(view_of(Vec::new())),
+      covers: Vec::new(),
       matcher: Matcher::off(),
       playing: true,
       dirty: true,
@@ -171,6 +181,7 @@ impl Library {
       self.view = Arc::new(view_of(Vec::new()));
       self.status.tree = Arc::default();
     }
+    self.covers.clear();
     self.dirty = true;
     self.status.folder = setting.clone().unwrap_or_default();
     self.status.songs = self.view.len();
@@ -214,7 +225,7 @@ impl Library {
       // A panic in the scan (a file that breaks a tag reader) must still end the scan: without
       // an answer the page would say "Scanning…" for ever.
       let songs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        LocalSource::new(root)
+        LocalSource::new(root.clone())
           .all_tracks(&cancelled, &progress)
           .map_err(|e| log::info!("[local] scan failed: {e:#}"))
           .ok()
@@ -223,6 +234,10 @@ impl Library {
         log::warn!("[local] scan panicked; the folder counts as unreadable");
         None
       });
+      if let Some(songs) = songs.as_deref() {
+        let found = folder_covers(&root, songs, &cancelled);
+        let _ = tx.send(Event::Covers { generation, found });
+      }
       let matcher = songs.as_deref().map(Matcher::build);
       let _ = tx.send(Event::Done {
         generation,
@@ -246,6 +261,12 @@ impl Library {
           return false;
         }
         self.status.state = LocalState::Scanning { done, total };
+      }
+      Event::Covers { generation, found } => {
+        if generation == current {
+          self.covers = found;
+        }
+        return false;
       }
       Event::Done {
         generation,
@@ -282,14 +303,16 @@ impl Library {
 
   /// The folders of `songs`, below the music folder the scan read (the setting, `~` expanded).
   /// Built once per scan, here, so the window never walks the list for it.
-  fn tree_of(&self, songs: &[TrackInfo]) -> LocalTree {
+  fn tree_of(&mut self, songs: &[TrackInfo]) -> LocalTree {
     let root = self
       .folder
       .as_ref()
       .and_then(|setting| setting.as_deref())
       .map(|text| expand_home(text, self.home.as_deref()));
     let uri = root.and_then(|root| url::Url::from_file_path(root).ok());
-    LocalTree::build(uri.as_ref().map_or("", url::Url::as_str), songs)
+    let mut tree = LocalTree::build(uri.as_ref().map_or("", url::Url::as_str), songs);
+    tree.set_covers(std::mem::take(&mut self.covers));
+    tree
   }
 
   /// What resolves a local row of a Spotify playlist to a file of the list.
@@ -321,6 +344,33 @@ impl Library {
   fn songs(&self) -> usize {
     self.view.len()
   }
+}
+
+/// The `playlist-cover` picture of each folder of `songs` below `root` that holds one, as
+/// `(folder path in the tree, cover key)`. Reads the folders on the calling (blocking) thread.
+fn folder_covers(
+  root: &std::path::Path,
+  songs: &[TrackInfo],
+  cancelled: &dyn Fn() -> bool,
+) -> Vec<(String, String)> {
+  let Ok(root) = url::Url::from_file_path(root) else {
+    return Vec::new();
+  };
+  let root = root.as_str().trim_end_matches('/');
+  let tree = LocalTree::build(root, songs);
+  let mut found = Vec::new();
+  for path in tree.folders() {
+    if cancelled() {
+      break;
+    }
+    let dir = url::Url::parse(&format!("{root}/{path}"))
+      .ok()
+      .and_then(|uri| uri.to_file_path().ok());
+    if let Some(key) = dir.and_then(|dir| folder_art::find_in(&dir)) {
+      found.push((path.to_owned(), key));
+    }
+  }
+  found
 }
 
 impl Drop for Library {
@@ -780,5 +830,95 @@ mod tests {
       1,
       "the Local files page still lists and plays them"
     );
+  }
+
+  /// Writes a 4x4 picture of `format` (the file's contents), for the cover tests.
+  fn picture(path: &std::path::Path, format: image::ImageFormat) {
+    let image =
+      image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(4, 4, image::Rgb([9, 99, 199])));
+    let mut out = Vec::new();
+    image
+      .write_to(&mut std::io::Cursor::new(&mut out), format)
+      .unwrap();
+    std::fs::write(path, out).unwrap();
+  }
+
+  /// A real scan finds each subfolder's own picture (any depth, odd names, no inheritance), picks
+  /// the right one of several, and a rescan sees a replaced and a deleted file.
+  #[test]
+  fn a_scan_finds_folder_pictures_and_a_rescan_sees_a_replaced_and_a_deleted_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for folder in [
+      "Band/Live",
+      "Bj\u{f6}rk 100% x",
+      "Other/Live",
+      "Plain",
+      "Top",
+    ] {
+      std::fs::create_dir_all(root.join(folder)).unwrap();
+      std::fs::write(root.join(folder).join("s.mp3"), b"nope").unwrap();
+    }
+    std::fs::write(root.join("loose.mp3"), b"nope").unwrap();
+    picture(&root.join("playlist-cover.png"), image::ImageFormat::Png);
+    picture(
+      &root.join("Band/Live/Playlist-Cover.JPEG"),
+      image::ImageFormat::Jpeg,
+    );
+    picture(
+      &root.join("Bj\u{f6}rk 100% x/playlist-cover.jpg"),
+      image::ImageFormat::Jpeg,
+    );
+    picture(
+      &root.join("Bj\u{f6}rk 100% x/playlist-cover.png"),
+      image::ImageFormat::Png,
+    );
+    picture(
+      &root.join("Top/PLAYLIST-COVER.PNG"),
+      image::ImageFormat::Png,
+    );
+    runtime().block_on(async {
+      let (tx, mut rx) = unbounded_channel();
+      let mut lib = Library::new(tx, None);
+      lib.tick(Some(&root.to_string_lossy()), switches(true, true));
+      until_done(&mut rx, &mut lib).await;
+      let tree = Arc::clone(&lib.status().tree);
+      let key = |path: &str| tree.cover(path).map(str::to_owned);
+      assert!(key("Band/Live").unwrap().ends_with("Playlist-Cover.JPEG"));
+      assert!(
+        key("Bj%C3%B6rk%20100%25%20x")
+          .unwrap()
+          .ends_with("playlist-cover.png"),
+        "png first"
+      );
+      assert!(key("Top").unwrap().ends_with("PLAYLIST-COVER.PNG"));
+      assert_eq!(key("Band"), None, "not inherited from Band/Live");
+      assert_eq!(key("Other/Live"), None, "same name elsewhere");
+      assert_eq!(key("Plain"), None);
+      assert_eq!(tree.cover(""), None, "the top level has no picture");
+      // Replaced under the same name: another stamp, another key.
+      let old = key("Top").unwrap();
+      let path = root.join("Top/PLAYLIST-COVER.PNG");
+      picture(&path, image::ImageFormat::Png);
+      let later =
+        std::fs::metadata(&path).unwrap().modified().unwrap() + std::time::Duration::from_secs(9);
+      std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+      std::fs::remove_file(root.join("Band/Live/Playlist-Cover.JPEG")).unwrap();
+      picture(
+        &root.join("Plain/playlist-cover.jpg"),
+        image::ImageFormat::Jpeg,
+      );
+      lib.rescan();
+      until_done(&mut rx, &mut lib).await;
+      let tree = Arc::clone(&lib.status().tree);
+      assert_ne!(tree.cover("Top").unwrap(), old);
+      assert_eq!(tree.cover("Band/Live"), None, "deleted");
+      assert!(tree.cover("Plain").is_some(), "added");
+    });
   }
 }

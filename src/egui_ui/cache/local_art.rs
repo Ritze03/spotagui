@@ -2,7 +2,10 @@
 //! `localcover:` followed by the song's exact `file://` URI wherever a cover URL goes, and the
 //! cover workers turn that into the picture's bytes through the engine's tag reader. Only this
 //! prefix reaches the disk, and only through the tag reader: the plain `file:` refusal of the
-//! host policy stays, so no key can return a file's own bytes.
+//! host policy stays, so no key can return a file's own bytes. The one exception is the narrower
+//! `foldercover:` key of [`super::folder_art`] (a subfolder's `playlist-cover.png/.jpg/.jpeg`,
+//! the user's "if there is a playlist-cover.png/jpg/jpeg in the folder ... it should take that as
+//! the cover"), which accepts only those three file names.
 //!
 //! A local picture is never stored in the disk cache: reading a tag is cheap, a stored copy would
 //! go stale when the user edits the file's picture, and thousands of local songs would push the
