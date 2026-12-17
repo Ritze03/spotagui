@@ -472,13 +472,11 @@ fn leaf_content(
         &mut out.commands,
       );
     }
-    Leaf::Playlists => {
-      prefs::heading_after(ui, palette, "Playlists tab", 0.0);
+    Leaf::Sidebar => {
       tab_order_row(ui, palette, env, &mut out.commands);
       pinned_first_row(ui, palette, env, &mut out.commands);
-      prefs::heading(ui, palette, "Library page");
-      folders_row(ui, palette, env, &mut out.commands);
     }
+    Leaf::LibraryPage => folders_row(ui, palette, env, &mut out.commands),
     Leaf::LocalFiles => music::rows(ui, view, state, palette, env, out),
     Leaf::Colours => colour_rows(ui, view, palette, env, &mut out.commands),
     Leaf::Visualizer => {
@@ -923,21 +921,29 @@ fn tab_order_row(ui: &mut Ui, palette: &Palette, env: &Env, commands: &mut Vec<C
     ),
   };
   let width = prefs::segmented_width(ui, &options);
-  prefs::row(ui, palette, "Order", description, &[], width, |ui| {
-    let picked = prefs::segmented(
-      ui,
-      palette,
-      &options,
-      value,
-      true,
-      Id::unique("prefs-tab-order"),
-    );
-    match picked.as_deref() {
-      Some(LIBRARY_ORDER) => commands.push(Command::PlaylistsTabOrder(TabOrder::Library)),
-      Some(LAST_LISTENED) => commands.push(Command::PlaylistsTabOrder(TabOrder::LastListened)),
-      _ => {}
-    }
-  });
+  prefs::row(
+    ui,
+    palette,
+    "Playlist order",
+    description,
+    &[],
+    width,
+    |ui| {
+      let picked = prefs::segmented(
+        ui,
+        palette,
+        &options,
+        value,
+        true,
+        Id::unique("prefs-tab-order"),
+      );
+      match picked.as_deref() {
+        Some(LIBRARY_ORDER) => commands.push(Command::PlaylistsTabOrder(TabOrder::Library)),
+        Some(LAST_LISTENED) => commands.push(Command::PlaylistsTabOrder(TabOrder::LastListened)),
+        _ => {}
+      }
+    },
+  );
 }
 
 const LIBRARY_ORDER: &str = "library";

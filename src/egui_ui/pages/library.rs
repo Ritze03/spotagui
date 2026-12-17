@@ -74,7 +74,7 @@ pub enum Sort {
   Recent,
 }
 
-/// How the left column's Playlists tab is ordered (Preferences > Library > Playlists).
+/// How the left column's Playlists tab is ordered (Preferences > Library > Sidebar).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TabOrder {

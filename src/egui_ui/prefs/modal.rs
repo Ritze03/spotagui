@@ -45,7 +45,8 @@ pub enum Leaf {
   #[default]
   Engine,
   Sound,
-  Playlists,
+  Sidebar,
+  LibraryPage,
   LocalFiles,
   Colours,
   Visualizer,
@@ -79,7 +80,7 @@ impl Section {
   pub fn leaves(self) -> &'static [Leaf] {
     match self {
       Section::Playback => &[Leaf::Engine, Leaf::Sound],
-      Section::Library => &[Leaf::Playlists, Leaf::LocalFiles],
+      Section::Library => &[Leaf::Sidebar, Leaf::LibraryPage, Leaf::LocalFiles],
       Section::Appearance => &[Leaf::Colours, Leaf::Visualizer, Leaf::Lyrics],
       Section::Controls => &[Leaf::Keys],
       Section::System => &[Leaf::Storage, Leaf::Sharing],
@@ -91,7 +92,7 @@ impl Leaf {
   pub fn section(self) -> Section {
     match self {
       Leaf::Engine | Leaf::Sound => Section::Playback,
-      Leaf::Playlists | Leaf::LocalFiles => Section::Library,
+      Leaf::Sidebar | Leaf::LibraryPage | Leaf::LocalFiles => Section::Library,
       Leaf::Colours | Leaf::Visualizer | Leaf::Lyrics => Section::Appearance,
       Leaf::Keys => Section::Controls,
       Leaf::Storage | Leaf::Sharing => Section::System,
@@ -102,7 +103,8 @@ impl Leaf {
     match self {
       Leaf::Engine => "Engine",
       Leaf::Sound => "Sound",
-      Leaf::Playlists => "Playlists",
+      Leaf::Sidebar => "Sidebar",
+      Leaf::LibraryPage => "Library page",
       Leaf::LocalFiles => "Local files",
       Leaf::Colours => "Colours",
       Leaf::Visualizer => "Visualizer",

@@ -221,8 +221,8 @@ fn placement(view: &Snapshot) -> Vec<(String, Leaf)> {
     ("Glow style".into(), Leaf::Visualizer),
     ("Lyrics timing".into(), Leaf::Lyrics),
     ("Scroll speed".into(), Leaf::Keys),
-    ("Order".into(), Leaf::Playlists),
-    ("Pinned playlists first".into(), Leaf::Playlists),
+    ("Playlist order".into(), Leaf::Sidebar),
+    ("Pinned playlists first".into(), Leaf::Sidebar),
     ("Use local files".into(), Leaf::LocalFiles),
     ("Music folder".into(), Leaf::LocalFiles),
     ("Scan when spotagui starts".into(), Leaf::LocalFiles),
@@ -230,7 +230,7 @@ fn placement(view: &Snapshot) -> Vec<(String, Leaf)> {
     ("Show as".into(), Leaf::LocalFiles),
     ("Play local songs".into(), Leaf::LocalFiles),
     ("Allow adding local songs".into(), Leaf::LocalFiles),
-    ("Folders first".into(), Leaf::Playlists),
+    ("Folders first".into(), Leaf::LibraryPage),
     ("Keyboard shortcuts".into(), Leaf::Keys),
     ("Covers".into(), Leaf::Storage),
     ("Library data".into(), Leaf::Storage),
@@ -283,7 +283,7 @@ fn every_page_knows_its_category_and_is_listed_there_once() {
       leaf.name()
     );
   }
-  assert_eq!(Leaf::all().count(), 10);
+  assert_eq!(Leaf::all().count(), 11);
 }
 
 #[test]
@@ -332,8 +332,8 @@ fn clicking_a_sub_tab_switches_the_page_and_a_category_returns_to_its_last_page(
   assert!(h.has("Glow style") && !h.has("Dynamic colouring"));
   let at = h.text("Library").unwrap().center();
   h.click(at);
-  assert_eq!(h.state.leaf, Leaf::Playlists);
-  assert!(h.has("Folders first"));
+  assert_eq!(h.state.leaf, Leaf::Sidebar);
+  assert!(h.has("Pinned playlists first"));
   let at = h.text("Appearance").unwrap().center();
   h.click(at);
   assert_eq!(h.state.leaf, Leaf::Visualizer, "back on the page last used");
@@ -379,7 +379,7 @@ fn the_modal_remembers_the_page_and_each_pages_scroll_while_closed_and_reopened(
   assert!(!h.has("Player"), "the page scrolled");
   let at = h.text("Library").unwrap().center();
   h.click(at);
-  assert!(h.has("Folders first"));
+  assert!(h.has("Pinned playlists first"));
   let at = h.text("Playback").unwrap().center();
   h.click(at);
   h.settle();
@@ -1238,7 +1238,7 @@ fn the_modal_fits_and_every_page_is_reachable_on_every_window_size() {
 fn the_column_the_divider_and_the_pane_padding_add_up_to_the_modal() {
   for window in [WINDOW, egui::vec2(704.0, 464.0)] {
     let mut h = Harness::modal(snapshot(&[]), window);
-    h.state.set_leaf(Leaf::Playlists);
+    h.state.set_leaf(Leaf::LibraryPage);
     h.settle();
     let g = modal::geometry(Rect::from_min_size(Pos2::ZERO, window));
     let pane_left = g.rect.left() + g.column + 1.0;
@@ -1401,39 +1401,45 @@ fn the_key_field_save_and_clear_have_an_8_point_gap_and_the_row_has_room_under_i
   }
 }
 
-/// The modal open on Library > Playlists, with `tab` as the settings hold it.
+/// The modal open on Library > Sidebar, with `tab` as the settings hold it.
 fn playlists_page(tab: PlaylistsTab) -> Harness {
   let mut h = Harness::modal(snapshot(&[]), WINDOW);
   h.tab = tab;
   h.settle();
   let at = h.text("Library").unwrap().center();
   h.click(at);
-  assert_eq!(h.state.leaf, Leaf::Playlists);
+  assert_eq!(h.state.leaf, Leaf::Sidebar);
   h
 }
 
 #[test]
-fn the_playlists_page_has_the_tab_order_row_and_the_pinned_switch_under_their_headings() {
+fn the_sidebar_page_has_the_order_row_and_the_pinned_switch_without_headings() {
   let mut h = playlists_page(PlaylistsTab::default());
   for text in [
-    "Playlists tab",
-    "Order",
+    "Playlist order",
     "Pinned playlists first",
     "Keeps pinned playlists above the others.",
-    "Library page",
-    "Folders first",
     "The same order as the Library page.",
   ] {
     assert!(h.has(text), "{text}");
   }
+  assert!(!h.has("Playlists tab") && !h.has("Folders first"));
   let at = |h: &Harness, text: &str| h.text(text).unwrap().top();
-  assert!(at(&h, "Playlists tab") < at(&h, "Order"));
-  assert!(at(&h, "Pinned playlists first") < at(&h, "Library page"));
-  assert!(at(&h, "Library page") < at(&h, "Folders first"));
+  assert!(at(&h, "Playlist order") < at(&h, "Pinned playlists first"));
   h.tab.order = TabOrder::LastListened;
   h.settle();
   assert!(h.has("The playlist you played most recently is at the top. Liked Songs stays first."));
   assert!(!h.has("The same order as the Library page."));
+}
+
+#[test]
+fn the_library_page_sub_tab_holds_folders_first_alone() {
+  let mut h = playlists_page(PlaylistsTab::default());
+  let at = h.text("Library page").unwrap().center();
+  h.click(at);
+  assert_eq!(h.state.leaf, Leaf::LibraryPage);
+  assert!(h.has("Folders first"));
+  assert!(!h.has("Playlist order") && !h.has("Pinned playlists first"));
 }
 
 #[test]

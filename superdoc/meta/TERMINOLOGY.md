@@ -26,7 +26,7 @@ appending. This file stays in context for the whole session.
 - **collection page** — a Playlist, Album, Artist, Podcast or Liked Songs page: a cover hero plus a track table, built from a `CollectionView`.
 - **artist page** — the collection page of an artist: Popular top tracks plus discography shelves. See `superdoc/features/pages/artist.md`.
 - **strip** — ambiguous: the content area's top strip (`pages/strip.rs`: back/forward, tabs) or the small layout's now-playing strip (`bar/small.rs`). Say which.
-- **now column** — the left column (`now/`): big cover, title block, Queue | History tabs and lists.
+- **now column** — the left column (`now/`): big cover, title block, Queue | History tabs and lists. The user and Preferences call it the "sidebar".
 - **player bar** — the bottom bar (`bar/`, 88 points high): now playing, transport and scrubber, volume and device.
 - **small layout** — the "MP3 player" layout (`layout.rs:Form::Small`), one column with two screens: Player and Content (`shell.rs:Screen`).
 - **search page** — `Page::Search(query)` (`pages/search.rs`): the full results of a query in tabs, opened from the omnibox. See `superdoc/features/pages/search.md`.
