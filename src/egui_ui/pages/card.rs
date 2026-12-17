@@ -270,6 +270,8 @@ fn cover_art(
   if card.image_url.is_none() {
     let glyph = match card.kind {
       CardKind::Folder => Some(Icon::Folder),
+      // The Local files tile: a folder in the accent colour, which tells it from real folders.
+      _ if card.uri == super::library::LOCAL_URI => Some(Icon::Folder),
       CardKind::Artist => None,
       // A playlist, album or show whose picture is missing or still not made: a neutral list mark.
       _ => Some(Icon::Lyrics),
@@ -279,7 +281,11 @@ fn cover_art(
       icon.paint(
         ui.painter(),
         Rect::from_center_size(rect.center(), vec2(side, side)),
-        palette.text_2,
+        if card.uri == super::library::LOCAL_URI {
+          palette.highlight
+        } else {
+          palette.text_2
+        },
       );
     }
   }
