@@ -219,6 +219,13 @@ pub fn select_width(ui: &Ui, options: &[(String, String)]) -> f32 {
     + 8.0
 }
 
+/// The switch's knob at animation step `t` (0 off, 1 on): white when off, the glyph colour of the
+/// accent when on. Why: on the light accent track a white knob all but vanishes; `on_accent` is
+/// already the readable ink (black or white) for the accent, so a dark accent keeps a white knob.
+fn knob_colour(palette: &Palette, t: f32) -> Color32 {
+  mix(palette.knob, palette.on_accent, t)
+}
+
 /// `.sw`: a 40 by 24 switch. Returns the new value when it was clicked.
 #[allow(dead_code)] // the Preferences page takes it
 pub fn switch(ui: &mut Ui, palette: &Palette, on: bool, enabled: bool, id: Id) -> Option<bool> {
@@ -241,8 +248,11 @@ pub fn switch(ui: &mut Ui, palette: &Palette, on: bool, enabled: bool, id: Id) -
   };
   ui.painter().rect_filled(rect, 12.0, track);
   let knob_x = rect.left() + 12.0 + 16.0 * t;
-  ui.painter()
-    .circle_filled(Pos2::new(knob_x, rect.center().y), 9.0, palette.knob);
+  ui.painter().circle_filled(
+    Pos2::new(knob_x, rect.center().y),
+    9.0,
+    knob_colour(palette, t),
+  );
   (enabled && response.clicked()).then_some(!on)
 }
 
@@ -536,6 +546,21 @@ pub fn heading_after(ui: &mut Ui, palette: &Palette, text: &str, top: f32) {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn the_switch_knob_is_white_off_dark_on_a_light_accent_and_white_on_a_dark_one() {
+    let light = Palette::NEUTRAL;
+    assert_eq!(knob_colour(&light, 0.0), light.knob);
+    assert_eq!(knob_colour(&light, 1.0), light.on_accent);
+    assert!(style::contrast_ratio(knob_colour(&light, 1.0), light.accent) > 12.0);
+    let dark = Palette {
+      accent: Color32::from_rgb(30, 40, 90),
+      on_accent: Color32::WHITE,
+      ..Palette::NEUTRAL
+    };
+    assert_eq!(knob_colour(&dark, 1.0), Color32::WHITE);
+    assert!(style::contrast_ratio(knob_colour(&dark, 1.0), dark.accent) > 7.0);
+  }
 
   fn run_row(description: &str, control_width: f32) -> (Rect, Rect) {
     let ctx = egui::Context::default();
