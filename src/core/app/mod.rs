@@ -118,6 +118,7 @@ mod keep_awake;
 mod keybindings;
 mod layout;
 mod library;
+mod library_settle;
 mod localization;
 mod lyrics;
 mod models;
@@ -601,6 +602,8 @@ pub struct App {
   pub current_playlist_folder_id: usize,
   /// Incremented every time playlists are refreshed to guard stale background tasks
   pub playlist_refresh_generation: u64,
+  /// Whether the playlist data is in between a move or a refresh (`playlists_settled`).
+  library_settle: library_settle::LibrarySettle,
   /// Incremented every time the saved tracks view is reloaded to guard stale prefetch tasks
   pub saved_tracks_prefetch_generation: u64,
   pub saved_tracks_prefetch_in_flight: HashSet<u32>,

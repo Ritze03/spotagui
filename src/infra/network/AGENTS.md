@@ -74,6 +74,16 @@ worth knowing before adding an event:
   `resolve_library_move` in `infra/spotify/playlists.rs` turns it into raw indices. The MOV
   `to_index` is the gap in the list BEFORE the move, as for playlist items (verified for playlists,
   UNVERIFIED for the rootlist).
+  `App::playlists_settled()` (`core/app/library_settle.rs`) tells a frontend that draws the playlists when the data is
+  in between: page one of a refresh is published and the refresh has not finished, or a move was
+  dispatched and no refresh that began after its answer has finished (20 s limit). The hooks:
+  `get_current_user_playlists` reads `library_moves_answered()` before its request and calls
+  `begin_playlist_refresh` at page one (`playlist_refresh_failed` if page one fails);
+  `finish_playlists_fetch` calls `finish_playlist_refresh` after the final publish or the pagination
+  error (a superseded generation does nothing); `move_library_item` calls
+  `note_library_move_answered` before it dispatches the refetch, and the auth gate calls
+  `note_library_move_dropped`. When the fetched rootlist lacks an accepted move, the final publish
+  fetches once more after 1 s. A new refresh path that publishes playlists in two steps must use the same hooks.
 
 ### The deep search of a window's results page
 

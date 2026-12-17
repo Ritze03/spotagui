@@ -276,11 +276,15 @@ pub fn dress(view: &mut LibraryView, mosaics: &Mosaics) {
 }
 
 /// The Library view, and whether the playlists (its main section) came fresh from the engine.
-pub fn library_view(app: &App, before: &LibraryView) -> (LibraryView, bool) {
+/// With `hold` the playlist section (`playlists`, `custom`, `unlisted`, `editable`, `owned`) stays
+/// as `before` has it, because the engine's playlist data is in between (`App::playlists_settled`):
+/// a move's refetch publishes 50 playlists over the old tree first, which would make the grid
+/// jump. The other sections keep updating.
+pub fn library_view(app: &App, before: &LibraryView, hold: bool) -> (LibraryView, bool) {
   let library = app.library();
   let playlists_loaded = app.playlists().is_some();
   let mut view = before.clone();
-  if playlists_loaded {
+  if playlists_loaded && !hold {
     view.playlists = playlist_tree(app);
     (view.custom, view.unlisted) = custom_tree(app);
     view.editable = app
@@ -573,7 +577,7 @@ mod tests {
   fn the_library_view_carries_the_custom_tree_next_to_the_sorted_one() {
     let mut app = custom_app();
     *app.playlists_mut() = Some(Default::default());
-    let (view, fresh) = library_view(&app, &LibraryView::default());
+    let (view, fresh) = library_view(&app, &LibraryView::default(), false);
     assert!(fresh);
     assert_eq!(order_of(&view.custom), ["D", "Folder[C,A]", "B", "E"]);
     assert_eq!(view.unlisted, ["spotify:playlist:e"]);
@@ -607,7 +611,7 @@ mod tests {
       liked_total: 99,
       ..LibraryView::default()
     };
-    let (view, fresh) = library_view(&App::default(), &before);
+    let (view, fresh) = library_view(&App::default(), &before, false);
     assert!(!fresh, "nothing was fetched yet");
     assert_eq!(view, before);
   }
