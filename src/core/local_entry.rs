@@ -20,9 +20,22 @@ pub const ARTIST_JOINER: &str = ", ";
 /// The prefix of every local entry's uri.
 pub const LOCAL_URI_PREFIX: &str = "spotify:local:";
 
-/// Two durations this many seconds apart or less still name the same song: an entry made by
-/// Spotify's own app may be a second off from a duration read here.
-const DURATION_SLACK_SECONDS: u64 = 2;
+/// Two durations this many seconds apart or less name the same song when title and artists agree
+/// and the album does not settle it; the relative [`DURATION_SLACK_PERCENT`] applies when it is
+/// larger. Why wide: the seconds Spotify's own app stores for a local file are often off (2 to
+/// 3 % too long for MP3s), so a tight window refuses songs whose tags are identical.
+const DURATION_SLACK_SECONDS: u64 = 10;
+
+/// The relative form of [`DURATION_SLACK_SECONDS`]: the larger of the two applies.
+const DURATION_SLACK_PERCENT: u64 = 5;
+
+/// How much longer than the file an entry's seconds may be, in percent, when several files fit and
+/// the closest length has to pick one (see [`LocalIndex::find`]).
+const ENTRY_TOO_LONG_PERCENT: u64 = 3;
+
+/// Two candidates whose distances to the entry's length differ by this many seconds or less are
+/// equally close: nothing is chosen between them.
+const CLEAR_MARGIN_SECONDS: u64 = 2;
 
 /// File extensions a title may carry when the entry used the file name as its title.
 const AUDIO_EXTENSIONS: &[&str] = &[
@@ -233,16 +246,28 @@ impl LocalIndex {
     Self { items, by_title }
   }
 
-  /// The file this entry names: the first of four tiers that has exactly one hit decides.
+  /// The file this entry names. The tags decide; the length only guards weak matches and breaks
+  /// ties. The first of four tiers that has a hit decides:
   ///
-  /// Tier 1: title, artist, album and duration. Tier 2: title, artist and duration. Tier 3:
-  /// title and duration, when the entry has no artist. Tier 4: title alone, when the entry's
-  /// duration is unknown (0).
+  /// 1. Title, artists and album equal: a match whatever the length says. An empty album on both
+  ///    sides is no evidence and does not count here.
+  /// 2. Title and artists equal (the album differs or is empty): a match when the entry's length is
+  ///    unknown (0) or within `max(10 s, 5 %)` of the file's.
+  /// 3. The entry has no artist: title and length as in tier 2.
+  /// 4. Title alone, when the entry's length is unknown (0).
   ///
   /// The title matches the file's title, its file name, or the file name without the extension, in
-  /// any case and spacing. A duration is the same within [`DURATION_SLACK_SECONDS`], and an
-  /// unknown one (0) matches any. Several hits in a tier end the search with no answer, unless they
-  /// are copies of one song (same title, artists, album and seconds): then the first wins.
+  /// any case and spacing.
+  ///
+  /// Several hits in a tier: copies of one song (same title, artists, album and seconds) give the
+  /// first. Otherwise the file whose length is closest to the entry's wins, where "distance" is
+  /// how far the file's length lies outside `[entry - 3 %, entry]`: an entry may be up to about 3 %
+  /// too long (Spotify's own app over-counts MP3s), never too short. If the best two are within
+  /// 2 s of equally close, or the entry has no length, there is no answer.
+  ///
+  /// Why not just a wide tolerance: the stored length can be off by an unknown amount, while three
+  /// equal tags name the song, and for the weaker tiers the length is what keeps another song of
+  /// the same name away (a live version, a cover by the same artist).
   pub fn find(&self, entry: &LocalEntry) -> Option<usize> {
     let mut hits: Vec<usize> = title_forms(&entry.title, "")
       .iter()
@@ -258,13 +283,18 @@ impl LocalIndex {
     let artist = artist_key([entry.artist.as_str()]);
     let album = normalise(&entry.album);
     let duration_ok = |item: &Indexed| {
-      entry.seconds == 0 || item.seconds.abs_diff(entry.seconds) <= DURATION_SLACK_SECONDS
+      let slack =
+        DURATION_SLACK_SECONDS.max(item.seconds.max(entry.seconds) * DURATION_SLACK_PERCENT / 100);
+      entry.seconds == 0 || item.seconds.abs_diff(entry.seconds) <= slack
     };
     type Tier<'t> = Box<dyn Fn(&Indexed) -> bool + 't>;
-    let mut tiers: Vec<Tier<'_>> = vec![
-      Box::new(|item| item.artist == artist && item.album == album && duration_ok(item)),
-      Box::new(|item| item.artist == artist && duration_ok(item)),
-    ];
+    let mut tiers: Vec<Tier<'_>> = Vec::new();
+    if !album.is_empty() {
+      tiers.push(Box::new(|item| {
+        item.artist == artist && item.album == album
+      }));
+    }
+    tiers.push(Box::new(|item| item.artist == artist && duration_ok(item)));
     if artist.is_empty() {
       tiers.push(Box::new(duration_ok));
     }
@@ -289,11 +319,36 @@ impl LocalIndex {
               && item.album == head.album
               && item.seconds == head.seconds
           });
-          return copies.then_some(*first);
+          if copies {
+            return Some(*first);
+          }
+          return self.closest(&found, entry.seconds);
         }
       }
     }
     None
+  }
+
+  /// The one of `found` whose length is clearly closest to `seconds`, or none (see [`Self::find`]).
+  fn closest(&self, found: &[usize], seconds: u64) -> Option<usize> {
+    if seconds == 0 {
+      return None;
+    }
+    let low = seconds * (100 - ENTRY_TOO_LONG_PERCENT) / 100;
+    let distance = |at: usize| {
+      let own = self.items[at].seconds;
+      if own > seconds {
+        own - seconds
+      } else {
+        low.saturating_sub(own)
+      }
+    };
+    let mut ranked: Vec<(u64, usize)> = found.iter().map(|&at| (distance(at), at)).collect();
+    ranked.sort_unstable();
+    match ranked.as_slice() {
+      [(best, at), (next, _), ..] if next.abs_diff(*best) > CLEAR_MARGIN_SECONDS => Some(*at),
+      _ => None,
+    }
   }
 }
 
@@ -439,18 +494,110 @@ mod tests {
   }
 
   #[test]
-  fn a_second_or_two_of_difference_still_matches_but_three_does_not() {
+  fn equal_tags_match_whatever_the_length_says() {
+    let a = artists(&["X"]);
+    let files = [file("Song", &a, "Album", 280_200)];
+    // Spotify's own app stored 287 s for a 280.2 s file.
+    assert_eq!(
+      find_match(&entry("X", "Album", "Song", 287), &files),
+      Some(0)
+    );
+    assert_eq!(
+      find_match(&entry("X", "Album", "Song", 900), &files),
+      Some(0),
+      "three equal tags name the song even far off"
+    );
+  }
+
+  #[test]
+  fn an_empty_album_on_both_sides_is_no_evidence() {
+    let a = artists(&["X"]);
+    let files = [file("Song", &a, "", 200_000)];
+    assert_eq!(find_match(&entry("X", "", "Song", 204), &files), Some(0));
+    assert_eq!(
+      find_match(&entry("X", "", "Song", 260), &files),
+      None,
+      "the length guards it like any weak match"
+    );
+  }
+
+  #[test]
+  fn title_and_artist_with_another_album_need_a_near_length() {
     let a = artists(&["X"]);
     let files = [file("Song", &a, "Album", 200_000)];
     assert_eq!(
-      find_match(&entry("X", "Album", "Song", 202), &files),
+      find_match(&entry("X", "Other", "Song", 204), &files),
       Some(0)
     );
     assert_eq!(
-      find_match(&entry("X", "Album", "Song", 198), &files),
+      find_match(&entry("X", "Other", "Song", 196), &files),
       Some(0)
     );
-    assert_eq!(find_match(&entry("X", "Album", "Song", 203), &files), None);
+    assert_eq!(find_match(&entry("X", "Other", "Song", 260), &files), None);
+    assert_eq!(
+      find_match(&entry("X", "Other", "Song", 0), &files),
+      Some(0),
+      "an unknown length is not a guard"
+    );
+  }
+
+  #[test]
+  fn the_slack_is_five_percent_for_long_songs() {
+    let a = artists(&["X"]);
+    let files = [file("Long", &a, "Album", 600_000)];
+    assert_eq!(find_match(&entry("X", "", "Long", 628), &files), Some(0));
+    assert_eq!(find_match(&entry("X", "", "Long", 640), &files), None);
+  }
+
+  #[test]
+  fn a_studio_and_a_live_version_are_told_apart_by_length() {
+    let a = artists(&["X"]);
+    let files = [
+      file("Song", &a, "Live Night", 262_000),
+      file("Song", &a, "Studio Disc", 200_000),
+    ];
+    // The entry is 2.4 % too long for the studio file and names an album neither file has.
+    assert_eq!(
+      find_match(&entry("X", "Best Of", "Song", 205), &files),
+      Some(1)
+    );
+    assert_eq!(
+      find_match(&entry("X", "Best Of", "Song", 268), &files),
+      Some(0)
+    );
+    assert_eq!(
+      find_match(&entry("X", "Studio Disc", "Song", 999), &files),
+      Some(1),
+      "an equal album decides at once"
+    );
+  }
+
+  #[test]
+  fn two_equally_close_different_songs_give_none() {
+    let a = artists(&["X"]);
+    let files = [
+      file("Song", &a, "One", 200_000),
+      file("Song", &a, "Two", 201_000),
+    ];
+    assert_eq!(
+      find_match(&entry("X", "Best Of", "Song", 201), &files),
+      None
+    );
+    assert_eq!(find_match(&entry("X", "Best Of", "Song", 0), &files), None);
+  }
+
+  #[test]
+  fn an_entry_without_an_artist_uses_the_same_slack_and_stays_ambiguous() {
+    let a = artists(&["X"]);
+    let b = artists(&["Y"]);
+    let one = [file("Song", &a, "Album", 200_000)];
+    assert_eq!(find_match(&entry("", "", "Song", 207), &one), Some(0));
+    assert_eq!(find_match(&entry("", "", "Song", 230), &one), None);
+    let two = [
+      file("Song", &a, "Album", 200_000),
+      file("Song", &b, "Album", 201_000),
+    ];
+    assert_eq!(find_match(&entry("", "", "Song", 202), &two), None);
   }
 
   #[test]
