@@ -36,3 +36,5 @@
   `LocalPlayer` wait runs off the `App` lock (`stop_detached`,
   `stop_detached_holding`, `spawn_blocking`): the runner takes that lock on
   every frame.
+
+- `LocalPlayer::set_volume` is the one call here that `App` makes under its own lock (`App::commit_volume`, so the gain is immediate): it stores atomics and sets the rodio player's gain, never waits on the audio thread, and works on a lost or reopening sink. Keep it that way; a call that waits goes through `bounded`.

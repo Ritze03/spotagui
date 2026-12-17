@@ -44,7 +44,7 @@ use std::sync::mpsc::Sender;
 #[cfg(any(feature = "queue", all(feature = "mpris", target_os = "linux")))]
 use std::sync::Arc;
 use std::{
-  cmp::{max, min},
+  cmp::min,
   collections::HashSet,
   time::{Duration, Instant},
 };
