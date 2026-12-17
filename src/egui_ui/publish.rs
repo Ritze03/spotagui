@@ -232,6 +232,10 @@ pub struct Publisher {
   backfill: Backfill,
   /// The credits read for the playing tracks so far (a handful: it is cleared when it grows).
   credits: std::collections::HashMap<String, Credits>,
+  /// The uri the memory lookup of the playing track last missed (`MemoryLookup`).
+  lookup: MemoryLookup,
+  /// The local song held on screen while the player still holds the old Spotify song (`Bridge`).
+  bridge: Bridge,
   /// The track whose credits were asked for last: asked once, whatever the answer.
   credits_asked: Option<String>,
   /// A credits lookup came back: the playback view is rebuilt.
@@ -283,6 +287,8 @@ impl Publisher {
       recents_moved: false,
       backfill: Backfill::default(),
       credits: Default::default(),
+      lookup: MemoryLookup::default(),
+      bridge: Bridge::default(),
       credits_asked: None,
       credits_moved: false,
       info_watch: Vec::new(),
@@ -552,6 +558,14 @@ impl Publisher {
     if std::mem::take(&mut self.credits_moved) {
       changes.playback = true;
     }
+    // A song the lookup missed may be in the queue or the table by now.
+    if changes.queue || changes.table {
+      self.lookup.forget();
+    }
+    // The held local song's limit ran out: the build shows what the player reports.
+    if self.bridge.due(now) {
+      changes.playback = true;
+    }
     // A playlist page's local entries are recorded under the engine's `track_info_revision`,
     // which also moves for details and features: only a playlist with local rows is rebuilt for it.
     let info_revision = app.track_info_revision();
@@ -591,7 +605,16 @@ impl Publisher {
     // The library moves the playing playlist's cover in, so it rebuilds this view too; one that
     // came out the same publishes nothing.
     let engine_playback = (changes.playback || changes.connection)
-      .then(|| playback_view(app, &self.mosaics, &self.credits))
+      .then(|| {
+        playback_view(
+          app,
+          &self.mosaics,
+          &self.credits,
+          &mut self.lookup,
+          &mut self.bridge,
+          now,
+        )
+      })
       .filter(|view| self.playback.as_deref() != Some(view))
       .map(Arc::new);
     // What the window shows now is last session's, still marked stale: the engine may hold
@@ -992,6 +1015,9 @@ fn playback_view(
   app: &App,
   mosaics: &Mosaics,
   credits: &std::collections::HashMap<String, Credits>,
+  lookup: &mut MemoryLookup,
+  bridge: &mut Bridge,
+  now: Instant,
 ) -> PlaybackView {
   let (snapshot, volume, device, liked, quality, _context) = app.playback_view();
   let known = snapshot
@@ -1014,8 +1040,23 @@ fn playback_view(
       .unwrap_or_default(),
   });
   if let Some(item) = item.as_mut() {
-    show_known(item, reported.as_deref(), |uri| known_track(app, uri));
-    dress_song_file(item);
+    match bridge.step(item, reported.as_deref(), app.mixed_target(), now) {
+      Bridged::Pass => {
+        show_known(item, reported.as_deref(), |uri| {
+          lookup.find(uri, |uri| known_track(app, uri))
+        });
+        dress_song_file(item);
+      }
+      Bridged::Keep(local) => *item = local,
+      Bridged::Target(uri, local) => match lookup.find(&uri, |uri| known_track(app, uri)) {
+        Some(track) => {
+          adopt(item, &uri, &track);
+          item.image_url = track.image_url.clone();
+          item.is_playing = local.is_playing;
+        }
+        None => *item = local,
+      },
+    }
   }
   // A file of a playlist that mixes Spotify songs with local files plays from that playlist
   // (the engine has no context for the file): the line names it, and its row is marked.
@@ -1100,13 +1141,7 @@ fn show_known(
     return false;
   };
   if switched {
-    item.title = track.name.clone();
-    item.artists = track.artists.clone();
-    item.album = track.album.clone();
-    item.duration_ms = u32::try_from(track.duration_ms).unwrap_or(u32::MAX);
-    item.uri = Some(uri);
-    item.album_id = track.album_id.clone();
-    item.artist_refs = track.artist_refs.clone();
+    adopt(item, &uri, &track);
   }
   if track.image_url.is_some() {
     item.image_url = track.image_url.clone();
@@ -1114,8 +1149,124 @@ fn show_known(
   true
 }
 
+/// `item` becomes the known `track` (title, artists, album, length and credits' ids).
+fn adopt(item: &mut NowPlaying, uri: &str, track: &TrackInfo) {
+  item.title = track.name.clone();
+  item.artists = track.artists.clone();
+  item.album = track.album.clone();
+  item.duration_ms = u32::try_from(track.duration_ms).unwrap_or(u32::MAX);
+  item.uri = Some(uri.to_owned());
+  item.album_id = track.album_id.clone();
+  item.artist_refs = track.artist_refs.clone();
+}
+
+/// The memory lookup of a playing track, asked once per uri: a miss is remembered until the
+/// queue or the table moves, so an unchanged uri costs nothing on the builds that follow.
+#[derive(Default)]
+struct MemoryLookup {
+  missed: Option<String>,
+}
+
+impl MemoryLookup {
+  fn find(&mut self, uri: &str, find: impl FnOnce(&str) -> Option<TrackInfo>) -> Option<TrackInfo> {
+    if self.missed.as_deref() == Some(uri) {
+      return None;
+    }
+    let found = find(uri);
+    if found.is_none() {
+      self.missed = Some(uri.to_owned());
+    }
+    found
+  }
+
+  fn forget(&mut self) {
+    self.missed = None;
+  }
+}
+
+/// How long the local song stays on screen after its end while the player still holds the old
+/// Spotify song; then whatever the player reports shows.
+const BRIDGE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What a mixed playlist's step from a local song to a Spotify song shows meanwhile. The decoded
+/// session is dropped before the player reports the new song, and the player still holds the old
+/// (paused) one, so without this the window would show that old song for a moment, with the
+/// title typed out and the cover revealed twice.
+#[derive(Default)]
+struct Bridge {
+  /// The Spotify song the player held while the local song played.
+  held: Option<String>,
+  /// The local song last shown, kept on screen while the player has not reported another.
+  local: Option<NowPlaying>,
+  /// Since when the player is seen still holding `held` after the local song.
+  since: Option<Instant>,
+}
+
+enum Bridged {
+  /// Show what the engine reports.
+  Pass,
+  /// Keep showing the local song.
+  Keep(NowPlaying),
+  /// Show the song the session sends the player to (the local one if it is not known).
+  Target(String, NowPlaying),
+}
+
+impl Bridge {
+  fn clear(&mut self) {
+    *self = Bridge::default();
+  }
+
+  /// The hold has run out and wants a rebuild to end it.
+  fn due(&self, now: Instant) -> bool {
+    self
+      .since
+      .is_some_and(|since| now.saturating_duration_since(since) >= BRIDGE_LIMIT)
+  }
+
+  /// `arriving` is `App::mixed_target`: a mixed session plays a Spotify song. With none, or when
+  /// the player reports a song other than the held one, or nothing, the hold ends: a stop or an
+  /// error is never covered.
+  fn step(
+    &mut self,
+    item: &NowPlaying,
+    reported: Option<&str>,
+    arriving: Option<Option<String>>,
+    now: Instant,
+  ) -> Bridged {
+    let uri = item.uri.as_deref();
+    if uri.is_some_and(|uri| uri.starts_with("file:")) {
+      let mut local = item.clone();
+      dress_song_file(&mut local);
+      *self = Bridge {
+        held: reported.map(str::to_owned),
+        local: Some(local),
+        since: None,
+      };
+      return Bridged::Pass;
+    }
+    let (Some(held), Some(local)) = (self.held.clone(), self.local.clone()) else {
+      return Bridged::Pass;
+    };
+    let live = reported.or(uri);
+    let target = arriving.clone().flatten();
+    if arriving.is_none()
+      || live != Some(held.as_str())
+      || target.as_deref() == Some(held.as_str())
+      || self.due(now)
+    {
+      self.clear();
+      return Bridged::Pass;
+    }
+    self.since.get_or_insert(now);
+    match target {
+      Some(target) => Bridged::Target(target, local),
+      None => Bridged::Keep(local),
+    }
+  }
+}
+
 /// A track the window already holds, by uri: the queues first, then the history, then the
-/// tracks the engine saw playing lately.
+/// tracks the engine saw playing lately, then the lists the engine holds (`App::loaded_track`).
 fn known_track(app: &App, uri: &str) -> Option<TrackInfo> {
   let spotify = app.queue.as_ref().into_iter().flat_map(|queue| {
     queue.queue.iter().filter_map(|item| match item {
@@ -1135,6 +1286,9 @@ fn known_track(app: &App, uri: &str) -> Option<TrackInfo> {
     .cloned()
     // Stepping back to a track just heard: the engine remembers the last few it saw playing.
     .or_else(|| app.recent_played_track(uri))
+    // A song of the playing playlist (its page was opened), the liked songs, an album or the last
+    // search: whatever the engine already holds in memory, never a request.
+    .or_else(|| app.loaded_track(uri))
 }
 
 /// What the playing context is called: a playlist by its name in the library, an album by the
@@ -1832,7 +1986,7 @@ mod tests {
     assert!(Changes::between(Some(&before), &after).status);
   }
 
-  fn saved_pages(dir: &std::path::Path) -> Pages {
+  pub(super) fn saved_pages(dir: &std::path::Path) -> Pages {
     Pages::open(
       dir.to_path_buf(),
       1 << 20,
@@ -1926,7 +2080,7 @@ mod tests {
   #[test]
   fn an_idle_engine_keeps_the_remembered_track_paused_and_does_not_overwrite_the_saved_one() {
     let dir = tempfile::tempdir().unwrap();
-    let pages = Arc::new(saved_pages(dir.path()));
+    let pages = Arc::new(super::tests::saved_pages(dir.path()));
     let view = playing_view();
     pages.store(
       &PageKey::Playback,
@@ -1966,7 +2120,7 @@ mod tests {
   #[test]
   fn real_playback_replaces_the_remembered_track_and_clears_the_stale_marks() {
     let dir = tempfile::tempdir().unwrap();
-    let pages = Arc::new(saved_pages(dir.path()));
+    let pages = Arc::new(super::tests::saved_pages(dir.path()));
     let shared = stale_shared(playing_view());
     let mut publisher = Publisher::new(Arc::clone(&shared), pages);
     let mut app = App::default();
@@ -1984,7 +2138,7 @@ mod tests {
   #[test]
   fn nothing_remembered_and_nothing_playing_shows_nothing_playing() {
     let dir = tempfile::tempdir().unwrap();
-    let pages = Arc::new(saved_pages(dir.path()));
+    let pages = Arc::new(super::tests::saved_pages(dir.path()));
     let shared = Shared::new(eframe::egui::Context::default());
     let mut publisher = Publisher::new(Arc::clone(&shared), pages);
     publisher.publish(&App::default(), Instant::now());
@@ -2005,7 +2159,7 @@ mod tests {
   #[test]
   fn the_first_publish_fills_the_settings_view_and_an_unchanged_one_is_not_published_again() {
     let dir = tempfile::tempdir().unwrap();
-    let pages = Arc::new(saved_pages(dir.path()));
+    let pages = Arc::new(super::tests::saved_pages(dir.path()));
     let shared = Shared::new(eframe::egui::Context::default());
     let mut publisher = Publisher::new(Arc::clone(&shared), pages);
     let app = App::default();
@@ -2081,7 +2235,7 @@ mod tests {
   #[test]
   fn a_changed_setting_publishes_a_new_prefs_view_and_an_unchanged_one_keeps_the_old() {
     let dir = tempfile::tempdir().unwrap();
-    let pages = Arc::new(saved_pages(dir.path()));
+    let pages = Arc::new(super::tests::saved_pages(dir.path()));
     let shared = Shared::new(eframe::egui::Context::default());
     let mut publisher = Publisher::new(Arc::clone(&shared), pages);
     let mut app = App::default();
@@ -2144,7 +2298,7 @@ mod tests {
   #[test]
   fn home_and_library_survive_a_restart_stale_and_the_engines_answer_replaces_them_quietly() {
     let dir = tempfile::tempdir().unwrap();
-    let pages = Arc::new(saved_pages(dir.path()));
+    let pages = Arc::new(super::tests::saved_pages(dir.path()));
     pages.store(&PageKey::Home, &crate::egui_ui::demo::home());
     pages.store(&PageKey::Library, &crate::egui_ui::demo::library());
     pages.flush();
@@ -2206,7 +2360,7 @@ mod tests {
     });
     let dir = tempfile::tempdir().unwrap();
     // Session one: the engine delivers 3 rows, which are saved under the page's key.
-    let pages = Arc::new(saved_pages(dir.path()));
+    let pages = Arc::new(super::tests::saved_pages(dir.path()));
     let shared = Shared::new(eframe::egui::Context::default());
     let mut publisher = Publisher::new(Arc::clone(&shared), Arc::clone(&pages));
     publisher.publish(&open_playlist(3), Instant::now());
@@ -2682,6 +2836,193 @@ mod known_track_tests {
     assert!(show_known(&mut bare, None, |_| Some(known.clone())));
     assert_eq!(bare.image_url.as_deref(), Some("http://c/s.jpg"));
     assert_eq!(bare.title, "Song");
+  }
+
+  #[test]
+  fn a_song_of_the_open_playlist_is_found_by_uri_and_an_unchanged_uri_is_looked_up_once() {
+    let mut app = App::default();
+    let mut song = demo::track("In The Table", "Band", 3);
+    song.uri = Some("spotify:track:intable".into());
+    app.track_table.tracks = vec![song];
+    app.note_display_changes();
+    assert_eq!(
+      known_track(&app, "spotify:track:intable").map(|track| track.name),
+      Some("In The Table".to_owned())
+    );
+    let mut lookup = MemoryLookup::default();
+    let mut asked = 0;
+    for _ in 0..3 {
+      lookup.find("spotify:track:unknown", |_| {
+        asked += 1;
+        None
+      });
+    }
+    assert_eq!(asked, 1, "a miss on an unchanged uri is not scanned again");
+    lookup.find("spotify:track:other", |_| {
+      asked += 1;
+      None
+    });
+    assert_eq!(asked, 2, "another uri is looked up");
+    lookup.forget();
+    lookup.find("spotify:track:other", |_| {
+      asked += 1;
+      None
+    });
+    assert_eq!(
+      asked, 3,
+      "a moved queue or table lets the miss be tried again"
+    );
+  }
+
+  #[test]
+  fn a_soloist_track_event_shows_a_song_of_the_open_playlist_at_once_without_a_tick() {
+    use crate::infra::soloist::protocol::Event;
+    use futures::FutureExt;
+    let dir = tempfile::tempdir().unwrap();
+    let pages = Arc::new(super::tests::saved_pages(dir.path()));
+    let shared = Shared::new(eframe::egui::Context::default());
+    let mut publisher = Publisher::new(Arc::clone(&shared), pages);
+    let mut app = App::default();
+    app.spotify_connected = true;
+    let mut context = crate::core::test_helpers::playing_with_art("old", "http://c/old.jpg");
+    context.device.id = Some("soloist-device".into());
+    app.current_playback_context = Some(context);
+    let (link, _rx) = crate::infra::soloist::SoloistLink::test_pair("soloist-device");
+    app.install_soloist_link(link.clone());
+    app.apply_soloist_event(
+      &link,
+      &Event::Auth {
+        logged_in: true,
+        is_active: true,
+      },
+    );
+    let mut next = demo::track("New Song", "Band", 9);
+    next.uri = Some("spotify:track:new".into());
+    next.image_url = Some("http://c/new.jpg".into());
+    app.track_table.tracks = vec![next];
+    app.note_display_changes();
+    publisher.publish(&app, Instant::now());
+    assert_eq!(
+      shared.snapshot().playback.item.as_ref().unwrap().title,
+      "Cover Song"
+    );
+    let wake = app.soloist_shown();
+    assert!(
+      wake.notified().now_or_never().is_none(),
+      "nothing woke it yet"
+    );
+    app.apply_soloist_event(
+      &link,
+      &Event::Track {
+        uri: Some("spotify:track:new".into()),
+        is_episode: false,
+      },
+    );
+    assert!(
+      wake.notified().now_or_never().is_some(),
+      "the track event wakes the loop"
+    );
+    publisher.publish(&app, Instant::now());
+    let item = shared.snapshot().playback.item.clone().unwrap();
+    assert_eq!(
+      (item.title.as_str(), item.uri.as_deref()),
+      ("New Song", Some("spotify:track:new"))
+    );
+    assert_eq!(item.image_url.as_deref(), Some("http://c/new.jpg"));
+  }
+
+  fn at(seconds: f64) -> Instant {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *START.get_or_init(Instant::now) + std::time::Duration::from_secs_f64(seconds)
+  }
+
+  fn local_song() -> NowPlaying {
+    playing("file:///music/a.mp3", "Local Song")
+  }
+
+  #[test]
+  fn after_a_local_song_the_old_spotify_song_never_shows_until_the_player_reports_the_next() {
+    let mut bridge = Bridge::default();
+    let held = "spotify:track:held";
+    assert!(matches!(
+      bridge.step(&local_song(), Some(held), None, at(0.0)),
+      Bridged::Pass
+    ));
+    // The file is dropped; the player still holds the old song, the session aims at a target.
+    let old = playing(held, "Old Spotify Song");
+    let target = Some(Some("spotify:track:target".to_owned()));
+    match bridge.step(&old, Some(held), target.clone(), at(1.0)) {
+      Bridged::Target(uri, local) => {
+        assert_eq!(uri, "spotify:track:target");
+        assert_eq!(local.title, "Local Song");
+      }
+      _ => panic!("the target is shown, never the old song"),
+    }
+    // A shuffle picks by itself: the local song stays up.
+    assert!(matches!(
+      bridge.step(&old, Some(held), Some(None), at(1.5)),
+      Bridged::Keep(local) if local.title == "Local Song"
+    ));
+    // The player reports the song it was sent to: whatever it says shows.
+    let new = playing("spotify:track:target", "Target");
+    assert!(matches!(
+      bridge.step(&new, Some("spotify:track:target"), target, at(1.6)),
+      Bridged::Pass
+    ));
+    assert!(matches!(
+      bridge.step(&old, Some(held), Some(None), at(1.7)),
+      Bridged::Pass
+    ));
+  }
+
+  #[test]
+  fn the_held_local_song_has_a_limit_and_never_covers_a_stop_or_a_session_that_ended() {
+    let held = "spotify:track:held";
+    let old = playing(held, "Old");
+    let step = |bridge: &mut Bridge, item: &NowPlaying, reported, arriving, t| {
+      bridge.step(item, reported, arriving, at(t))
+    };
+    let mut bridge = Bridge::default();
+    step(&mut bridge, &local_song(), Some(held), None, 0.0);
+    assert!(matches!(
+      step(&mut bridge, &old, Some(held), Some(None), 1.0),
+      Bridged::Keep(_)
+    ));
+    assert!(!bridge.due(at(2.9)));
+    assert!(bridge.due(at(3.0)), "2 s after the first held build");
+    assert!(matches!(
+      step(&mut bridge, &old, Some(held), Some(None), 3.0),
+      Bridged::Pass
+    ));
+    assert!(!bridge.due(at(9.0)), "ended with the limit");
+    // No session any more: the song the player holds shows.
+    let mut bridge = Bridge::default();
+    step(&mut bridge, &local_song(), Some(held), None, 0.0);
+    assert!(matches!(
+      step(&mut bridge, &old, Some(held), None, 0.5),
+      Bridged::Pass
+    ));
+    // The player reports nothing (a stop or an error): nothing is covered.
+    let mut bridge = Bridge::default();
+    step(&mut bridge, &local_song(), Some(held), None, 0.0);
+    let nothing = NowPlaying::default();
+    assert!(matches!(
+      step(&mut bridge, &nothing, None, Some(None), 0.5),
+      Bridged::Pass
+    ));
+    // The target is the song the player holds: it shows at once.
+    let mut bridge = Bridge::default();
+    step(&mut bridge, &local_song(), Some(held), None, 0.0);
+    assert!(matches!(
+      step(
+        &mut bridge,
+        &old,
+        Some(held),
+        Some(Some(held.to_owned())),
+        0.5
+      ),
+      Bridged::Pass
+    ));
   }
 
   #[test]

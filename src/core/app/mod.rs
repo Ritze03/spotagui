@@ -648,6 +648,10 @@ pub struct App {
   /// A Soloist download from Spotify runs.
   #[cfg(feature = "soloist")]
   soloist_downloading: bool,
+  /// Signalled after a Soloist event changed what a window shows (`soloist_shown`), so a
+  /// frontend that pushes its changes does not wait for its next tick.
+  #[cfg(feature = "soloist")]
+  soloist_wake: Arc<tokio::sync::Notify>,
   /// The librespot recovery sender while Soloist is the engine, for a switch back.
   #[cfg(feature = "soloist")]
   librespot_standby:

@@ -79,3 +79,7 @@ under `streaming_device_name`, and spotatui starts no librespot Spirc device.
   carries no anchor, so `apply_at` re-anchors on a pause and on a resume; an anchor stamped before
   a pause must never run on across it (the mixed playlist session cut songs a minute early that
   way). `App::soloist_position_ms` is this value.
+- A Soloist event that changes what a window shows (state, track, playback status, context,
+  options, device) counts the display changes and signals `App::soloist_shown()` from
+  `apply_soloist_event`, so the window need not wait for its tick; position and volume reports do
+  not. `infra/` never imports `runtime/`: the signal lives on the `App`.

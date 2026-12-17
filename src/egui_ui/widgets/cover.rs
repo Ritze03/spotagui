@@ -198,6 +198,24 @@ enum Draw {
   },
 }
 
+/// Whether two cover URLs are one picture in two sizes. Spotify's image ids are 40 hex digits:
+/// 8 for the kind, 4 zeros, 4 for the size, then 24 that name the picture. A queue row's cover
+/// (the smallest at least 300 px) and the polled item's (the largest) are the same song's
+/// picture, and the reveal must not play again when one replaces the other.
+pub fn same_picture(a: &str, b: &str) -> bool {
+  const PREFIX: &str = "https://i.scdn.co/image/";
+  let id = |url: &'_ str| {
+    url
+      .strip_prefix(PREFIX)
+      .filter(|id| id.len() == 40)
+      .map(str::to_owned)
+  };
+  match (id(a), id(b)) {
+    (Some(a), Some(b)) => a[..8] == b[..8] && a[16..] == b[16..],
+    _ => false,
+  }
+}
+
 impl Swap {
   /// [`Swap::step`], or with `snap` (the change happened while the window was hidden,
   /// `link::snapping`) `want` at once: no reveal starts and a running one ends. It holds for the
@@ -228,6 +246,16 @@ impl Swap {
       if self.shown == want {
         return Draw::Plain(want);
       }
+      // The same picture in another size (the bigger one polled after the queue's): no reveal,
+      // the new size takes over once it is loaded.
+      if let (Some(old), Some(new)) = (self.shown.as_deref(), want.as_deref()) {
+        if same_picture(old, new) {
+          if ready(new) {
+            self.shown = want.clone();
+          }
+          return Draw::Plain(self.shown.clone());
+        }
+      }
       // A first picture, a missing one or an old one that cannot be drawn: no reveal.
       if self.shown.as_deref().is_none_or(|old| !ready(old)) || want.is_none() {
         self.shown = want.clone();
@@ -236,7 +264,9 @@ impl Swap {
       self.from = self.shown.take();
       self.to = want;
       self.began = None;
-    } else if self.to != want {
+    } else if self.to != want
+      && !matches!((self.to.as_deref(), want.as_deref()), (Some(a), Some(b)) if same_picture(a, b))
+    {
       let Some(next) = want else {
         *self = Swap {
           shown: None,
@@ -763,6 +793,54 @@ mod swap_tests {
     assert_eq!(
       swap.step(Some("b"), &all, 5.0),
       Draw::Plain(Some("b".into()))
+    );
+  }
+
+  const SMALL: &str = "https://i.scdn.co/image/ab67616d00001e02aaaaaaaaaaaaaaaaaaaaaaaa";
+  const BIG: &str = "https://i.scdn.co/image/ab67616d0000b273aaaaaaaaaaaaaaaaaaaaaaaa";
+  const OTHER: &str = "https://i.scdn.co/image/ab67616d0000b273bbbbbbbbbbbbbbbbbbbbbbbb";
+
+  #[test]
+  fn the_same_picture_in_another_size_is_no_new_cover_and_another_picture_is() {
+    assert!(same_picture(SMALL, BIG));
+    assert!(!same_picture(SMALL, OTHER));
+    assert!(!same_picture("a", "b"));
+    let mut swap = Swap::default();
+    swap.step(Some(SMALL), &all, 0.0);
+    // The polled item's bigger copy of the queue's picture: no reveal, the size just changes.
+    assert_eq!(
+      swap.step(Some(BIG), &all, 1.0),
+      Draw::Plain(Some(BIG.into()))
+    );
+    let only_old = |url: &str| url == BIG;
+    assert_eq!(
+      swap.step(Some(SMALL), &only_old, 2.0),
+      Draw::Plain(Some(BIG.into())),
+      "the new size waits until it is loaded, still without a reveal"
+    );
+    assert!(matches!(
+      swap.step(Some(OTHER), &all, 3.0),
+      Draw::Reveal { .. }
+    ));
+  }
+
+  #[test]
+  fn the_bigger_copy_arriving_mid_reveal_does_not_restart_it() {
+    let mut swap = Swap::default();
+    swap.step(Some(OTHER), &all, 0.0);
+    swap.step(Some(SMALL), &all, 1.0);
+    let Draw::Reveal { p, from, to } = swap.step(Some(BIG), &all, 1.0 + REVEAL_SECS / 2.0) else {
+      panic!("the reveal goes on");
+    };
+    assert!((p - 0.5).abs() < 0.01);
+    assert_eq!((from.as_deref(), to.as_deref()), (Some(OTHER), Some(SMALL)));
+    assert_eq!(
+      swap.step(Some(BIG), &all, 1.0 + REVEAL_SECS + 0.01),
+      Draw::Plain(Some(SMALL.into()))
+    );
+    assert_eq!(
+      swap.step(Some(BIG), &all, 5.0),
+      Draw::Plain(Some(BIG.into()))
     );
   }
 

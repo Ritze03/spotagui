@@ -922,6 +922,25 @@ impl App {
     self.mixed.session.as_ref().map(|s| s.playlist.as_str())
   }
 
+  /// While a mixed session plays a Spotify song (a file just ended or was dropped): the song it
+  /// goes to, when it knows it (`expect`, or the step of ours in `walk`); `Some(None)` when the
+  /// player picks it (a shuffle resume). `None` with no session or while a file plays. The
+  /// window holds the local song on screen until the player reports another one.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn mixed_target(&self) -> Option<Option<String>> {
+    let session = self.mixed.session.as_ref()?;
+    if !matches!(session.phase, Phase::Spotify) {
+      return None;
+    }
+    Some(
+      session
+        .expect
+        .as_ref()
+        .map(|(uri, _)| uri.clone())
+        .or_else(|| session.walk.as_ref().map(|walk| walk.uri.clone())),
+    )
+  }
+
   /// Whether mixed playlists can run at all: a local library exists and Soloist is the engine.
   /// With either missing every hook is a no-op, nothing is read and no start waits.
   #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]

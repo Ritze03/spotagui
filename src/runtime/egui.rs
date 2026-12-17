@@ -470,6 +470,8 @@ async fn serve_until_quit(
   let (member_tx, mut member_rx) = tokio::sync::mpsc::unbounded_channel::<MemberEvent>();
   let (credits_tx, mut credits) =
     tokio::sync::mpsc::unbounded_channel::<(String, Option<egui_ui::publish::Credits>)>();
+  // Soloist's pushes (track, state, context, options, device) show at once, not at the next tick.
+  let soloist_shown = app.lock().await.soloist_shown();
   loop {
     tokio::select! {
       _ = ticks.tick() => {
@@ -594,6 +596,10 @@ async fn serve_until_quit(
       }
       // A command or a request that the pump has answered shows at once, not at the next tick.
       _ = super::pump::events_handled().notified() => {
+        let app = app.lock().await;
+        publisher.publish(&app, Instant::now());
+      }
+      _ = soloist_shown.notified() => {
         let app = app.lock().await;
         publisher.publish(&app, Instant::now());
       }
