@@ -274,7 +274,7 @@ fn show_as_row(
       ui,
       palette,
       "Show as",
-      "Folders: shows the subfolders of your music folder as they are on disk.",
+      "Folders: shows the subfolders of your music folder as they are on disk. A playlist-cover.png, .jpg or .jpeg in a subfolder becomes its cover.",
       &[],
       width,
       |ui| {

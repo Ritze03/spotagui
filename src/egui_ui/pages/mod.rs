@@ -379,6 +379,10 @@ fn is_busy(page: &Page, view: &Snapshot) -> bool {
 /// engine's content is there (an artist page opened by name has none until then), else the one
 /// the card that opened it carried. Home, Library and the other tabs have none.
 pub fn opened_cover(page: &Page, view: &Snapshot) -> Option<String> {
+  if let Page::LocalFolder(path) = page {
+    // A folder's own `playlist-cover` picture tints its page like any other cover.
+    return view.local.tree.cover(path).map(str::to_owned);
+  }
   collection::content_of(page, view)
     .view()
     .and_then(|content| content.image_url.clone())

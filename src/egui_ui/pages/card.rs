@@ -259,16 +259,16 @@ fn cover_art(
     rect,
     radius,
   );
+  // A folder's picture that cannot be shown (broken, too large, still loading) is no picture: the
+  // glyph shows and there is nothing to open.
+  let drawn = card
+    .image_url
+    .as_deref()
+    .filter(|url| card.kind != CardKind::Folder || covers.get(url, Size::Card).is_some());
   if image_menu_on {
-    image_menu(
-      ui,
-      palette,
-      menu_rect,
-      card.image_url.as_deref(),
-      &card.name,
-    );
+    image_menu(ui, palette, menu_rect, drawn, &card.name);
   }
-  if card.image_url.is_none() {
+  if drawn.is_none() {
     let glyph = match card.kind {
       CardKind::Folder => Some(Icon::Folder),
       // The Local files tile: a folder in the accent colour, which tells it from real folders.

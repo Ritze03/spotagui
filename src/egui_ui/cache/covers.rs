@@ -4,6 +4,7 @@
 
 use super::disk::DiskLru;
 use super::fnv1a;
+use super::folder_art;
 use super::local_art::{self, Miss};
 use super::mosaic;
 use reqwest::Url;
@@ -44,7 +45,7 @@ fn is_spotify_cdn(host: &str) -> bool {
 /// Whether the cover cache would fetch this URL at all: a card holding one it refuses must be
 /// treated like a card without a picture, so its playlist's mosaic shows instead of an empty tile.
 pub fn fetchable(url: &str) -> bool {
-  local_art::is_key(url) || Policy::spotify().check(url).is_some()
+  local_art::is_key(url) || folder_art::is_key(url) || Policy::spotify().check(url).is_some()
 }
 
 /// Which URLs may be fetched.
@@ -162,6 +163,10 @@ impl Fetcher {
     if local_art::is_key(url) {
       return self.local(url);
     }
+    // A folder's picture is read from its file the same way, never stored (see `folder_art`).
+    if folder_art::is_key(url) {
+      return self.folder(url);
+    }
     // A mosaic key is made, not downloaded; its four sources go through this path themselves.
     let made = mosaic::sources(url);
     let parsed = match made {
@@ -233,6 +238,26 @@ impl Fetcher {
           FetchError::Failed("the file cannot be read".into())
         }
       })
+  }
+
+  /// A subfolder's `playlist-cover` picture, read now on this worker thread. A refused or
+  /// unreadable file is not asked about again until the back-off is over.
+  fn folder(&self, key: &str) -> Result<Vec<u8>, FetchError> {
+    if self
+      .pending()
+      .failed
+      .get(key)
+      .is_some_and(|at| at.elapsed() < self.retry_after)
+    {
+      return Err(FetchError::BackedOff);
+    }
+    folder_art::read(key, self.max_bytes).map_err(|miss| {
+      self.pending().failed.insert(key.to_owned(), Instant::now());
+      match miss {
+        folder_art::Miss::Refused => FetchError::Refused,
+        folder_art::Miss::Unreadable => FetchError::Failed("the picture cannot be read".into()),
+      }
+    })
   }
 
   /// The stored bytes of this URL cannot be decoded: drop them and do not fetch it again soon.
@@ -336,6 +361,39 @@ mod tests {
   fn fetcher(dir: &std::path::Path, max: u64) -> Fetcher {
     let disk = Arc::new(DiskLru::new(dir.to_path_buf(), 1 << 20));
     Fetcher::with(disk, Policy::loopback_http("127.0.0.1"), max, RETRY_AFTER)
+  }
+
+  #[test]
+  fn a_folder_picture_is_read_from_its_file_refused_over_the_limit_and_never_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let file = dir.path().join("playlist-cover.png");
+    std::fs::write(&file, vec![7u8; 100]).unwrap();
+    let key = super::folder_art::find_in(dir.path()).unwrap();
+    assert!(fetchable(&key));
+    assert_eq!(
+      fetcher(cache.path(), 100).bytes(&key).unwrap(),
+      vec![7u8; 100]
+    );
+    assert!(matches!(
+      fetcher(cache.path(), 99).bytes(&key),
+      Err(FetchError::Refused)
+    ));
+    // Another file name, or a plain `file:` URL, is refused by the policy as ever.
+    let other = dir.path().join("cover.png");
+    std::fs::write(&other, b"x").unwrap();
+    let uri = url::Url::from_file_path(&other).unwrap();
+    for bad in [format!("foldercover:1:{uri}"), uri.to_string()] {
+      assert!(matches!(
+        fetcher(cache.path(), MAX_BYTES).bytes(&bad),
+        Err(FetchError::Refused)
+      ));
+    }
+    assert_eq!(
+      std::fs::read_dir(cache.path()).unwrap().count(),
+      0,
+      "nothing of it reaches the disk cache"
+    );
   }
 
   #[test]

@@ -8,6 +8,7 @@ mod disk;
 pub mod djorders;
 mod download;
 pub mod features;
+pub mod folder_art;
 mod local_art;
 mod membership;
 mod mosaic;

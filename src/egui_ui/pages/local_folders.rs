@@ -98,7 +98,8 @@ impl FolderPage {
       } else {
         snapshot.local.line()
       },
-      image_url: None,
+      // Only a subfolder's own `playlist-cover` file; the top level keeps its glyph.
+      image_url: self.tree.cover(&self.path).map(str::to_owned),
       glyph: Some(Icon::Folder),
       round: false,
       description: if top {
@@ -476,5 +477,56 @@ mod tests {
     assert!(marlowe.iter().any(|t| t == "The Marlowe Set"));
     assert!(marlowe.iter().any(|t| t == "Album 1"), "{marlowe:?}");
     assert!(!marlowe.iter().any(|t| t == "Nothing here yet."));
+  }
+
+  #[test]
+  fn a_folders_picture_is_on_its_tile_its_page_and_its_tint_and_the_top_and_one_list_have_none() {
+    let mut snapshot = published();
+    let key = "foldercover:7:file:///demo/Music/Ines%20Calder/playlist-cover.png";
+    let mut tree = LocalTree::build(
+      "file:///demo/Music",
+      &snapshot.collections.local.as_ref().unwrap().tracks,
+    );
+    tree.set_covers([
+      (INES.to_owned(), key.to_owned()),
+      (
+        "".to_owned(),
+        "foldercover:7:file:///demo/Music/playlist-cover.png".to_owned(),
+      ),
+    ]);
+    let mut status = (*snapshot.local).clone();
+    status.tree = Arc::new(tree);
+    snapshot.local = Arc::new(status);
+    let top = page(&snapshot, "");
+    let tile = top.tiles.iter().find(|t| t.name == "Ines Calder").unwrap();
+    assert_eq!(tile.image_url.as_deref(), Some(key));
+    assert!(top.tiles.iter().filter(|t| t.image_url.is_some()).count() == 1);
+    assert_eq!(top.hero(&snapshot, "Folder").image_url, None);
+    let ines = page(&snapshot, INES);
+    assert_eq!(
+      ines.hero(&snapshot, "Folder").image_url.as_deref(),
+      Some(key)
+    );
+    assert!(
+      ines.tiles.iter().all(|t| t.image_url.is_none()),
+      "not inherited"
+    );
+    assert_eq!(
+      crate::egui_ui::pages::opened_cover(&Page::LocalFolder(INES.to_owned()), &snapshot)
+        .as_deref(),
+      Some(key)
+    );
+    assert_eq!(
+      crate::egui_ui::pages::opened_cover(&Page::LocalFiles, &snapshot),
+      None
+    );
+    // One list: the page's hero never looks at the tree.
+    let content = crate::egui_ui::pages::collection::content_of(&Page::LocalFiles, &snapshot);
+    let hero = crate::egui_ui::pages::collection::hero(&Page::LocalFiles, &content, &snapshot);
+    assert_eq!(hero.image_url, None);
+    // Drawing the pages with a picture that cannot load (no cover workers) shows the glyph and
+    // does not panic.
+    assert!(!texts_of(&snapshot, &Page::LocalFolder(INES.to_owned()), true).is_empty());
+    assert!(!texts_of(&snapshot, &Page::LocalFiles, true).is_empty());
   }
 }
