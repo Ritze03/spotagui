@@ -162,6 +162,9 @@ pub enum Call {
   /// `App::mixed_play`: play a playlist that holds local songs from a row, the whole list in the
   /// order it plays in (or none, when the engine has to read it).
   PlayMixed(crate::core::app::MixedPlay),
+  /// `App::sorted_play`: play a list in the order the table shows it (a sorted or filtered
+  /// playlist or album, the Liked Songs, an artist's top tracks); the engine keeps that order.
+  PlaySorted(crate::core::app::SortedStart),
   /// Reads the open playlist again from its first page (`App::reload_playlist_tracks`): what the
   /// window shows before an answer is undone when the answer is a refusal.
   ReloadPlaylist { playlist: String },
@@ -263,7 +266,10 @@ pub fn run_call(app: &mut crate::core::app::App, call: Call) {
       app.note_display_changes();
     }
     Call::PlayQueueLocal { entry, uri } => {
-      app.mixed_play_entry(entry, &uri);
+      // A local song of a mixed playlist, else a row of a sorted list's continuation.
+      if !app.mixed_play_entry(entry, &uri) {
+        app.sorted_play_entry(entry, &uri);
+      }
       app.note_display_changes();
     }
     Call::QueueNext(tracks) => {
@@ -282,6 +288,10 @@ pub fn run_call(app: &mut crate::core::app::App, call: Call) {
     Call::TrackDetails { uri } => app.request_track_details(&uri),
     Call::MoveLibraryItem { item, before, into } => app.move_library_item(item, before, into),
     Call::PlayMixed(play) => app.mixed_play(play),
+    Call::PlaySorted(start) => {
+      app.sorted_play(start);
+      app.note_display_changes();
+    }
     Call::ReloadPlaylist { playlist } => {
       let id = playlist
         .strip_prefix("spotify:playlist:")

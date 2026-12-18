@@ -157,6 +157,9 @@ pub struct State {
   shelves_open: Vec<&'static str>,
   /// The artist's About text shows in full.
   about_open: bool,
+  /// The Play (`false`) or Shuffle (`true`) button was pressed this frame: it plays once the
+  /// shown order is known.
+  play_pressed: Option<bool>,
   /// The folder page of the Local files "Folders" view that is open (made once per folder and
   /// scan, see `local_folders`).
   folder: Option<Arc<FolderPage>>,
@@ -449,6 +452,58 @@ fn play_all_seeded(view: &CollectionView, shuffle: bool, seed: u64) -> Vec<Comma
   commands
 }
 
+/// The Play and Shuffle buttons of a page: the list in the order the table shows it (`shown`,
+/// from `table::order`, the order the rows are drawn in). A list in its own order plays its
+/// context as before (`play_all`); a sorted or filtered one plays the shown rows from the first
+/// playable one, as a click on that row would, and with Shuffle from a random one of them.
+pub fn play_shown(
+  view: &CollectionView,
+  shown: &[usize],
+  sort: Sort,
+  filtered: bool,
+  shuffle: bool,
+) -> Vec<Command> {
+  play_shown_seeded(view, shown, sort, filtered, shuffle, clock_seed())
+}
+
+fn play_shown_seeded(
+  view: &CollectionView,
+  shown: &[usize],
+  sort: Sort,
+  filtered: bool,
+  shuffle: bool,
+  seed: u64,
+) -> Vec<Command> {
+  let reordered = !sort.is_original() || filtered;
+  let playable: Vec<usize> = (0..shown.len())
+    .filter(|&at| view.line(shown[at]).is_some_and(|line| line.is_playable()))
+    .collect();
+  if !reordered
+    || playable.is_empty()
+    || view.kind == Kind::Podcast
+    || (view.kind == Kind::Local && shuffle)
+  {
+    return play_all_seeded(view, shuffle, seed);
+  }
+  let mut commands = Vec::new();
+  if shuffle {
+    commands.push(Command::act(Action::SetShuffle(true)));
+  }
+  if let Some(mixed) =
+    table::mixed_first_shown(view, shown, Some(table::sort_criteria(sort)), shuffle)
+  {
+    commands.push(mixed);
+    return commands;
+  }
+  let at = if shuffle {
+    playable[(seed % playable.len() as u64) as usize]
+  } else {
+    playable[0]
+  };
+  commands.extend(table::play(view, shown, at, true, sort));
+  commands
+}
+
 /// What the empty Local files page says, by how the scan stands.
 pub fn local_empty_text(status: &crate::egui_ui::model::LocalStatus) -> String {
   match status.state {
@@ -658,6 +713,9 @@ pub fn show(
       &state.filter,
       folder.as_ref().map(|folder| folder.direct.as_slice()),
     );
+    if let Some(shuffle) = state.play_pressed.take() {
+      commands.extend(play_shown(view, shown, state.sort, filtering, shuffle));
+    }
     let artist = view.kind == Kind::Artist;
     // A folder that only has subfolders shows no empty table, nor a line saying it is empty.
     let tiles_only = !filtering && folder.as_ref().is_some_and(|folder| folder.only_folders());
@@ -1148,13 +1206,14 @@ fn actions(
   ui.add_space(18.0);
   ui.horizontal_wrapped(|ui| {
     ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+    // Both play the rows in the order the table shows them (`play_shown`, once that is known).
     if pill(ui, palette, Some(Icon::Play), "Play", Look::Primary).clicked() {
-      commands.extend(play_all(view, false));
+      state.play_pressed = Some(false);
     }
     if view.kind != Kind::Podcast
       && pill(ui, palette, Some(Icon::Shuffle), "Shuffle", Look::Secondary).clicked()
     {
-      commands.extend(play_all(view, true));
+      state.play_pressed = Some(true);
     }
     match (view.kind, pinned) {
       (Kind::Playlist, Some(pinned)) => {
@@ -2108,11 +2167,12 @@ mod tests {
     let shuffled = play_all(&view, true);
     assert_eq!(shuffled[0], Command::act(Action::SetShuffle(true)));
     assert_eq!(shuffled.len(), 2);
-    // The liked songs have no context: their URIs play.
+    // The liked songs have no context: their tracks play as listed, in the engine's sorted
+    // session.
     let liked = view_of(Kind::Liked, "liked", 3);
     assert!(matches!(
       play_all(&liked, false).as_slice(),
-      [Command::Act(action)] if matches!(**action, Action::PlayUris { offset: Some(0), .. })
+      [Command::Call(Call::PlaySorted(start))] if start.offset == 0 && start.context.is_none()
     ));
   }
 

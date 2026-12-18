@@ -122,10 +122,67 @@ pub fn lay(view: &mut QueueView, next: Vec<MixedNext>, scanned: &[TrackInfo]) {
   }
 }
 
+/// Replaces the continuation of `view` with the rows a sorted list plays next
+/// (`App::sorted_upcoming`): the list's own order, not the player's. Each row starts the list at
+/// its place (`QueueView::locals`, as a mixed playlist's local song does), because the player's
+/// own list may not hold it where it is shown.
+pub fn lay_sorted(view: &mut QueueView, next: Vec<(usize, TrackInfo)>) {
+  let manual = view.manual.min(view.spotify.items.len());
+  if view.origin.len() != view.spotify.items.len() {
+    view.origin = (0..view.spotify.items.len()).collect();
+  }
+  view.spotify.items.truncate(manual);
+  view.origin.truncate(manual);
+  view.locals.clear();
+  for (entry, track) in next {
+    let uri = track.uri.clone().unwrap_or_default();
+    view.locals.push(LocalNext {
+      at: view.spotify.items.len(),
+      entry,
+      uri,
+    });
+    view.spotify.items.push(QueueItemSnapshot {
+      kind: "track".to_owned(),
+      track: Some(track),
+      episode: None,
+    });
+    view.origin.push(NO_ENGINE_PLACE);
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
   use crate::core::test_helpers::queued_track;
+
+  #[test]
+  fn a_sorted_list_replaces_the_players_continuation_and_keeps_the_hand_queued_rows() {
+    let mut queue = view(&["q", "x", "y"], 1);
+    let next = vec![
+      (4, queued_track("spotify:track:b", "b")),
+      (5, queued_track("spotify:track:a", "a")),
+    ];
+    lay_sorted(&mut queue, next);
+    let names: Vec<String> = queue
+      .spotify
+      .items
+      .iter()
+      .map(|item| {
+        item
+          .track
+          .as_ref()
+          .map(|t| t.name.clone())
+          .unwrap_or_default()
+      })
+      .collect();
+    assert_eq!(names, ["q", "b", "a"]);
+    assert_eq!(queue.origin, [0, NO_ENGINE_PLACE, NO_ENGINE_PLACE]);
+    assert_eq!(queue.local_at(1).map(|l| l.entry), Some(4));
+    assert_eq!(
+      queue.local_at(2).map(|l| l.uri.as_str()),
+      Some("spotify:track:a")
+    );
+  }
 
   fn item(name: &str) -> QueueItemSnapshot {
     QueueItemSnapshot::from_playable(&crate::core::plugin_api::PlayableInfo::Track(queued_track(

@@ -5,6 +5,7 @@
 //! functions here, tested without a window.
 
 use crate::core::action::Action;
+use crate::core::app::SortedStart;
 use crate::core::plugin_api::TrackInfo;
 use crate::egui_ui::cache::{Covers, Size};
 use crate::egui_ui::edit;
@@ -205,28 +206,45 @@ pub fn play(
       track: uri,
     })];
   }
-  let uris: Vec<String> = shown
-    .iter()
-    .filter_map(|&index| view.line(index)?.uri.map(str::to_owned))
-    .collect();
   let offset = shown[..at]
     .iter()
     .filter(|&&index| view.line(index).is_some_and(|line| line.uri.is_some()))
     .count();
-  // A sorted or filtered playlist or album plays inside its own context, so Soloist (which drops
-  // a context-less track list) takes it and next/previous follow the shown order.
-  if let (Kind::Playlist | Kind::Album, Some(context)) = (view.kind, view.context_uri()) {
-    return vec![Command::act(Action::PlayUrisInContext {
+  // A list of Spotify tracks (a sorted or filtered playlist or album, the Liked Songs, an artist's
+  // top tracks, the search page's songs) plays as the engine's sorted session: the rows exactly as
+  // shown, which the engine keeps as the order (`core/app/sorted_play.rs`). A playlist or album
+  // names its context, so Soloist (which drops a context-less track list) takes it.
+  if !matches!(view.kind, Kind::Podcast | Kind::Local) {
+    let context = match view.kind {
+      Kind::Playlist | Kind::Album => view.context_uri(),
+      Kind::Liked | Kind::Artist | Kind::Podcast | Kind::Local => None,
+    };
+    return vec![Command::Call(Call::PlaySorted(SortedStart {
       context,
-      uris,
-      offset: Some(offset),
+      tracks: play_order(view, shown),
+      offset,
       sort: sort_criteria(sort),
-    })];
+    }))];
   }
+  let uris: Vec<String> = shown
+    .iter()
+    .filter_map(|&index| view.line(index)?.uri.map(str::to_owned))
+    .collect();
   vec![Command::act(Action::PlayUris {
     uris,
     offset: Some(offset),
   })]
+}
+
+/// The rows of `shown` that play, in the order shown: every row with a Spotify uri, as the
+/// table lists it. The one list a start hands the engine, so the order that plays is the order
+/// on screen (`order` makes `shown`, this only leaves out the rows with nothing to play).
+pub fn play_order(view: &CollectionView, shown: &[usize]) -> Vec<TrackInfo> {
+  shown
+    .iter()
+    .filter(|&&index| view.line(index).is_some_and(|line| line.uri.is_some()))
+    .filter_map(|&index| view.tracks.get(index).cloned())
+    .collect()
 }
 
 /// Whether the page is a playlist with a local row that matched a file: only then does a start
@@ -261,15 +279,27 @@ fn mixed_order(view: &CollectionView, shown: &[usize]) -> Vec<crate::core::mixed
 /// The Play (or Shuffle) button of a playlist page that holds the whole list and a local song:
 /// the page's own order goes to the engine, so no read is waited for.
 pub fn mixed_first(view: &CollectionView, shuffle: bool) -> Option<Command> {
+  let all: Vec<usize> = (0..view.len()).collect();
+  mixed_first_shown(view, &all, None, shuffle)
+}
+
+/// The Play (or Shuffle) button of a playlist page with local songs in the order the table shows
+/// (`shown`, with `sort`: `Some` when the table is sorted or filtered), so the button plays what
+/// a click on the first row would.
+pub fn mixed_first_shown(
+  view: &CollectionView,
+  shown: &[usize],
+  sort: Option<Option<String>>,
+  shuffle: bool,
+) -> Option<Command> {
   use crate::core::app::{MixedPlay, MixedTarget};
   if !holds_matched_local(view) || view.tracks.len() as u32 != view.total {
     return None;
   }
-  let all: Vec<usize> = (0..view.len()).collect();
   Some(Command::Call(Call::PlayMixed(MixedPlay {
     playlist: view.context_uri()?,
-    order: Some(mixed_order(view, &all)),
-    shown: None,
+    order: Some(mixed_order(view, shown)),
+    shown: sort,
     // Play leaves the player's own shuffle state to decide; the Shuffle button says it is on.
     shuffle: shuffle.then_some(true),
     target: MixedTarget::First,
@@ -1849,36 +1879,158 @@ mod tests {
       .iter()
       .map(|&i| view.tracks[i].uri.clone().unwrap())
       .collect();
-    assert_eq!(
-      only(play(
-        &view,
-        &shown,
-        2,
-        true,
-        Sort {
-          column: Column::Title,
-          ascending: true
-        }
-      )),
-      Action::PlayUrisInContext {
-        context: "spotify:playlist:p".into(),
-        uris,
-        offset: Some(2),
-        sort: Some("title".into()),
-      }
-    );
+    let start = sorted_start(play(
+      &view,
+      &shown,
+      2,
+      true,
+      Sort {
+        column: Column::Title,
+        ascending: true,
+      },
+    ));
+    assert_eq!(start.context.as_deref(), Some("spotify:playlist:p"));
+    assert_eq!(uris_of_start(&start), uris);
+    assert_eq!(start.offset, 2);
+    assert_eq!(start.sort.as_deref(), Some("title"));
     // An artist's top tracks and the liked songs have no context to play inside.
     let liked = CollectionView {
       kind: Kind::Liked,
       key: "liked".into(),
       ..sample()
     };
-    assert!(matches!(
-      only(play(&liked, &[0, 1, 2], 0, false, Sort::default())),
-      Action::PlayUris {
-        offset: Some(0),
-        ..
+    let start = sorted_start(play(&liked, &[0, 1, 2], 0, false, Sort::default()));
+    assert_eq!((start.context, start.offset), (None, 0));
+  }
+
+  /// The one start a play sends: the engine's sorted session.
+  fn sorted_start(commands: Vec<Command>) -> SortedStart {
+    match commands.as_slice() {
+      [Command::Call(Call::PlaySorted(start))] => start.clone(),
+      other => panic!("expected a sorted start, got {other:?}"),
+    }
+  }
+
+  fn uris_of_start(start: &SortedStart) -> Vec<String> {
+    start
+      .tracks
+      .iter()
+      .map(|track| track.uri.clone().unwrap_or_default())
+      .collect()
+  }
+
+  /// A playlist with ties in every column, a local row with no file (it has no uri, so it is
+  /// drawn grey and is not played) and rows with no added date.
+  fn tied() -> (CollectionView, Vec<Option<&'static str>>) {
+    let mut view = playlist(&[
+      ("Same", "a", "Album B", 200_000),
+      ("same", "b", "album b", 100_000),
+      ("Ärger", "c", "Album A", 200_000),
+      ("Local one", "d", "Album A", 150_000),
+      ("Zulu", "e", "Album C", 100_000),
+      ("alpha", "f", "Album B", 300_000),
+    ]);
+    view.tracks[3].uri = None;
+    view.tracks[3].id = None;
+    view.locals = vec![
+      None,
+      None,
+      None,
+      Some(crate::egui_ui::model::LocalRow::unmatched(
+        "spotify:local:d:Album A:Local one:150".into(),
+        crate::egui_ui::model::LocalWhy::NotFound,
+      )),
+      None,
+      None,
+    ];
+    // Songs added together share a stamp; two rows have none (not read yet).
+    let added = vec![
+      Some("2024-01-01T00:00:00Z"),
+      Some("2024-01-01T00:00:00Z"),
+      None,
+      Some("2023-05-01T00:00:00Z"),
+      Some("2024-01-01T00:00:00Z"),
+      None,
+    ];
+    (view, added)
+  }
+
+  #[test]
+  fn for_every_sort_and_direction_the_played_order_is_the_shown_order_from_every_row() {
+    let (view, added) = tied();
+    let columns = [
+      Column::Number,
+      Column::Title,
+      Column::Album,
+      Column::Added,
+      Column::Time,
+    ];
+    for column in columns {
+      for ascending in [true, false] {
+        for filter in ["", "album"] {
+          let sort = Sort { column, ascending };
+          let shown = order(&view, sort, filter, &added);
+          let drawn: Vec<String> = shown
+            .iter()
+            .filter_map(|&i| view.line(i)?.uri.map(str::to_owned))
+            .collect();
+          let reordered = !sort.is_original() || !filter.is_empty();
+          for at in 0..shown.len() {
+            let commands = play(&view, &shown, at, reordered, sort);
+            let Some(uri) = view.line(shown[at]).and_then(|l| l.uri.map(str::to_owned)) else {
+              // The grey local row sends a notice and plays nothing.
+              assert!(commands
+                .iter()
+                .all(|c| !matches!(c, Command::Call(Call::PlaySorted(_)))));
+              continue;
+            };
+            if !reordered {
+              // The playlist's own order is the context's: it plays inside it.
+              assert!(matches!(
+                only(commands),
+                Action::PlayTrackInContext { track, .. } if track == uri
+              ));
+              continue;
+            }
+            let start = sorted_start(commands);
+            let what = format!("{column:?} ascending={ascending} filter={filter:?} at={at}");
+            assert_eq!(uris_of_start(&start), drawn, "{what}");
+            assert_eq!(uris_of_start(&start)[start.offset], uri, "{what}");
+          }
+        }
       }
+    }
+  }
+
+  #[test]
+  fn the_play_button_of_a_sorted_table_plays_the_shown_order_from_its_first_row() {
+    let (view, added) = tied();
+    for column in [Column::Title, Column::Album, Column::Added, Column::Time] {
+      for ascending in [true, false] {
+        let sort = Sort { column, ascending };
+        let shown = order(&view, sort, "", &added);
+        let drawn: Vec<String> = shown
+          .iter()
+          .filter_map(|&i| view.line(i)?.uri.map(str::to_owned))
+          .collect();
+        let start = sorted_start(super::super::collection::play_shown(
+          &view, &shown, sort, false, false,
+        ));
+        assert_eq!(uris_of_start(&start), drawn, "{column:?} {ascending}");
+        assert_eq!(uris_of_start(&start)[start.offset], drawn[0]);
+      }
+    }
+    // In the playlist's own order the button plays the context, as before.
+    let own = order(&view, Sort::default(), "", &added);
+    assert!(matches!(
+      only(super::super::collection::play_shown(
+        &view,
+        &own,
+        Sort::default(),
+        false,
+        false
+      )),
+      Action::PlayContext { .. }
     ));
   }
 
@@ -3011,10 +3163,11 @@ mod local_row_tests {
     );
     // Reordered: the list sent holds the Spotify rows only, and the offset counts them.
     let sorted = play(&view, &[2, 1, 0, 3], 2, true, Sort::default());
-    match only(sorted) {
-      Action::PlayUrisInContext { uris, offset, .. } => {
+    match sorted.as_slice() {
+      [Command::Call(Call::PlaySorted(start))] => {
+        let uris: Vec<String> = start.tracks.iter().filter_map(|t| t.uri.clone()).collect();
         assert_eq!(uris, vec![spotify(&view, 2), spotify(&view, 0)]);
-        assert_eq!(offset, Some(1));
+        assert_eq!(start.offset, 1);
         assert!(uris.iter().all(|uri| !uri.starts_with("file:")));
       }
       other => panic!("{other:?}"),
@@ -3201,5 +3354,61 @@ mod local_row_tests {
     let view = mixed();
     assert_eq!(key_of(&view, 1), MATCHED);
     assert_eq!(key_of(&view, 0), spotify(&view, 0));
+  }
+
+  #[test]
+  fn with_local_songs_every_sort_plays_the_whole_list_in_the_shown_order_from_any_row() {
+    use crate::core::mixed_plan::Kind as EntryKind;
+    let view = mixed();
+    let added = [
+      Some("2024-01-01T00:00:00Z"),
+      None,
+      Some("2024-01-01T00:00:00Z"),
+      None,
+    ];
+    for column in [Column::Title, Column::Album, Column::Added, Column::Time] {
+      for ascending in [true, false] {
+        let sort = Sort { column, ascending };
+        let shown = order(&view, sort, "", &added);
+        // What the table draws, as the entries the playlist holds.
+        let drawn: Vec<String> = shown
+          .iter()
+          .map(|&i| view.playlist_uri(i).unwrap_or_default())
+          .collect();
+        for at in 0..shown.len() {
+          if !view.line(shown[at]).unwrap().is_playable() {
+            continue;
+          }
+          let play = mixed_play(play(&view, &shown, at, true, sort));
+          let order = play.order.expect("the whole playlist");
+          let sent: Vec<String> = order.iter().map(|entry| entry.uri.clone()).collect();
+          let what = format!("{column:?} ascending={ascending} at={at}");
+          // The grey row is a skipped entry with its uri; every other row is itself.
+          for (entry, drawn) in order.iter().zip(&drawn) {
+            if entry.kind != EntryKind::Skip {
+              assert_eq!(&entry.uri, drawn, "{what}");
+            }
+          }
+          assert_eq!(sent.len(), drawn.len(), "{what}");
+          assert_eq!(play.shown, Some(sort_criteria(sort)), "{what}");
+        }
+        // The Play button sends the same order from the first row.
+        let button = mixed_play(super::super::collection::play_shown(
+          &view, &shown, sort, false, false,
+        ));
+        let sent: Vec<String> = button
+          .order
+          .expect("the whole playlist")
+          .iter()
+          .map(|entry| entry.uri.clone())
+          .collect();
+        assert_eq!(sent.len(), drawn.len());
+        assert_eq!(button.target, crate::core::app::MixedTarget::First);
+        assert!(
+          button.shown.is_some(),
+          "a sorted list, not the playlist's own order"
+        );
+      }
+    }
   }
 }

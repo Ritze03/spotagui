@@ -599,7 +599,13 @@ pub fn echo_search_page(
   }
 }
 
-pub fn echo_call(snapshot: &mut Snapshot, call: &super::link::Call, _now: Instant) {
+pub fn echo_call(snapshot: &mut Snapshot, call: &super::link::Call, now: Instant) {
+  // A list played in its shown order starts at its row, as `PlayUris` does.
+  if let super::link::Call::PlaySorted(play) = call {
+    if let Some(track) = play.tracks.get(play.offset) {
+      start(snapshot, track, now);
+    }
+  }
   if let super::link::Call::SmartDj(cmd) = call {
     use super::smartdj::{DjCmd, Stage};
     let off = snapshot.smart_dj.stage == Stage::Off;

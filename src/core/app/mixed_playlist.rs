@@ -1632,6 +1632,24 @@ impl App {
     // A change backwards (a Previous) is no skipped stretch: only a step forward, or the wrap of
     // repeat all, can have stepped over a local song.
     let forward = found > previous || session.repeat == Repeat::All;
+    // A sorted or filtered list: the player went on by its own order, not the shown one (its
+    // boundary was missed); the shown list's next starts at once, a local one as a file.
+    if !session.shuffle && natural && session.shown.is_some() && self.context_switch.is_none() {
+      if let Step::To(next) = plan::step_forward(&session.order, previous, session.repeat) {
+        if next != found && session.order[next].is_playable() {
+          session.acted_seq = Some(session.seq);
+          log::info!("[mixed] fallback: the player went on to another song than the shown next");
+          if session.order[next].is_local() {
+            session.index = found;
+            let from = Some(uri.to_owned());
+            self.mixed_start_local_from(Some(next), None, "fallback", from);
+          } else {
+            self.mixed_resume_context(next);
+          }
+          return false;
+        }
+      }
+    }
     if !session.shuffle && natural && forward {
       if let Some(skipped) = plan::skipped_local(&session.order, previous, found) {
         // The player stepped over a local song that was due: it plays now, and the song the
@@ -1644,11 +1662,32 @@ impl App {
         return false;
       }
     }
+    let session = self.mixed.session.as_mut().expect("checked above");
     session.index = found;
     session.failed_starts = 0;
     session.played.insert(found);
     session.line_arrived(Played::Spotify(uri.to_owned()), now);
     true
+  }
+
+  /// In a sorted or filtered list, whether the Spotify entry `next` must be started by us at the
+  /// boundary: the player's own next (its queue read for the song that plays) is not that entry,
+  /// or is unknown. A pending context switch goes first. Never in the playlist's own order, where
+  /// the player's next is the list's.
+  fn mixed_shown_needs_start(&self, next: usize) -> bool {
+    let Some(session) = self.mixed.session.as_ref() else {
+      return false;
+    };
+    if session.shown.is_none() || self.context_switch.is_some() {
+      return false;
+    }
+    let (Some(entry), Some(current)) = (session.order.get(next), session.last_uri.as_deref())
+    else {
+      return false;
+    };
+    let player_next =
+      super::sorted_play::player_next_of(self.queue.as_ref(), self.queue_manual_count(), current);
+    !super::sorted_play::player_follows(player_next, &entry.uri)
   }
 
   /// A Spotify song is near its end: a local song may be due next.
@@ -1713,6 +1752,13 @@ impl App {
       Step::To(next) if session.order[next].is_local() => {
         log::info!("[mixed] boundary: the next entry is local, {remaining_ms} ms left, {detail}");
         self.mixed_start_local(Some(next), None, "boundary");
+      }
+      Step::To(next) if self.mixed_shown_needs_start(next) => {
+        log::info!(
+          "[mixed] boundary: the player's next is not the shown list's, starting entry {next}, \
+           {remaining_ms} ms left, {detail}"
+        );
+        self.mixed_resume_context(next);
       }
       Step::To(_) => log::info!("[mixed] boundary: the next entry is Spotify, left to the player"),
       Step::Same => log::info!("[mixed] boundary: repeat one, left to the player"),
@@ -2569,7 +2615,10 @@ impl App {
       return false;
     }
     // A step of ours that has not shown yet does not hold the next press back: quick presses add up.
-    if session.on_queued || (session.expect.is_some() && session.walk.is_none()) {
+    // In a shown (sorted or filtered) list the press counts from the place that start aimed at.
+    if session.on_queued
+      || (session.expect.is_some() && session.walk.is_none() && session.shown.is_none())
+    {
       return false;
     }
     let shuffle = session.shuffle;
@@ -2607,6 +2656,12 @@ impl App {
             self.mixed_start_local(Some(next), None, "next pressed");
             true
           }
+          // A sorted or filtered list: the shown list's next, never the player's own.
+          Step::To(next) if session.shown.is_some() => {
+            log::info!("[mixed] next pressed: entry {next} of the shown list");
+            self.mixed_resume_context(next);
+            true
+          }
           _ => false,
         }
       }
@@ -2634,15 +2689,21 @@ impl App {
             None => false,
           };
         }
-        let target = plan::step_back_pressed(&session.order, session.index, repeat)
-          .filter(|&at| session.order[at].is_local());
+        let shown = session.shown.is_some();
+        let target = plan::step_back_pressed(&session.order, session.index, repeat);
         match target {
-          Some(at) => {
+          Some(at) if session.order[at].is_local() => {
             log::info!("[mixed] previous pressed: the previous entry is local");
             self.mixed_start_local(Some(at), None, "previous pressed");
             true
           }
-          None => false,
+          // A sorted or filtered list: the shown list's previous, never the player's own.
+          Some(at) if shown => {
+            log::info!("[mixed] previous pressed: entry {at} of the shown list");
+            self.mixed_resume_context(at);
+            true
+          }
+          _ => false,
         }
       }
     }
@@ -5127,4 +5188,5 @@ mod tests {
   }
 
   mod history;
+  mod shown;
 }

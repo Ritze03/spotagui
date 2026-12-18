@@ -1573,6 +1573,9 @@ fn queue_view(app: &App, scanned: &[TrackInfo]) -> QueueView {
   // A mixed playlist's local songs at the place where they will play.
   if let Some(next) = app.mixed_upcoming(&queue_locals::context_uris(&view)) {
     queue_locals::lay(&mut view, next, scanned);
+  } else if let Some(next) = app.sorted_upcoming(crate::core::app::SORTED_PREVIEW_MAX) {
+    // A sorted list's continuation is its own order, whatever the player lists.
+    queue_locals::lay_sorted(&mut view, next);
   }
   view
 }

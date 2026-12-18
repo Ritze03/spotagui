@@ -108,6 +108,9 @@ mod mixed_playlist;
 pub use mixed_playlist::{
   MixedNext, MixedPlay, Target as MixedTarget, Transport as MixedTransport,
 };
+mod sorted_play;
+#[cfg_attr(not(feature = "spotagui"), allow(unused_imports))]
+pub use sorted_play::{SortedStart, PREVIEW_MAX as SORTED_PREVIEW_MAX};
 mod discover;
 mod display_revisions;
 mod dj;
@@ -435,6 +438,8 @@ pub struct App {
   context_switch: Option<PendingSwitch>,
   /// A playlist that mixes Spotify songs with local files, played in order (`mixed_playlist.rs`).
   mixed: mixed_playlist::MixedState,
+  /// A list the window plays in the order it shows (`sorted_play.rs`).
+  sorted: sorted_play::SortedState,
   /// The queue group last pushed to the Connect queue (`core/app/queue_own.rs`).
   queue_pushed: Vec<String>,
   /// A push is wanted: sent by the next tick (edits of one gesture collapse into one push).

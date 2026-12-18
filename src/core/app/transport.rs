@@ -285,6 +285,9 @@ impl App {
     if self.mixed_transport(MixedTransport::Previous) {
       return;
     }
+    if self.sorted_transport(MixedTransport::Previous) {
+      return;
+    }
     info!("playing previous track or restarting current track");
     // A skip drops a waiting start, except one that waits for the rebuild of
     // a parked backend: the skip is refused there.
@@ -366,6 +369,9 @@ impl App {
     if self.mixed_transport(MixedTransport::ForcePrevious) {
       return;
     }
+    if self.sorted_transport(MixedTransport::ForcePrevious) {
+      return;
+    }
     info!("force skipping to previous track");
     // A skip drops a waiting start, except one that waits for the rebuild of
     // a parked backend: the skip is refused there.
@@ -425,6 +431,9 @@ impl App {
       return;
     }
     if self.mixed_transport(MixedTransport::Next) {
+      return;
+    }
+    if self.sorted_transport(MixedTransport::Next) {
       return;
     }
     info!("skipping to next track");

@@ -292,6 +292,7 @@ pub fn optimistic(
     | Call::QueueNext(_)
     | Call::SwitchContext { .. }
     | Call::PlayMixed(_)
+    | Call::PlaySorted(_)
     | Call::CancelContextSwitch => {}
     Call::MoveLibraryItem { item, before, into } => {
       let library = Arc::make_mut(&mut snapshot.library);

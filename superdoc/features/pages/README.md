@@ -8,6 +8,7 @@ The pages of spotagui's content area (`src/egui_ui/pages/`, plus the context men
 - [Collection page](collection.md) — playlist, album, artist, liked songs and show on one page: content selection (live, cached, empty), hero, action row, "More" menu, playlist picker (`collection.rs`).
 - [Artist page](artist.md) — round header, Follow pill, Popular (5 or 10), discography shelves by type, Fans also like (`artist.rs`).
 - [Track table](track-table.md) — columns per kind, number column, hover play slot, sorting and filtering, click gestures, the 360 px rules (`table.rs`).
+- [Sorted play](sort-play.md) — a sorted or filtered list plays in exactly the shown order: why it drifted per sort key, the engine's sorted session (`core/app/sorted_play.rs`).
 - [Playlist editing and queue](playlist-editing.md) — queue groups, faster track switch, reorder and insert in an own playlist, rename, membership marks (`link.rs:Call`, `edit.rs`, `cache/membership.rs`).
 - [Playlist management](playlist-management.md) — rename, edit description, delete or remove from library from the three-dot menu and the right-click menu of playlists, the delete confirmation, cache cleanup (`playlist_manage.rs`).
 - [Track list keys](track-clipboard.md) — Delete, Ctrl+C / X / V on selected tracks of playlists, Liked Songs and the Queue tab (`widgets/clip.rs`).

@@ -255,6 +255,8 @@ impl App {
   pub(super) fn mute_queue_check_for(&mut self, event: &IoEvent) {
     // A start that is not spotagui's own ends a mixed playlist session.
     self.mixed_note_dispatch(event);
+    // And one that is not a sorted list's own ends that list's session.
+    self.sorted_note_dispatch(event);
     let starts = match event {
       IoEvent::StartPlayback(context, uris, _) => context.is_some() || uris.is_some(),
       IoEvent::PreviousTrack

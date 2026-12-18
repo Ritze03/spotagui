@@ -731,6 +731,8 @@ impl Driver {
     // A playlist that mixes Spotify songs with local files decides what follows a file (and
     // starts the file before a Spotify song's end), before the decoded teardown below.
     app.mixed_tick();
+    // A list played in the order the window shows: its next song is the list's.
+    app.sorted_tick();
     #[cfg(feature = "local-files")]
     decoded_auto_advance!(app, local_playback, queue);
     #[cfg(feature = "subsonic")]

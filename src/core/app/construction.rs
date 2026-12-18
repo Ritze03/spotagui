@@ -130,6 +130,7 @@ impl Default for App {
       queue_delegation: false,
       context_switch: None,
       mixed: Default::default(),
+      sorted: Default::default(),
       queue_pushed: Vec::new(),
       queue_push_pending: false,
       queue_push_retries: 0,

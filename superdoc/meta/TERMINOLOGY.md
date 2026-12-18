@@ -41,6 +41,7 @@ appending. This file stays in context for the whole session.
 - **party** — the engine's listening party (host or join with a code); the window only shows it (`pages/party.rs`).
 - **offline / demo mode** — `spotagui --offline`: the window with no engine and invented data (`offline.rs`, `demo.rs`). See `superdoc/architecture/building-and-testing.md`.
 - **mixed session** — `core/app/mixed_playlist.rs`: a Spotify playlist with local entries played in order; Spotify's player keeps the context and spotagui inserts the files. See `superdoc/features/pages/local-files.md`.
+- **sorted session** — `core/app/sorted_play.rs`: a list the window plays in its shown order (sorted, filtered, Liked, top tracks); the engine, not the player, decides each next song. See `superdoc/features/pages/sort-play.md`.
 - **context switch** — a pending "play this playlist/album next": the playing track and own queue finish, then it starts (`core/app/context_switch.rs`). See `superdoc/features/pages/card-menu.md`.
 - **Local files** — the one flat list of every song under the music folder (`behavior.local_music_path`), owned by `runtime/local_library.rs`; page `Page::LocalFiles`. See `superdoc/features/pages/local-files.md`.
 - **local entry** — a song file as a Spotify playlist holds it, `spotify:local:<artist>:<album>:<title>:<seconds>`, built from its tags (`model.rs:playlist_uri_of`) and matched back to a file (`local_match.rs`). See `superdoc/features/pages/local-files.md`.
