@@ -199,7 +199,8 @@ pub fn play(
   else {
     return Vec::new();
   };
-  let in_context = matches!(view.kind, Kind::Playlist | Kind::Album) && !reordered;
+  // Under "spotagui controls playback" even a list in its own order is ours to keep.
+  let in_context = matches!(view.kind, Kind::Playlist | Kind::Album) && !reordered && !controls();
   if let (true, Some(context)) = (in_context, view.context_uri()) {
     return vec![Command::act(Action::PlayTrackInContext {
       context,
@@ -224,6 +225,7 @@ pub fn play(
       tracks: play_order(view, shown),
       offset,
       sort: sort_criteria(sort),
+      controlled: controls(),
     }))];
   }
   let uris: Vec<String> = shown
@@ -234,6 +236,23 @@ pub fn play(
     uris,
     offset: Some(offset),
   })]
+}
+
+thread_local! {
+  static CONTROLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// "spotagui controls playback" (experimental, Preferences, Engine): every list a table starts
+/// is handed to the engine as the list it shows, its own order too, and the engine hands the
+/// player only the song that plays and its next. The window sets it every frame
+/// ([`set_controls`]) before it draws, as [`crate::egui_ui::model::set_adding_local`].
+pub fn controls() -> bool {
+  CONTROLS.with(std::cell::Cell::get)
+}
+
+/// The window's frame start: whether spotagui controls playback.
+pub fn set_controls(on: bool) {
+  CONTROLS.with(|cell| cell.set(on));
 }
 
 /// The rows of `shown` that play, in the order shown: every row with a Spotify uri, as the
@@ -2000,6 +2019,41 @@ mod tests {
         }
       }
     }
+  }
+
+  #[test]
+  fn under_control_every_list_plays_as_shown_its_own_order_too_and_says_so() {
+    let (view, added) = tied();
+    set_controls(true);
+    for column in [
+      Column::Number,
+      Column::Title,
+      Column::Album,
+      Column::Added,
+      Column::Time,
+    ] {
+      for ascending in [true, false] {
+        let sort = Sort { column, ascending };
+        let shown = order(&view, sort, "", &added);
+        let drawn: Vec<String> = shown
+          .iter()
+          .filter_map(|&i| view.line(i)?.uri.map(str::to_owned))
+          .collect();
+        let reordered = !sort.is_original();
+        for at in (0..shown.len()).filter(|&at| view.line(shown[at]).unwrap().uri.is_some()) {
+          let start = sorted_start(play(&view, &shown, at, reordered, sort));
+          assert!(start.controlled);
+          assert_eq!(uris_of_start(&start), drawn, "{column:?} {ascending} {at}");
+        }
+        // The Play button too, the list's own order included.
+        let start = sorted_start(super::super::collection::play_shown(
+          &view, &shown, sort, false, false,
+        ));
+        assert_eq!(uris_of_start(&start), drawn);
+        assert_eq!(start.offset, 0);
+      }
+    }
+    set_controls(false);
   }
 
   #[test]

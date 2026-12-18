@@ -48,6 +48,8 @@ pub enum Command {
   ScrollSpeed(u16),
   /// The Library's "Folders first", spotagui's own setting.
   FoldersFirst(bool),
+  /// "spotagui controls playback" (experimental), spotagui's own setting; applies at once.
+  ControlsPlayback(bool),
   /// One of the four Local files switches, spotagui's own setting; applies at once.
   LocalSwitch(LocalSwitch, bool),
   /// How the Local files page shows the music folder, spotagui's own setting; applies at once.
@@ -165,6 +167,9 @@ pub enum Call {
   /// `App::sorted_play`: play a list in the order the table shows it (a sorted or filtered
   /// playlist or album, the Liked Songs, an artist's top tracks); the engine keeps that order.
   PlaySorted(crate::core::app::SortedStart),
+  /// `App::sorted_set_controlled`: "spotagui controls playback" was switched; a list that plays
+  /// goes on in the new mode.
+  SortedControl(bool),
   /// Reads the open playlist again from its first page (`App::reload_playlist_tracks`): what the
   /// window shows before an answer is undone when the answer is a refusal.
   ReloadPlaylist { playlist: String },
@@ -290,6 +295,10 @@ pub fn run_call(app: &mut crate::core::app::App, call: Call) {
     Call::PlayMixed(play) => app.mixed_play(play),
     Call::PlaySorted(start) => {
       app.sorted_play(start);
+      app.note_display_changes();
+    }
+    Call::SortedControl(on) => {
+      app.sorted_set_controlled(on);
       app.note_display_changes();
     }
     Call::ReloadPlaylist { playlist } => {

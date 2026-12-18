@@ -474,7 +474,8 @@ fn play_shown_seeded(
   shuffle: bool,
   seed: u64,
 ) -> Vec<Command> {
-  let reordered = !sort.is_original() || filtered;
+  // Under "spotagui controls playback" the list's own order is played as a list too.
+  let reordered = !sort.is_original() || filtered || table::controls();
   let playable: Vec<usize> = (0..shown.len())
     .filter(|&at| view.line(shown[at]).is_some_and(|line| line.is_playable()))
     .collect();

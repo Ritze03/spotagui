@@ -375,6 +375,11 @@ settings! {
   /// default) or one list. A damaged value reads as the default.
   #[serde(deserialize_with = "lenient")]
   local_view: LocalView = LocalView::Folders,
+  /// "spotagui controls playback" (experimental, off by default): every list started from a
+  /// track table is kept by the engine, which hands the player only the song that plays and its
+  /// next one (`core/app/sorted_play.rs`). Off: lists play as Spotify contexts, as before.
+  #[serde(deserialize_with = "lenient")]
+  controls_playback: bool = false,
   /// The sort each collection page was left in (a playlist sorted by Added, newest first, say),
   /// keyed by `collection::sort_key` (`playlist:<uri>`, `liked`, ...). Only the window's view is
   /// ordered: the playlist on Spotify keeps its own order. A page in its own order has no entry;

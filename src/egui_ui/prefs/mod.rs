@@ -455,9 +455,12 @@ fn leaf_content(
   out: &mut Out,
 ) {
   match leaf {
-    Leaf::Engine => out
-      .commands
-      .extend(soloist::show(ui, view, palette, &mut state.soloist)),
+    Leaf::Engine => {
+      out
+        .commands
+        .extend(soloist::show(ui, view, palette, &mut state.soloist));
+      controls_row(ui, palette, &mut out.commands);
+    }
     Leaf::Sound => {
       // The quality of the engine in use (Soloist's, or librespot's bitrate); nothing when the
       // config names no such row.
@@ -1058,6 +1061,29 @@ fn folders_row(ui: &mut Ui, palette: &Palette, env: &Env, commands: &mut Vec<Com
       commands.push(Command::FoldersFirst(next));
     }
   });
+}
+
+/// "spotagui controls playback" (experimental): the window's own setting, read by the tables
+/// through `pages::controls_playback`; the engine is told at once so a list that plays follows.
+fn controls_row(ui: &mut Ui, palette: &Palette, commands: &mut Vec<Command>) {
+  prefs::row(
+    ui,
+    palette,
+    "spotagui controls playback (experimental)",
+    "Plays every list in the order spotagui shows and hands the player only the song that plays \
+     and the next one, never the playlist itself. Off: playlists play as Spotify contexts.",
+    &[],
+    40.0,
+    |ui| {
+      let on = crate::egui_ui::pages::controls_playback();
+      if let Some(next) = prefs::switch(ui, palette, on, true, Id::unique("prefs-controls")) {
+        commands.push(Command::ControlsPlayback(next));
+        commands.push(Command::Call(crate::egui_ui::link::Call::SortedControl(
+          next,
+        )));
+      }
+    },
+  );
 }
 
 /// How far one wheel notch scrolls the pages.

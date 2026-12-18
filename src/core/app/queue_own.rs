@@ -40,6 +40,10 @@ impl App {
     if !self.queue_delegation {
       return Vec::new();
     }
+    // A list spotagui controls hands its one next song when the own queue holds nothing.
+    if self.native_queue.is_empty() {
+      return self.sorted_handed_next().into_iter().collect();
+    }
     let prefix = queue_plan::handed_count(&self.native_queue);
     self.native_queue[..prefix]
       .iter()
@@ -110,6 +114,13 @@ impl App {
     self.queue_push_retries = 0;
     let queued = self.delegated_queue_uris();
     let queue_was_empty = self.native_queue.is_empty();
+    // The handed song is a controlled list's next, not an own queue entry: the list's session
+    // judges it (and hands the one after); nothing is popped or corrected here.
+    let queued = if queue_was_empty { Vec::new() } else { queued };
+    if queue_was_empty && !self.queue_pushed.is_empty() {
+      self.queue_pushed.retain(|pushed| pushed != uri);
+      self.queue_push_pending = true;
+    }
     match queue_plan::check_started(&queued, uri, muted) {
       Started::Nothing => {}
       Started::Pop(at) => {
@@ -218,11 +229,13 @@ impl App {
         PlayableInfo::Episode(e) => e.uri.clone().unwrap_or_default(),
       })
       .collect();
-    let own: Vec<String> = self
+    let mut own: Vec<String> = self
       .native_queue
       .iter()
       .filter_map(|t| t.uri.clone())
       .collect();
+    // A controlled list's earlier hand-over is a leftover too, never a phone's entry to import.
+    own.extend(self.sorted_controlled_uris());
     let handed = self.delegated_queue_uris();
     match queue_plan::reconcile(&handed, &cluster, &own) {
       Fix::Nothing => self.queue_push_retries = 0,

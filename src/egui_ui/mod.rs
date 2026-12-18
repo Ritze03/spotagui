@@ -323,6 +323,7 @@ impl Window {
     // The window's switches reach the engine thread before its first tick.
     link.shared.set_local_switches(saved.local_switches());
     model::set_adding_local(saved.local_switches().adds());
+    pages::set_controls_playback(saved.controls_playback);
     // A remembered Local files page needs the feature: without it the Library opens instead.
     let page = saved
       .last_page
@@ -613,6 +614,13 @@ impl Window {
           self.settings.update(|settings| settings.folders_first = on);
           ctx.request_repaint();
         }
+        Command::ControlsPlayback(on) => {
+          self
+            .settings
+            .update(|settings| settings.controls_playback = on);
+          pages::set_controls_playback(on);
+          ctx.request_repaint();
+        }
         Command::SidebarFollow(on) => {
           self
             .settings
@@ -799,6 +807,8 @@ impl eframe::App for Window {
     let switches = settings.local_switches();
     model::set_adding_local(switches.adds());
     self.link.shared.set_local_switches(switches);
+    // "spotagui controls playback": how the tables start a list this frame.
+    pages::set_controls_playback(settings.controls_playback);
     if !switches.folders || !switches.enabled {
       // A folder page of the disk view has no place in the one list: Back and Forward never
       // land on one, and an open one gives way to the list.

@@ -19,6 +19,7 @@ pub(crate) mod playlist_manage;
 mod search;
 pub mod strip;
 mod table;
+pub use table::{controls as controls_playback, set_controls as set_controls_playback};
 pub(crate) mod track_info;
 pub(crate) mod visualizer;
 
