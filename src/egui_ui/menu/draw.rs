@@ -55,6 +55,7 @@ fn reset(ctx: &egui::Context, id: Id) {
     data.remove::<Vec<String>>(added_id(id));
     data.remove::<usize>(level_id(id));
     data.remove::<Pos2>(id.with("at"));
+    data.remove::<(Subject, Place)>(id.with("subject"));
   });
 }
 
@@ -76,8 +77,8 @@ pub fn popup_style(palette: Palette) -> StyleModifier {
 }
 
 /// The row's menu: opens on its secondary click (or, with `key`, from the keyboard beside the
-/// row), and returns what was chosen. `build` says what the menu is for and is only called while
-/// the menu is open.
+/// row), and returns what was chosen. `build` says what the menu is for; it is called once per opening
+/// (the first frame the menu is open) and its answer is kept until the menu opens again.
 pub fn show(
   response: &Response,
   key: bool,
@@ -121,7 +122,14 @@ pub fn show(
   .style(popup_style(palette))
   .gap(2.0)
   .show(|ui| {
-    let (subject, place) = build();
+    // What was right-clicked, frozen at the opening: the song playing, or a list under the
+    // menu, may change while it is open, and the menu still acts on the one it was opened on.
+    let frozen: Option<(Subject, Place)> = ui.data(|data| data.get_temp(id.with("subject")));
+    let (subject, place) = frozen.unwrap_or_else(|| {
+      let pair = build();
+      ui.data_mut(|data| data.insert_temp(id.with("subject"), pair.clone()));
+      pair
+    });
     let tracks = tracks_of(&subject);
     ui.data_mut(|data| data.insert_temp(id.with("tracks"), tracks));
     let list = entries(&subject, &place);

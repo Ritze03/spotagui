@@ -1,6 +1,6 @@
 use super::*;
 use crate::egui_ui::demo;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 /// A window of `width` with one row whose menu (Add to playlist, Like, Add to queue, Go to
 /// artist, Go to album, Share) is driven by injected key events.
@@ -8,6 +8,10 @@ struct Rig {
   ctx: egui::Context,
   width: f32,
   popup: Cell<Option<Id>>,
+  /// The uri `build` answers with; a test changes it under an open menu.
+  uri: RefCell<String>,
+  /// What the last frame's menu chose.
+  chosen: RefCell<Option<Outcome>>,
 }
 
 impl Rig {
@@ -18,6 +22,8 @@ impl Rig {
       ctx,
       width,
       popup: Cell::new(None),
+      uri: RefCell::new("spotify:track:abc123".into()),
+      chosen: RefCell::new(None),
     };
     // The menu opens from the keyboard (the Menu key), then settles.
     rig.frame(vec![], true);
@@ -42,12 +48,15 @@ impl Rig {
         palette: &Palette::NEUTRAL,
         library: &library,
       };
-      show(&response, key_open, &env, || {
+      let outcome = show(&response, key_open, &env, || {
         let mut track = demo::track("Song", "Someone", 7);
-        track.uri = Some("spotify:track:abc123".into());
+        track.uri = Some(self.uri.borrow().clone());
         track.album_id = Some("alb".into());
         (Subject::of_track(&track, false), Place::Liked)
       });
+      if outcome.is_some() {
+        *self.chosen.borrow_mut() = outcome;
+      }
     });
     output.textures_delta.clear();
   }
@@ -189,4 +198,23 @@ fn a_playlist_in_folders_names_them_while_filtering_only() {
   );
   assert_eq!(filtered_label("", "Alpha", &["Work"]), "Alpha");
   assert_eq!(filtered_label("w", "Alpha", &[]), "Alpha");
+}
+
+#[test]
+fn the_menu_acts_on_the_song_it_was_opened_on_even_if_the_song_changes_meanwhile() {
+  let rig = Rig::new(1200.0);
+  assert!(rig.is_open());
+  // The playing song moves on under the open menu; the next frames build the new one.
+  *rig.uri.borrow_mut() = "spotify:track:other".into();
+  rig.frame(vec![], false);
+  // Add to queue is the fourth entry (Add to playlist, Like, Play next, Add to queue).
+  for _ in 0..4 {
+    rig.press(egui::Key::ArrowDown);
+  }
+  rig.press(egui::Key::Enter);
+  let chosen = rig.chosen.borrow_mut().take().expect("a choice was made");
+  let queued = chosen.commands.iter().any(|command| {
+    format!("{command:?}").contains("abc123") && !format!("{command:?}").contains("other")
+  });
+  assert!(queued, "the command carries the first song: {chosen:?}");
 }
