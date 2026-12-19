@@ -357,6 +357,11 @@ impl Library {
     self.matcher.with_playing(self.playing)
   }
 
+  /// The music folder's songs as the Local files page lists them.
+  pub(super) fn songs_view(&self) -> Arc<CollectionView> {
+    Arc::clone(&self.view)
+  }
+
   /// Puts the list and its state into the snapshot when they changed.
   pub(super) fn publish(&mut self, shared: &Shared) {
     if !std::mem::take(&mut self.dirty) {

@@ -103,7 +103,12 @@ impl App {
   /// What plays here, from the most exact source: Soloist's own push, then librespot, then the
   /// poll, which can name the previous song for seconds.
   pub(crate) fn party_now(&self) -> PartyNow {
-    let canonical = |uri: String| crate::infra::network::ids::playable_id(&uri).map(|id| id.uri());
+    let canonical = |uri: String| {
+      if uri.starts_with("file:") {
+        return Some(uri);
+      }
+      crate::infra::network::ids::playable_id(&uri).map(|id| id.uri())
+    };
     let snapshot = crate::infra::media_metadata::current_playback_snapshot(self);
     let reported = self.soloist_reported_uri().and_then(canonical);
     let shown = snapshot
@@ -140,8 +145,20 @@ impl App {
   /// guests know it is still there.
   pub(crate) fn party_host_state(&self) -> crate::infra::network::sync::SyncMessage {
     use crate::infra::network::sync::{now_ms, PartyInfo, SyncMessage, NO_SONG};
-    let now = (!self.party_yields_to_local_playback())
+    // A song file is shared by its tags; any other player of ours (Apple Music, a radio, a
+    // stream) has nothing a guest can follow.
+    let now = (!self.party_host_cannot_share())
       .then(|| self.party_now())
+      .map(|mut now| {
+        now.uri = now.uri.and_then(|uri| {
+          if uri.starts_with("file:") {
+            self.party_playing_entry(&uri)
+          } else {
+            (!self.party_yields_to_local_playback()).then_some(uri)
+          }
+        });
+        now
+      })
       .filter(|now| now.uri.is_some())
       .unwrap_or_default();
     let mut info = PartyInfo {
@@ -161,6 +178,11 @@ impl App {
       party: Some(Box::new(info)),
       received: None,
     }
+  }
+
+  /// Whether the host plays something no guest can follow (Apple Music, a parked backend).
+  pub(crate) fn party_host_cannot_share(&self) -> bool {
+    self.apple_music_owns_playback() || self.native_parked_here()
   }
 
   /// A host state arrived: whether the host speaks the `party` object.
@@ -303,6 +325,35 @@ impl App {
         log::info!("[party] host ignores a repeated pick of {uri}");
         return;
       }
+    }
+    // A guest's song file: the host plays its own copy, or skips it for the room.
+    if crate::core::local_entry::is_local_uri(&uri) {
+      match self.party_file_of(&uri) {
+        Some(file) => {
+          log::info!("[party] host plays its copy of a guest's song file");
+          self.party_seek.picked = Some((uri.clone(), Instant::now()));
+          self.start_playback_uris(vec![file], Some(0));
+          self.party_set_provider(info.name.clone(), by, &[], None);
+        }
+        None => {
+          self.party_host_lacks(&uri);
+          let rest: Vec<String> = info
+            .list
+            .iter()
+            .skip(info.at.map_or(info.list.len(), |at| at + 1))
+            .filter_map(|song| read_uri(song))
+            .collect();
+          if let Some(next) = rest.iter().find(|song| is_spotify(song)).cloned() {
+            let skipped = crate::infra::network::sync::PartyInfo {
+              list: rest,
+              at: None,
+              ..info.clone()
+            };
+            self.party_host_pick(&next, &skipped, by);
+          }
+        }
+      }
+      return;
     }
     if !is_spotify(&uri) {
       return;
@@ -709,6 +760,10 @@ pub(crate) struct PartyFollowState {
   pub(super) picked: Option<(String, Instant)>,
   /// The version of the `party` object in the host's last state; 0 for an older host.
   pub(super) host_v: u8,
+  /// The host's song file this guest has no copy of (said once).
+  pub(super) lacked: Option<String>,
+  /// The host's note this guest said last.
+  pub(super) heard_note: Option<String>,
   /// The smallest `now - sent` seen: the clock skew plus the least latency.
   clock_floor_ms: Option<i64>,
 }

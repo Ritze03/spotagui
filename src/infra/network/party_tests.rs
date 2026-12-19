@@ -358,6 +358,11 @@ impl Member {
     let Some(uri) = self.player.now() else {
       return;
     };
+    // A song file plays through the app's own player, which the bench does not model.
+    if uri.starts_with("file:") {
+      app.current_playback_context = None;
+      return;
+    }
     let id = uri.rsplit(':').next().unwrap();
     let mut context = crate::core::test_helpers::playing_with_art(id, "");
     if let Some(rspotify::model::PlayableItem::Track(track)) = context.item.as_mut() {
@@ -1130,4 +1135,132 @@ async fn a_guest_that_floods_the_host_moves_it_only_so_far() {
   settle(members).await;
   let at = members[0].player.at;
   assert!((1..=10).contains(&at), "{at}");
+}
+
+// ---- song files ----
+
+const ENTRY: &str = "spotify:local:Band:Record:Song:200";
+
+/// A song file of a member's music folder, with the tags `ENTRY` names.
+fn song_file(member: &str) -> TrackInfo {
+  let mut track =
+    crate::core::test_helpers::queued_track(&format!("file:///{member}/song.mp3"), "Song");
+  track.artists = vec!["Band".into()];
+  track.album = "Record".into();
+  track.duration_ms = 200_000;
+  track
+}
+
+/// The member's music folder holds `songs`; the party matches by tags.
+async fn folder(member: &Member, songs: Vec<TrackInfo>) {
+  let files: HashMap<String, String> = songs
+    .iter()
+    .map(|song| (ENTRY.to_string(), song.uri.clone().unwrap()))
+    .collect();
+  member.app.lock().await.set_party_files(
+    Arc::new(move |entry: &str| files.get(entry).cloned()),
+    &songs,
+  );
+}
+
+fn host_state(uri: &str, extra: serde_json::Value) -> String {
+  let mut party = serde_json::json!({"v": 1, "title": "Song", "dur": 200_000});
+  if let (Some(party), Some(extra)) = (party.as_object_mut(), extra.as_object()) {
+    party.extend(extra.clone());
+  }
+  serde_json::json!({
+    "type": "sync_state", "track_uri": uri, "position_ms": 0, "is_playing": true,
+    "timestamp": sync::now_ms(), "party": party,
+  })
+  .to_string()
+}
+
+#[tokio::test]
+async fn a_guest_plays_its_own_copy_of_the_hosts_song_file_or_says_it_has_none() {
+  let (relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::HostOnly).await;
+  folder(&ana, vec![song_file("ana")]).await;
+  folder(&ben, Vec::new()).await;
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  host_plays(members, songs(1..3), 0).await;
+  let from = relay.room().host.unwrap();
+  relay
+    .room()
+    .handle(from, &host_state(ENTRY, serde_json::json!({})));
+  settle(members).await;
+
+  assert_eq!(members[1].player.list, ["file:///ana/song.mp3"]);
+  assert!(!members[2].player.playing);
+  let said = members[2]
+    .app
+    .lock()
+    .await
+    .status_message()
+    .map(str::to_owned);
+  assert_eq!(
+    said.as_deref(),
+    Some("You don't have 'Song' by Band. You're back with the next song.")
+  );
+  // The host goes on with a Spotify song: Ben is back.
+  relay
+    .room()
+    .handle(from, &host_state(&song(2), serde_json::json!({})));
+  settle(members).await;
+  assert_eq!(members[2].song(), Some(song(2)));
+}
+
+#[tokio::test]
+async fn a_guests_song_file_goes_out_as_its_tags_and_the_host_plays_its_copy_or_skips_it() {
+  let (relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::SharedControl).await;
+  folder(&ana, vec![song_file("ana")]).await;
+  folder(&host, vec![song_file("host")]).await;
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  host_plays(members, songs(1..3), 0).await;
+  members[1]
+    .apply(Action::PlayUris {
+      uris: vec!["file:///ana/song.mp3".into(), song(7)],
+      offset: Some(0),
+    })
+    .await;
+  settle(members).await;
+  assert!(!relay.room().wire.iter().any(|m| m.contains("file:")));
+  assert!(relay.room().wire.iter().any(|m| m.contains(ENTRY)));
+  assert_eq!(members[0].player.list, ["file:///host/song.mp3"]);
+
+  // A host without the song skips it for the room and says so to everyone.
+  folder(&members[0], Vec::new()).await;
+  members[0].app.lock().await.party_forget_pick_for_test();
+  members[1]
+    .apply(Action::PlayUris {
+      uris: vec!["file:///ana/song.mp3".into(), song(7)],
+      offset: Some(0),
+    })
+    .await;
+  settle(members).await;
+  round(members).await;
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(7)));
+  }
+  let said = members[2]
+    .app
+    .lock()
+    .await
+    .status_message()
+    .map(str::to_owned);
+  assert_eq!(
+    said.as_deref(),
+    Some("The host doesn't have 'Song' by Band, so it was skipped")
+  );
+}
+
+#[test]
+fn a_playing_song_file_is_named_by_its_tags_and_never_by_its_path() {
+  let (tx, _rx) = std::sync::mpsc::channel();
+  let mut app = App::new(tx, UserConfig::new(), Some(SystemTime::now()));
+  app.set_party_files(Arc::new(|_: &str| None), &[song_file("me")]);
+  assert_eq!(
+    app.party_entry_of("file:///me/song.mp3").as_deref(),
+    Some(ENTRY)
+  );
+  assert_eq!(app.party_entry_of("file:///me/other.mp3"), None);
+  assert_eq!(app.party_entry_of(&song(1)), Some(song(1)));
 }

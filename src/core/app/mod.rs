@@ -130,6 +130,7 @@ mod native_recovery;
 mod native_shuffle;
 mod party;
 mod party_commands;
+mod party_files;
 mod party_list;
 mod persistence;
 mod playback_routing;
@@ -444,6 +445,8 @@ pub struct App {
   mixed: mixed_playlist::MixedState,
   /// A list the window plays in the order it shows (`sorted_play.rs`).
   sorted: sorted_play::SortedState,
+  /// What this member's music folder answers for a party (`party_files.rs`).
+  party_files: party_files::PartyFiles,
   /// The queue group last pushed to the Connect queue (`core/app/queue_own.rs`).
   queue_pushed: Vec<String>,
   /// A push is wanted: sent by the next tick (edits of one gesture collapse into one push).

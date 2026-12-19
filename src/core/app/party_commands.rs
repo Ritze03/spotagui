@@ -52,7 +52,7 @@ impl App {
       GuestAsk::Queue { uris, front } => {
         let tracks: Vec<String> = uris
           .iter()
-          .filter_map(|uri| party_plan::wire_uri(uri))
+          .filter_map(|uri| party_plan::wire_uri(&self.party_entry_of(uri)?))
           .take(party_plan::LIST_MAX)
           .collect();
         if tracks.is_empty() {
@@ -159,25 +159,31 @@ impl App {
   }
 
   /// A guest's songs for the host's queue. They show by name once they are read.
-  pub(crate) fn party_host_queue(&mut self, tracks: &[String], front: bool) {
+  pub(crate) fn party_host_queue(&mut self, tracks_in: &[String], front: bool) {
     let room = party_plan::GUEST_QUEUE_MAX.saturating_sub(self.native_queue.len());
-    let uris: Vec<String> = party_plan::read_list(tracks, party_plan::LIST_MAX)
-      .into_iter()
-      .filter(|uri| party_plan::is_spotify(uri))
-      .take(room)
-      .collect();
-    if uris.is_empty() {
+    // A song file is queued as the host's own copy, named by its tags; one it lacks is left
+    // out, and said.
+    let mut tracks = Vec::new();
+    for uri in party_plan::read_list(tracks_in, party_plan::LIST_MAX) {
+      if party_plan::is_spotify(&uri) {
+        tracks.push(
+          self
+            .recent_played_track(&uri)
+            .or_else(|| self.loaded_track(&uri))
+            .unwrap_or_else(|| super::party_list::unnamed_track(&uri)),
+        );
+      } else if let Some(file) = self.party_file_of(&uri) {
+        let mut track = super::party_list::unnamed_track(&uri);
+        track.uri = Some(file);
+        tracks.push(track);
+      } else {
+        self.party_host_lacks(&uri);
+      }
+    }
+    tracks.truncate(room);
+    if tracks.is_empty() {
       return;
     }
-    let tracks: Vec<TrackInfo> = uris
-      .iter()
-      .map(|uri| {
-        self
-          .recent_played_track(uri)
-          .or_else(|| self.loaded_track(uri))
-          .unwrap_or_else(|| super::party_list::unnamed_track(uri))
-      })
-      .collect();
     let unnamed: Vec<String> = tracks
       .iter()
       .filter(|track| track.id.is_none())

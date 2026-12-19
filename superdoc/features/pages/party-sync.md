@@ -24,6 +24,7 @@ The host sends `sync_state` every 2 s and after a guest's command; a guest sends
 | `shuffle`, `repeat` | host | the host's modes (`off`, `track`, `context`) |
 | `list`, `at` | guest | a pick's list (the part around the song, at most 100) and the song's place in it |
 | `context`, `name` | guest | an album, artist or show to play as what it is (never a playlist), and the list's name |
+| `note` | host | for 10 s: a guest's song file the host did not have was skipped |
 | `seen` | guest | the host's song on the guest's screen when it sent a command |
 
 New command actions (`queue_tracks {tracks, front}`, `set_shuffle {on}`, `set_repeat {mode}`) go only to a host whose state carries `v`: an older one cannot read a message with an action it does not know.
@@ -53,7 +54,7 @@ The relay drops a message over 4096 characters without a word; `sync.rs:to_wire`
 - A guest's Queue tab and its shuffle and repeat buttons show the host's (`party_host_list`, `party_host_rows`; names it does not hold are read once with `GetPartyTracks`). The heading is "Next from <list>, by <member>" (`party_list_label`), "by the host" when the host started it; the host sees the same heading while a guest's list plays.
 - A guest's player gets the host's song plus the host's next songs up to the first it cannot play (`party_list_to_load`), so it moves on by itself and gaplessly. When the host's next song changes (a queue edit, a reorder), only that one song is put into Spotify's queue (`party_plan::Loaded::correct`, `SetUserQueue`); the playing song is never restarted to load a new list. The host's repeat-one is set on the guest's player too; shuffle is not (the guest plays the host's order).
 - A guest a few seconds behind the host at a song change rolls into the next song by itself when its player has it next and at most 4 s are left (`party_rolls_on`, at most 5 s). *Why:* starting it would cut the end of the song.
-- A blip remains in two cases: the host changes its next song in the last moment of a song (the push has not reached the guest's player yet), and a song the guest's player cannot play (a song file; slice 4) comes next.
+- A blip remains in two cases: the host changes its next song in the last moment of a song (the push has not reached the guest's player yet), and a song file comes next or ends (a song file plays alone on a guest; the host's next state starts what follows, see Song files).
 - A sorted list (`sorted_play.rs`) never runs on a guest that follows: `party_park` ends it and `sorted_tick` ends one that appears, so it cannot correct the host's order, and its handed next song never reaches the party's list or the guest's restored queue. A sorted list at the host is the room's list in its own order.
 
 ## A guest's own queue, shuffle and repeat
@@ -71,6 +72,17 @@ Put aside while it follows (`party_park`) and given back on every way out (`part
 
 - Everyone controls: the picked song is sent to the host with its list (see One list for everyone), nothing starts locally. Host controls: refused with the status. An older host plays the song alone, as before.
 - The same pick again within 2 s is the same start, and for 12 s after a pick the host's own queue does not answer a track change with a corrective start (`party_host_pick`, `party_pick_settles`). *Why:* a song must not begin again at the host because a late report looked like a wrong one.
+
+## Song files (`core/app/party_files.rs`)
+
+*Why (the user):* "if one client wants to play a local file, it should then check the same way we check playlists with local files if the other user has the same local file as well."
+
+- A song file never travels as a path or a file name: only as its tags, `spotify:local:<artist>:<album>:<title>:<seconds>`, the form a Spotify playlist holds it in (`party_entry_of`, from the music folder's list, or `party_playing_entry` from the playing song's tags).
+- Every member finds its own copy with the matcher the playlists' local rows use (`egui_ui/local_match.rs`, "Use local files" and "Play local songs" applied); the runtime hands it to the engine with `App::set_party_files` whenever the folder or the switches change.
+- The host plays a file: its state names the tags; each guest plays its own copy (alone; the host's next state starts what follows) or, without one, is silent for the song and reads "You don't have '<title>' by <artist>. You're back with the next song." It never plays a Spotify song of the same name (it may be another recording).
+- A guest picks or queues a file: it goes as its tags. The host plays its own copy; without one it skips the song for the room, goes on with the next Spotify song of the guest's list, and every member reads "The host doesn't have '<title>' by <artist>, so it was skipped" (`note`).
+- The host's own mixed playlist (`mixed_playlist.rs`) is shared like any list: its song files are in `next` by their tags.
+- Not done: a guest's list that holds song files plays at the host without them (the host's mixed session needs the playlist's id, which is never sent); only a picked or queued file plays.
 
 ## A guest's requests (`core/app/party_commands.rs`)
 

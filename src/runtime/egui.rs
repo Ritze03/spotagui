@@ -425,6 +425,11 @@ async fn serve_until_quit(
   // A playlist that mixes Spotify songs with local files: the order reads and the library check.
   let (mixed_tx, mut mixed_rx) = tokio::sync::mpsc::unbounded_channel::<mixed_read::Read>();
   let mut mixed_seen = egui_ui::local_match::Matcher::default();
+  // What the party was last told about the music folder (`App::set_party_files`).
+  let mut party_seen: Option<(
+    egui_ui::local_match::Matcher,
+    Arc<egui_ui::model::CollectionView>,
+  )> = None;
   let mut shuffle_hint: Option<(bool, Instant)> = None;
   driver.dispatch_startup(&mut *app.lock().await);
   // Nothing in the startup route loads the history the left column shows, so ask for it here;
@@ -515,6 +520,19 @@ async fn serve_until_quit(
         );
         publisher.set_matcher(local.matcher());
         mixed_read::sync(&mut app, &local.matcher(), &mut mixed_seen);
+        // A party matches a song file's tags to this folder the way a playlist's local rows are.
+        let (matcher, songs) = (local.matcher(), local.songs_view());
+        let changed = party_seen
+          .as_ref()
+          .is_none_or(|(m, s)| !m.same_as(&matcher) || !Arc::ptr_eq(s, &songs));
+        if changed {
+          let resolve = matcher.clone();
+          app.set_party_files(
+            Arc::new(move |entry: &str| resolve.resolve(entry).file),
+            &songs.tracks,
+          );
+          party_seen = Some((matcher, songs));
+        }
         mixed_read::kick(&mut app, &local.matcher(), &mixed_tx);
         publisher.publish(&app, now);
         local.publish(shared);

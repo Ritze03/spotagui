@@ -28,7 +28,6 @@ use rspotify::model::{
   album::SimplifiedAlbum,
   enums::{Country, RepeatState},
 };
-use rspotify::prelude::Id;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 // Re-export traits
@@ -1934,7 +1933,8 @@ impl Network {
       Some(at) => party_plan::read_uri(&list[at]),
       None => pick.uri.as_deref().and_then(party_plan::read_uri),
     };
-    let Some(uri) = uri.filter(|uri| party_plan::is_spotify(uri)) else {
+    // A song file goes as its tags (an older host ignores it).
+    let Some(uri) = uri else {
       self
         .show_status_message("The party cannot play that".to_string(), 5)
         .await;
@@ -2158,13 +2158,27 @@ impl Network {
       return;
     }
     // The canonical URI: a bare id would compare unequal to the current
-    // track's URI and restart it on every state.
-    let Some(track_uri) = ids::playable_id(&track_uri).map(|id| id.uri()) else {
+    // track's URI and restart it on every state. A song file comes as its tags.
+    let Some(track_uri) = crate::core::party_plan::read_uri(&track_uri) else {
       return;
     };
     app.note_host_state();
     app.party_park();
+    app.party_hear_note(party.note.as_deref());
     let unnamed = app.party_take_list(&party);
+    // A song file plays as this member's own copy, found the way a playlist's local rows are.
+    let track_uri = if crate::core::local_entry::is_local_uri(&track_uri) {
+      match app.party_file_of(&track_uri) {
+        Some(file) => file,
+        None => {
+          app.party_lacks(&track_uri);
+          return;
+        }
+      }
+    } else {
+      track_uri
+    };
+    app.party_has_song();
     if !unnamed.is_empty() {
       app.dispatch_without_spinner(IoEvent::GetPartyTracks(unnamed));
     }
@@ -2250,7 +2264,7 @@ impl Network {
       app.party_session(),
       Some(s) if s.role == sync::PartyRole::Host
         && s.control_mode == sync::ControlMode::SharedControl
-    ) && !app.party_yields_to_local_playback();
+    ) && app.party_host_takes_commands();
     log::debug!("[party] host got command {action:?}: accepted={relays}");
     if !relays {
       return;

@@ -52,6 +52,8 @@ pub(super) struct ListState {
   asked: HashSet<String>,
   /// Host: the guest whose list plays.
   provider: Option<Provider>,
+  /// Host: a song of a guest it skipped, and when.
+  pub(super) note: Option<(String, Instant)>,
   /// Host: what went out last.
   sent: Option<(String, bool, PartyInfo)>,
   looked_at: Option<Instant>,
@@ -83,7 +85,7 @@ impl App {
     let mut next: Vec<String> = self
       .native_queue
       .iter()
-      .filter_map(|track| track.uri.clone())
+      .filter_map(|track| self.party_entry_of_track(track))
       .collect();
     next.extend(
       by_hand
@@ -136,6 +138,7 @@ impl App {
         Some(clean_text(&name))
       })
       .filter(|name| !name.is_empty());
+    info.note = self.party_note();
     info.shuffle = snapshot.as_ref().map(|snapshot| snapshot.shuffle);
     info.repeat = snapshot.as_ref().map(|snapshot| {
       match snapshot.repeat {
@@ -345,7 +348,11 @@ impl App {
   pub(crate) fn party_list_to_load(&mut self, uri: &str) -> Vec<String> {
     let mut list = vec![uri.to_string()];
     let host = self.party_seek.list.host.as_ref();
-    if let Some(next) = host.and_then(|host| host.next.as_ref()) {
+    // A song file plays alone: the host's next state brings the song after it.
+    if let Some(next) = host
+      .and_then(|host| host.next.as_ref())
+      .filter(|_| party_plan::is_spotify(uri))
+    {
       list.extend(
         next
           .iter()
@@ -450,6 +457,13 @@ impl App {
     if !self.party_relays() {
       return self.refuse_host_controls_guest();
     }
+    // A song file goes as its tags, never as a path.
+    pick.uri = pick.uri.and_then(|uri| self.party_entry_of(&uri));
+    pick.list = pick
+      .list
+      .iter()
+      .map(|uri| self.party_entry_of(uri).unwrap_or_default())
+      .collect();
     if pick.name.is_none() {
       pick.name = pick
         .context

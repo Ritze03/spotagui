@@ -100,6 +100,9 @@ pub struct PartyInfo {
   pub shuffle: Option<bool>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub repeat: Option<String>,
+  /// Something everyone should read: a guest's song file the host does not have was skipped.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub note: Option<String>,
   // ---- from a guest that picked a song ----
   /// The list the song was picked from (the part around it), and the song's place in it.
   #[serde(skip_serializing_if = "Vec::is_empty")]
