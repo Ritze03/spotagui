@@ -19,6 +19,13 @@ The host sends `sync_state` every 2 s and after a guest's command; a guest sends
 | --- | --- | --- |
 | `v` | both | the sender knows this object (1) |
 | `title`, `dur` | host | title and length of the playing song |
+| `next`, `queued` | host | what plays after it (at most 20; tracks as bare ids, song files as their `spotify:local:` tags) and how many of those are queued by hand; absent while the host does not know it yet |
+| `from`, `by` | host | the name of the list that plays and the guest who started it (absent: the host) |
+| `shuffle`, `repeat` | host | the host's modes (`off`, `track`, `context`) |
+| `list`, `at` | guest | a pick's list (the part around the song, at most 100) and the song's place in it |
+| `context`, `name` | guest | an album, artist or show to play as what it is (never a playlist), and the list's name |
+
+The relay drops a message over 4096 characters without a word; `sync.rs:to_wire` cuts `next` and `list` (the songs farthest from the playing or picked one first) until it is under 3500. Everything in the object is bounded where it is read (`core/party_plan.rs:read_uri`, `read_list`; `clean_text` for names): a uri is one track, episode or `spotify:local:` entry of at most 300 characters, never a path.
 
 - A host that plays nothing a guest can follow sends the song `-` (`NO_SONG`). *Why:* guests know it is still there (their picks go to it, not to their own player) and the relay does not close the room. *Why not an empty string:* an older guest takes that for a track id.
 - Older versions: they ignore the object, and a state without it is followed as they always were.
@@ -33,6 +40,19 @@ The host sends `sync_state` every 2 s and after a guest's command; a guest sends
 - The start begins at the host's place, paused when the host is, with shuffle and repeat off (`App::party_start`, `party_start_for`; `seek_to` and `initially_paused` in the play command, `LoadRequestOptions` for librespot). UNVERIFIED whether Soloist honours both; when it does not, the drift correction seeks once.
 - The age of a state is its time on the network (smallest clock difference seen in the party taken out) plus the time it waited here for the engine (`received`, stamped by the socket task).
 
+## One list for everyone
+
+*Why (the user):* "that member should provide the 'next from'; it should be done in a way that it's synced properly in between all of the individual users."
+
+- A guest's pick carries its list (`App::party_guest_pick`, from `PlayUris`, `PlayUrisInContext`, `PlayContext`, `PlayTrackInContext`, `mixed_play` and `sorted_play`). The network side (`Network::party_send_pick`) reads a playlist the window does not hold whole (`playlists/{id}/items?uris_only=1`) and sends its songs, never its id; a `file:` uri never goes out. With the room's shuffle on, the 100 are the picked song plus a random draw of the whole list (`party_plan::pick_window`). An album, artist or show the window did not list goes as `context`.
+- The host plays the list from the song (`App::party_host_pick`) and remembers who provided it (`party_set_provider`) until it starts something outside it (`party_note_start`). Its state then says `next`, `from` and `by`; a change of song, list or modes goes out within 250 ms (`party_share_due`, from the tick), not with the next 2 s state.
+- `next` is what the host's own Queue tab lists: its own queue, Spotify's hand-queued songs, then the continuation (a mixed playlist's with its song files, a sorted list's own order, else the player's list; `App::party_upcoming`).
+- A guest's Queue tab and its shuffle and repeat buttons show the host's (`party_host_list`, `party_host_rows`; names it does not hold are read once with `GetPartyTracks`). The heading is "Next from <list>, by <member>" (`party_list_label`), "by the host" when the host started it; the host sees the same heading while a guest's list plays.
+- A guest's player gets the host's song plus the host's next songs up to the first it cannot play (`party_list_to_load`), so it moves on by itself and gaplessly. When the host's next song changes (a queue edit, a reorder), only that one song is put into Spotify's queue (`party_plan::Loaded::correct`, `SetUserQueue`); the playing song is never restarted to load a new list. The host's repeat-one is set on the guest's player too; shuffle is not (the guest plays the host's order).
+- A guest a few seconds behind the host at a song change rolls into the next song by itself when its player has it next and at most 4 s are left (`party_rolls_on`, at most 5 s). *Why:* starting it would cut the end of the song.
+- A blip remains in two cases: the host changes its next song in the last moment of a song (the push has not reached the guest's player yet), and a song the guest's player cannot play (a song file; slice 4) comes next.
+- A sorted list (`sorted_play.rs`) never runs on a guest that follows: `party_park` ends it and `sorted_tick` ends one that appears, so it cannot correct the host's order, and its handed next song never reaches the party's list or the guest's restored queue. A sorted list at the host is the room's list in its own order.
+
 ## A guest's own queue, shuffle and repeat
 
 Put aside while it follows (`party_park`) and given back on every way out (`party_unpark`, called by `set_party_session`): leaving, the host ending, a lost connection. What is saved to disk meanwhile is the guest's own queue and shuffle, so closing the app inside a party loses nothing. *Why:* an armed queue started its own songs at the host's song changes, and the guest's shuffle mixed the host's songs.
@@ -46,7 +66,7 @@ Put aside while it follows (`party_park`) and given back on every way out (`part
 
 ## A guest's pick
 
-- Everyone controls: the picked song is sent to the host, nothing starts locally. Host controls: refused with the status.
+- Everyone controls: the picked song is sent to the host with its list (see One list for everyone), nothing starts locally. Host controls: refused with the status. An older host plays the song alone, as before.
 - The same pick again within 2 s is the same start, and for 12 s after a pick the host's own queue does not answer a track change with a corrective start (`party_host_pick`, `party_pick_settles`). *Why:* a song must not begin again at the host because a late report looked like a wrong one.
 
 ## The player Spotify does not know (404)

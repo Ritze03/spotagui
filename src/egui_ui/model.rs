@@ -286,6 +286,10 @@ pub struct QueueView {
   /// with no mixed session, and in a view from before this field.
   #[serde(default)]
   pub locals: Vec<LocalNext>,
+  /// The heading over the continuation in a party: whose list plays for everyone
+  /// (`App::party_list_label`).
+  #[serde(default)]
+  pub party: Option<String>,
 }
 
 /// A local song listed in the continuation of the Queue tab.

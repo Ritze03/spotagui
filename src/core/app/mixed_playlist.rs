@@ -86,6 +86,26 @@ pub struct MixedPlay {
   pub target: Target,
 }
 
+/// The start as a party guest sends it to the host: the songs as the playlist holds them.
+fn party_pick_of(play: &MixedPlay) -> crate::infra::network::sync::PartyPick {
+  let (uri, at) = match &play.target {
+    Target::First => (None, None),
+    Target::Entry { uri, position, .. } => (Some(uri.clone()), *position),
+  };
+  crate::infra::network::sync::PartyPick {
+    uri,
+    at,
+    list: play
+      .order
+      .iter()
+      .flatten()
+      .map(|entry| entry.uri.clone())
+      .collect(),
+    context: Some(play.playlist.clone()),
+    name: None,
+  }
+}
+
 /// Which side plays now.
 #[derive(Debug, Clone, PartialEq)]
 enum Phase {
@@ -741,6 +761,9 @@ impl App {
   /// The window asks to play a playlist that holds local songs, from `play.target`.
   #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
   pub fn mixed_play(&mut self, play: MixedPlay) {
+    if self.party_session().is_some() && self.party_guest_pick(party_pick_of(&play)) {
+      return;
+    }
     self.mixed_play_inner(play, true);
   }
 

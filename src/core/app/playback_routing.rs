@@ -1008,7 +1008,7 @@ impl App {
   }
 
   /// The "Playing from" name of the context the snapshot plays; none for a queue slot.
-  fn playback_context_name(
+  pub(super) fn playback_context_name(
     &self,
     snapshot: Option<&crate::infra::media_metadata::PlaybackSnapshot>,
   ) -> Option<String> {

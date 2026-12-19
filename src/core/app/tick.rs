@@ -173,7 +173,10 @@ impl App {
     }
 
     // A host that seeked tells its guests once the seeking pauses, not at the next 2 s tick.
-    if *self.party_status() == PartyStatus::Hosting && self.party_seek_sync_due() {
+    // So does one whose song, list or modes changed.
+    if *self.party_status() == PartyStatus::Hosting
+      && (self.party_seek_sync_due() || self.party_share_due())
+    {
       self.last_party_sync_at = Instant::now();
       self.dispatch(IoEvent::SyncPlayback);
     }

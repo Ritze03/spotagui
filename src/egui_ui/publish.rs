@@ -16,9 +16,11 @@ use super::model::{
   StatusView,
 };
 use super::queue_locals;
+use crate::core::action::RepeatSetting;
 use crate::core::app::{App, DisplayDomain, DisplayRevisions, SettingItem, SettingValue};
 use crate::core::plugin_api::{
-  device_list, queue_snapshot, recently_played_snapshot, PlaylistInfo, TrackInfo,
+  device_list, queue_snapshot, recently_played_snapshot, PlayableInfo, PlaylistInfo,
+  QueueItemSnapshot, QueueSnapshot, TrackInfo,
 };
 use rspotify::model::RepeatState;
 use rspotify::prelude::Id as _;
@@ -1079,11 +1081,22 @@ fn playback_view(
     volume_percent: (*volume).min(100) as u8,
     device: device.clone(),
     liked: *liked,
-    shuffle: snapshot.as_ref().is_some_and(|snapshot| snapshot.shuffle),
-    repeat: match snapshot.as_ref().and_then(|snapshot| snapshot.repeat) {
-      Some(RepeatState::Context) => Repeat::Context,
-      Some(RepeatState::Track) => Repeat::Track,
-      _ => Repeat::Off,
+    // A party guest's buttons show the host's modes: its own are put aside.
+    shuffle: match app.party_host_list() {
+      Some(host) => host.shuffle,
+      None => snapshot.as_ref().is_some_and(|snapshot| snapshot.shuffle),
+    },
+    repeat: match app.party_host_list() {
+      Some(host) => match host.repeat {
+        Some(RepeatSetting::Context) => Repeat::Context,
+        Some(RepeatSetting::Track) => Repeat::Track,
+        _ => Repeat::Off,
+      },
+      None => match snapshot.as_ref().and_then(|snapshot| snapshot.repeat) {
+        Some(RepeatState::Context) => Repeat::Context,
+        Some(RepeatState::Track) => Repeat::Track,
+        _ => Repeat::Off,
+      },
     },
     engine: engine_of(
       app.soloist_is_target(),
@@ -1549,6 +1562,24 @@ fn history_view(app: &App) -> HistoryView {
 }
 
 fn queue_view(app: &App, scanned: &[TrackInfo]) -> QueueView {
+  // A party guest sees what plays next for everyone: the host's queue and list, not its own
+  // player's.
+  if let Some(host) = app.party_host_list() {
+    return QueueView {
+      spotify: QueueSnapshot {
+        currently_playing: None,
+        items: app
+          .party_host_rows()
+          .into_iter()
+          .map(|track| QueueItemSnapshot::from_playable(&PlayableInfo::Track(track)))
+          .collect(),
+      },
+      manual: host.queued,
+      loaded: host.next.is_some(),
+      party: app.party_list_label(),
+      ..QueueView::default()
+    };
+  }
   let mut spotify = queue_snapshot(app);
   let mut manual = app.queue_manual_count();
   let mut origin: Vec<usize> = (0..spotify.items.len()).collect();
@@ -1569,6 +1600,7 @@ fn queue_view(app: &App, scanned: &[TrackInfo]) -> QueueView {
       .pending_context_switch()
       .map(|switch| (switch.uri.clone(), switch.name.clone())),
     locals: Vec::new(),
+    party: app.party_list_label(),
   };
   // A mixed playlist's local songs at the place where they will play.
   if let Some(next) = app.mixed_upcoming(&queue_locals::context_uris(&view)) {

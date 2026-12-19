@@ -247,6 +247,10 @@ pub enum IoEvent {
   /// Send a playback command to the party host (guest only, Phase 2)
   #[allow(dead_code)]
   PartyPlaybackCommand(sync::PlaybackAction),
+  /// Send the song a guest picked, with the list it is in, to the party host.
+  PartyPick(Box<sync::PartyPick>),
+  /// Read the names of the host's upcoming songs (bare track ids) for a guest's Queue tab.
+  GetPartyTracks(Vec<String>),
   /// Search tracks to add to a new playlist
   SearchTracksForPlaylist(String),
   /// Create a new playlist: playlist name, track ids/URIs.
@@ -1241,8 +1245,10 @@ impl Network {
         self.sync_playback().await;
       }
       IoEvent::PartyPlaybackCommand(action) => {
-        self.party_playback_command(action).await;
+        self.party_playback_command(action, None).await;
       }
+      IoEvent::PartyPick(pick) => self.party_send_pick(*pick).await,
+      IoEvent::GetPartyTracks(ids) => self.get_party_tracks(ids).await,
       IoEvent::SearchTracksForPlaylist(query) => {
         self.search_tracks_for_playlist(query).await;
       }
@@ -1832,6 +1838,7 @@ impl Network {
       );
     }
 
+    self.app.lock().await.party_note_shared(&sync_state);
     if let Some(conn) = &mut self.party_connection {
       if let Err(e) = conn.send(&sync_state).await {
         log::error!("Failed to send sync state: {}", e);
@@ -1856,12 +1863,139 @@ impl Network {
     }
   }
 
-  async fn party_playback_command(&mut self, action: sync::PlaybackAction) {
+  /// Sends the song a guest picked with the part of its list around it. A playlist the app does
+  /// not hold whole is read here, so the host gets its songs and never its id.
+  async fn party_send_pick(&mut self, mut pick: sync::PartyPick) {
+    use crate::core::party_plan;
+    let kind = pick
+      .context
+      .as_deref()
+      .and_then(|uri| uri.split(':').nth(1))
+      .unwrap_or_default()
+      .to_string();
+    let id = pick
+      .context
+      .as_deref()
+      .and_then(|uri| uri.rsplit(':').next())
+      .unwrap_or_default()
+      .to_string();
+    let public = matches!(kind.as_str(), "album" | "artist" | "show");
+    let whole = pick.uri.is_none() && pick.at.is_none();
+    let from_context = public && pick.list.is_empty();
+    if pick.list.is_empty() && (kind == "playlist" || (public && pick.uri.is_none())) {
+      let (path, query) = match kind.as_str() {
+        "playlist" => (
+          format!("playlists/{id}/items"),
+          ("uris_only", "1".to_string()),
+        ),
+        "album" => (format!("albums/{id}/tracks"), ("limit", "50".to_string())),
+        "show" => (format!("shows/{id}/episodes"), ("limit", "1".to_string())),
+        _ => (
+          format!("artists/{id}/top-tracks"),
+          ("limit", "1".to_string()),
+        ),
+      };
+      match self
+        .spotify_api_request_json(reqwest::Method::GET, &path, &[query], None)
+        .await
+      {
+        Ok(answer) => pick.list = song_uris(&answer),
+        Err(e) => log::warn!("[party] the picked list could not be read: {e:#}"),
+      }
+    }
+    let shuffled = {
+      let app = self.app.lock().await;
+      app.party_host_list().is_some_and(|host| host.shuffle)
+    };
+    // The song's place among the songs that can be sent.
+    let mut at = None;
+    let mut list = Vec::new();
+    for (place, song) in pick.list.iter().enumerate() {
+      let Some(wire) = party_plan::wire_uri(song) else {
+        continue;
+      };
+      let picked = match &pick.uri {
+        Some(uri) => song == uri,
+        None => pick.at == Some(place),
+      };
+      if picked && (at.is_none() || pick.at == Some(place)) {
+        at = Some(list.len());
+      }
+      list.push(wire);
+    }
+    if pick.uri.is_none() && at.is_none() && !list.is_empty() {
+      at = Some(if shuffled {
+        rand::random::<u32>() as usize % list.len()
+      } else {
+        0
+      });
+    }
+    let uri = match at {
+      Some(at) => party_plan::read_uri(&list[at]),
+      None => pick.uri.as_deref().and_then(party_plan::read_uri),
+    };
+    let Some(uri) = uri.filter(|uri| party_plan::is_spotify(uri)) else {
+      self
+        .show_status_message("The party cannot play that".to_string(), 5)
+        .await;
+      return;
+    };
+    let mut info = sync::PartyInfo {
+      name: pick.name.as_deref().map(crate::core::app::clean_text),
+      ..sync::PartyInfo::default()
+    };
+    if from_context && (pick.uri.is_some() || whole) {
+      // An album, artist or show everyone can open: the host plays it as what it is.
+      info.context = pick.context;
+      info.at = (!whole).then_some(0);
+    } else if let Some(at) = at {
+      let (window, at) = party_plan::pick_window(&list, at, shuffled, |n| {
+        rand::random::<u32>() as usize % n.max(1)
+      });
+      info.list = window;
+      info.at = Some(at);
+    }
+    self
+      .party_playback_command(sync::PlaybackAction::PlayTrack { uri }, Some(info))
+      .await;
+  }
+
+  /// The names of songs the host will play, for a guest's Queue tab.
+  async fn get_party_tracks(&mut self, ids: Vec<String>) {
+    #[derive(serde::Deserialize)]
+    struct Tracks {
+      tracks: Vec<Option<rspotify::model::FullTrack>>,
+    }
+    let query = [("ids", ids.join(","))];
+    match self.spotify_get_typed::<Tracks>("tracks", &query).await {
+      Ok(answer) => {
+        let tracks = answer
+          .tracks
+          .iter()
+          .flatten()
+          .map(crate::core::plugin_api::TrackInfo::from)
+          .collect();
+        self.app.lock().await.party_learn_tracks(tracks);
+      }
+      Err(e) => log::warn!("[party] the host's next songs could not be read: {e:#}"),
+    }
+  }
+
+  async fn party_playback_command(
+    &mut self,
+    action: sync::PlaybackAction,
+    info: Option<sync::PartyInfo>,
+  ) {
     log::debug!("[party] guest sends command {action:?}");
     let msg = sync::SyncMessage::PlaybackCommand {
       action,
       from: None,
-      party: None,
+      party: info.map(|info| {
+        Box::new(sync::PartyInfo {
+          v: crate::core::app::PARTY_VERSION,
+          ..info
+        })
+      }),
     };
     if let Some(conn) = &mut self.party_connection {
       if let Err(e) = conn.send(&msg).await {
@@ -1956,8 +2090,14 @@ impl Network {
         // Only the newest host state in a drain counts: each earlier one
         // would start the track again before the pump ran the first start.
         state @ sync::SyncMessage::SyncState { .. } => latest_state = Some(state),
-        sync::SyncMessage::PlaybackCommand { action, .. } => {
-          self.handle_incoming_playback_command(action).await;
+        sync::SyncMessage::PlaybackCommand {
+          action,
+          from,
+          party,
+        } => {
+          self
+            .handle_incoming_playback_command(action, from, party.map(|p| *p).unwrap_or_default())
+            .await;
         }
         sync::SyncMessage::RoomClosed => {
           self.party_connection = None;
@@ -2024,6 +2164,10 @@ impl Network {
     };
     app.note_host_state();
     app.party_park();
+    let unnamed = app.party_take_list(&party);
+    if !unnamed.is_empty() {
+      app.dispatch_without_spinner(IoEvent::GetPartyTracks(unnamed));
+    }
 
     // Latency compensation: estimate how much time passed since the host sent this state
     // The smallest difference seen in this party is the clock skew, so a guest whose clock is
@@ -2048,6 +2192,10 @@ impl Network {
     };
 
     let guest = app.party_now();
+    if app.party_rolls_on(&host, &guest) {
+      log::debug!("[party] guest rolls into {track_uri} by itself");
+      return;
+    }
     let follow = app.party_follow_track(&host, &guest);
     log::debug!(
       "[party] guest sync: host={track_uri} at {} playing={is_playing}, here={:?} at {} playing={}, {follow:?}",
@@ -2061,7 +2209,11 @@ impl Network {
     }
     if follow.start {
       app.party_forget_seeks();
-      app.party_start(vec![track_uri], host.position_ms, is_playing);
+      let list = app.party_list_to_load(&track_uri);
+      app.party_start(list, host.position_ms, is_playing);
+    }
+    if follow.on_track {
+      app.party_keep_next(&track_uri);
     }
 
     // Play/pause sync
@@ -2086,7 +2238,12 @@ impl Network {
     }
   }
 
-  async fn handle_incoming_playback_command(&mut self, action: sync::PlaybackAction) {
+  async fn handle_incoming_playback_command(
+    &mut self,
+    action: sync::PlaybackAction,
+    from: Option<String>,
+    party: sync::PartyInfo,
+  ) {
     let mut app = self.app.lock().await;
     // The relay enforces the mode too, but a host must not trust that.
     let relays = matches!(
@@ -2114,15 +2271,29 @@ impl Network {
         }
       }
       sync::PlaybackAction::PlayTrack { uri } => {
-        if let Some(uri) = ids::playable_id(&uri).map(|id| id.uri()) {
-          app.party_host_pick(uri);
-        }
+        app.party_host_pick(&uri, &party, from);
       }
     }
 
     // Queued behind the command on the serial pump; the 2 s tick repeats it.
     app.dispatch(IoEvent::SyncPlayback);
   }
+}
+
+/// The songs of a list answer: `uris` (a playlist read by uri), else the uri of each item.
+fn song_uris(answer: &serde_json::Value) -> Vec<String> {
+  if let Some(uris) = answer["uris"].as_array() {
+    return uris
+      .iter()
+      .filter_map(|uri| uri.as_str().map(str::to_owned))
+      .collect();
+  }
+  ["items", "tracks"]
+    .iter()
+    .filter_map(|key| answer[*key].as_array())
+    .flatten()
+    .filter_map(|item| item["uri"].as_str().map(str::to_owned))
+    .collect()
 }
 
 /// Keep diagnostics and the CLI byte-identical while giving the UI a localized context.

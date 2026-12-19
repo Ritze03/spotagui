@@ -441,13 +441,16 @@ fn heading(ui: &mut Ui, palette: &Palette, text: &str, separator: bool) {
       egui::Stroke::new(1.0, palette.text_3.gamma_multiply(0.4)),
     );
   }
-  ui.painter().text(
-    egui::pos2(rect.left() + 4.0, rect.bottom() - 6.0),
-    egui::Align2::LEFT_BOTTOM,
-    text,
+  // A party's heading carries a list's name and a person's: cut at the column's edge.
+  let mut job = egui::text::LayoutJob::simple_singleline(
+    text.to_owned(),
     style::semibold(11.5),
     palette.text_3,
   );
+  job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 8.0);
+  let galley = ui.painter().layout_job(job);
+  let at = egui::pos2(rect.left() + 4.0, rect.bottom() - 6.0 - galley.size().y);
+  ui.painter().galley(at, galley, palette.text_3);
 }
 
 /// "Then: NAME" where "Next from ..." would be, with a Cancel at the right: the pending context
@@ -598,10 +601,11 @@ pub fn queue(
             out.extend(switch_heading(ui, palette, name, queue.context_start() > 0));
             return;
           }
-          let text = match (view.smart_dj.queue_label(), &context) {
-            (Some(label), _) => label,
-            (None, Some(name)) => format!("Next from {name}"),
-            (None, None) => "Next up".to_owned(),
+          let text = match (&queue.party, view.smart_dj.queue_label(), &context) {
+            (Some(party), _, _) => party.clone(),
+            (None, Some(label), _) => label,
+            (None, None, Some(name)) => format!("Next from {name}"),
+            (None, None, None) => "Next up".to_owned(),
           };
           return heading(ui, palette, &text, queue.context_start() > 0);
         }

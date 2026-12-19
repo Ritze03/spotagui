@@ -249,6 +249,7 @@ pub fn queue() -> QueueView {
     origin: Vec::new(),
     switch: None,
     locals: Vec::new(),
+    party: None,
   }
 }
 

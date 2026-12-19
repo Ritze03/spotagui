@@ -111,6 +111,11 @@ and never saved over (`party_park`). What newer versions send beyond the old fie
 comes from other people: bound it. The whole design with its reasons:
 `superdoc/features/pages/party-sync.md`. The room is tested over a loopback relay in
 `party_tests.rs`; never connect a test to the real one. Debug logs are prefixed `[party]`.
+A guest's pick goes out as `IoEvent::PartyPick` (`party_send_pick` reads a playlist's songs so its
+id never leaves), and `GetPartyTracks` reads the names of the host's next songs; both run on the
+pump behind the auth gate (a party needs Spotify), on no lane and are no transport. The host's list
+(`next`, `from`, `by`) is built by `core/app/party_list.rs`; the pure rules (what goes on the wire,
+the 100-song window, a guest's one-song queue correction) are `core/party_plan.rs`.
 
 Seeking (`core/app/party.rs`, `core/app/seek.rs`): a guest's drift (> 3 s) is corrected by
 `follow_seek` through `App::party_seek_player`, which records the seek like a user's (progress,

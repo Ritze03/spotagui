@@ -7,6 +7,7 @@
 
 use crate::core::app::{ActiveBlock, App, RouteId};
 use crate::core::plugin_api;
+use crate::infra::network::sync::PartyPick;
 use crate::infra::network::IoEvent;
 
 use super::{Action, ActionOutcome, NavTarget, RepeatSetting};
@@ -64,8 +65,12 @@ impl App {
         self.dispatch_spotify_fallback(IoEvent::Repeat(state));
       }
       Action::PlayUris { uris, offset } => {
-        let pick = uris.get(offset.unwrap_or(0)).cloned();
-        if !self.party_guest_pick(pick) {
+        if !self.party_guest_pick(PartyPick {
+          uri: uris.get(offset.unwrap_or(0)).cloned(),
+          list: uris.clone(),
+          at: offset,
+          ..PartyPick::default()
+        }) {
           self.start_playback_uris(uris, offset);
         }
       }
@@ -75,14 +80,31 @@ impl App {
         offset,
         sort,
       } => {
-        let pick = uris.get(offset.unwrap_or(0)).cloned();
-        if !self.party_guest_pick(pick) {
+        if !self.party_guest_pick(PartyPick {
+          uri: uris.get(offset.unwrap_or(0)).cloned(),
+          list: uris.clone(),
+          at: offset,
+          context: Some(context.clone()),
+          name: None,
+        }) {
           self.start_playback_uris_in_context(context, uris, offset, sort);
         }
       }
-      Action::PlayContext { uri, offset } => self.start_playback_context(uri, offset),
+      Action::PlayContext { uri, offset } => {
+        if !self.party_guest_pick(PartyPick {
+          at: offset,
+          context: Some(uri.clone()),
+          ..PartyPick::default()
+        }) {
+          self.start_playback_context(uri, offset);
+        }
+      }
       Action::PlayTrackInContext { context, track } => {
-        if !self.party_guest_pick(Some(track.clone())) {
+        if !self.party_guest_pick(PartyPick {
+          uri: Some(track.clone()),
+          context: Some(context.clone()),
+          ..PartyPick::default()
+        }) {
           self.start_playback_track_in_context(context, track);
         }
       }

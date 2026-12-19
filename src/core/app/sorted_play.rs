@@ -246,7 +246,20 @@ impl App {
     let Some(target) = tracks.get(start.offset).or(tracks.first()) else {
       return;
     };
-    let pick = target.uri.clone();
+    // The host gets the list in this order, never the playlist's id.
+    let pick = crate::infra::network::sync::PartyPick {
+      uri: target.uri.clone(),
+      list: tracks
+        .iter()
+        .filter_map(|track| track.uri.clone())
+        .collect(),
+      at: Some(start.offset.min(tracks.len() - 1)),
+      context: None,
+      name: start
+        .context
+        .as_deref()
+        .and_then(|uri| self.party_context_name(uri)),
+    };
     if self.party_guest_pick(pick) {
       return;
     }
@@ -418,7 +431,7 @@ impl App {
     self.sorted_note_preview();
   }
 
-  fn sorted_end(&mut self, why: &str) {
+  pub(super) fn sorted_end(&mut self, why: &str) {
     if let Some(session) = self.sorted.session.take() {
       log::info!("[sorted] the session ends: {why}");
       if session.controlled {
@@ -447,6 +460,11 @@ impl App {
   /// Runs on every tick: watches the song that plays and keeps the order.
   pub fn sorted_tick(&mut self) {
     if self.sorted.session.is_none() {
+      return;
+    }
+    // A party guest's player plays the host's list: an order of its own must not correct it.
+    if self.party_parked_queue().is_some() {
+      self.sorted_end("a party guest follows its host");
       return;
     }
     let obs = self.sorted_observe();

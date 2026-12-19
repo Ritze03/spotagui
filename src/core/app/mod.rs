@@ -129,9 +129,10 @@ mod native_backend;
 mod native_recovery;
 mod native_shuffle;
 mod party;
+mod party_list;
 mod persistence;
 mod playback_routing;
-pub(crate) use party::{clean_text, PartyNow, PartyStartAt};
+pub(crate) use party::{clean_text, PartyNow, PartyStartAt, PARTY_VERSION};
 pub(crate) use playback_routing::PlaybackOwner;
 #[cfg(test)]
 pub(crate) use playback_routing::NOTHING_PLAYING_STATUS;

@@ -3,10 +3,9 @@
 //! and their Spotify players are replaced by [`Player`], which does what the engine's events ask.
 //! Nothing here reaches a real relay or Spotify.
 
-use super::sync::{PartyInfo, PlaybackAction};
 use super::*;
 use crate::core::action::Action;
-use crate::core::app::{QueueState, SPOTIFY_NOT_CONNECTED_STATUS};
+use crate::core::app::QueueState;
 use crate::core::plugin_api::{PlayableInfo, TrackInfo};
 use crate::core::user_config::UserConfig;
 use futures::{SinkExt, StreamExt};
@@ -119,6 +118,7 @@ impl Room {
   }
 }
 
+#[allow(dead_code)]
 struct Relay {
   url: String,
   room: Arc<std::sync::Mutex<Room>>,
@@ -152,6 +152,7 @@ impl Relay {
   }
 
   /// The socket of the member `name` dies without a goodbye.
+  #[allow(dead_code)]
   fn cut(&self, name: &str) {
     let id = self
       .room()
@@ -263,6 +264,7 @@ struct Player {
   shuffle: bool,
   /// Songs this account's player reports under another uri.
   relinked: HashMap<String, String>,
+  repeats_one: bool,
   /// Starts that really happened: the song and the place.
   starts: Vec<(String, u64)>,
 }
@@ -278,6 +280,9 @@ impl Player {
 
   fn next(&mut self) {
     self.position_ms = 0;
+    if self.repeats_one {
+      return;
+    }
     self.queued_now = None;
     if !self.queue.is_empty() {
       self.queued_now = Some(self.queue.remove(0));
@@ -303,6 +308,8 @@ struct Member {
   player: Player,
   /// What the driver last saw playing.
   seen: Option<String>,
+  /// The songs of this member's playlists by uri: what reading one answers.
+  playlists: HashMap<String, Vec<String>>,
 }
 
 impl Member {
@@ -321,6 +328,7 @@ impl Member {
       rx,
       player: Player::default(),
       seen: None,
+      playlists: HashMap::new(),
     }
   }
 
@@ -363,6 +371,11 @@ impl Member {
     }
     context.is_playing = self.player.playing;
     context.shuffle_state = self.player.shuffle;
+    context.repeat_state = if self.player.repeats_one {
+      rspotify::model::RepeatState::Track
+    } else {
+      rspotify::model::RepeatState::Off
+    };
     app.current_playback_context = Some(context);
     app.song_progress_ms = self.player.position_ms.into();
     let named = |uri: &String| PlayableInfo::Track(track_info(uri));
@@ -377,6 +390,32 @@ impl Member {
       self.seen = Some(uri);
     }
     app.flush_user_queue();
+    if *app.party_status() == sync::PartyStatus::Hosting && app.party_share_due() {
+      app.dispatch(IoEvent::SyncPlayback);
+    }
+  }
+
+  /// What this member's Queue tab lists after the playing song.
+  async fn next(&self) -> Vec<String> {
+    let app = self.app.lock().await;
+    if app.party_host_list().is_some() {
+      return app
+        .party_host_rows()
+        .into_iter()
+        .filter_map(|t| t.uri)
+        .collect();
+    }
+    let sync::SyncMessage::SyncState {
+      party: Some(party), ..
+    } = app.party_host_state()
+    else {
+      return Vec::new();
+    };
+    crate::core::party_plan::read_list(&party.next.unwrap_or_default(), 20)
+  }
+
+  async fn heading(&self) -> Option<String> {
+    self.app.lock().await.party_list_label()
   }
 
   /// Runs what the app asked for and what the relay brought; `true` when there was anything.
@@ -406,6 +445,29 @@ impl Member {
           self.player.position_ms = 0;
         }
         IoEvent::Shuffle(on) => self.player.shuffle = on,
+        IoEvent::AddItemToQueue(uri) => self.player.queue.push(uri),
+        IoEvent::Repeat(state) => {
+          self.player.repeats_one = state == rspotify::model::RepeatState::Track;
+        }
+        IoEvent::GetPartyTracks(ids) => {
+          let named = ids
+            .iter()
+            .map(|id| track_info(&format!("spotify:track:{id}")));
+          self.app.lock().await.party_learn_tracks(named.collect());
+        }
+        IoEvent::PartyPick(mut pick) => {
+          if pick.list.is_empty() {
+            let read = pick
+              .context
+              .as_ref()
+              .and_then(|uri| self.playlists.get(uri));
+            pick.list = read.cloned().unwrap_or_default();
+          }
+          self
+            .network
+            .handle_network_event(IoEvent::PartyPick(pick))
+            .await;
+        }
         IoEvent::SetUserQueue(uris) => self.player.queue = uris,
         event @ (IoEvent::SyncPlayback
         | IoEvent::PartyPlaybackCommand(..)
@@ -626,4 +688,302 @@ async fn the_relay_closing_the_room_ends_the_party_for_every_guest() {
     assert!(guest.app.lock().await.party_session().is_none());
     assert!(guest.network.party_incoming_rx.is_none());
   }
+}
+
+// ---- one list for everyone ----
+
+/// Everyone plays on for `ms` in steps of the host's 2 s tick.
+async fn all_play_on(members: &mut [&mut Member], ms: u64) {
+  for _ in 0..ms / 2_000 {
+    for member in members.iter_mut() {
+      member.play_on(2_000);
+    }
+    round(members).await;
+  }
+}
+
+async fn assert_one_list(members: &[&mut Member], heading_names: &str) {
+  let host = members[0].next().await;
+  for (at, member) in members.iter().enumerate() {
+    assert_eq!(member.next().await, host);
+    assert_eq!(member.player.upcoming().first(), host.first());
+    // A host's own list is its plain "Next from ..." at the host.
+    if at == 0 && heading_names.contains("the host") {
+      continue;
+    }
+    let heading = member.heading().await.unwrap_or_default();
+    assert!(heading.contains(heading_names), "{heading}");
+  }
+}
+
+#[tokio::test]
+async fn the_member_who_starts_a_playlist_provides_what_plays_next_for_everyone() {
+  let (relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::SharedControl).await;
+  let playlist = "spotify:playlist:5555555555555555555555";
+  ana.playlists.insert(playlist.into(), songs(1..300));
+  ana
+    .app
+    .lock()
+    .await
+    .set_spotify_context_name_for_test(playlist, "Road trip");
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  host_plays(members, songs(700..720), 0).await;
+  members[1]
+    .apply(Action::PlayTrackInContext {
+      context: playlist.into(),
+      track: song(150),
+    })
+    .await;
+  settle(members).await;
+  tokio::time::sleep(Duration::from_millis(260)).await;
+  round(members).await;
+
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(150)));
+  }
+  assert_eq!(members[0].next().await, songs(151..171));
+  assert_one_list(members, "Next from Road trip, by Ana").await;
+
+  // The songs roll on from one to the next, on every player, without a start.
+  let starts: Vec<usize> = members.iter().map(|m| m.player.starts.len()).collect();
+  all_play_on(members, 2 * SONG_MS + 10_000).await;
+  for (member, starts) in members.iter().zip(starts) {
+    assert_eq!(member.song(), Some(song(152)));
+    assert_eq!(member.player.starts.len(), starts);
+  }
+  assert_one_list(members, "Next from Road trip, by Ana").await;
+  // Where Ana has it from stays with her: no playlist id went out.
+  assert!(!relay.room().wire.iter().any(|m| m.contains("playlist")));
+  assert_eq!(relay.room().dropped, 0);
+
+  // The host starts something of its own: it provides the list again.
+  host_plays(members, songs(700..720), 3).await;
+  tokio::time::sleep(Duration::from_millis(260)).await;
+  round(members).await;
+  assert_eq!(members[0].next().await, songs(704..720));
+  assert_eq!(members[0].heading().await, None);
+  assert_eq!(
+    members[2].heading().await.as_deref(),
+    Some("Next up, by the host")
+  );
+}
+
+#[tokio::test]
+async fn a_change_of_the_hosts_queue_reaches_everyones_next_song_without_a_restart() {
+  let (_relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::HostOnly).await;
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  host_plays(members, songs(1..5), 0).await;
+  all_play_on(members, 20_000).await;
+  let starts = members[1].player.starts.len();
+  members[0]
+    .apply(Action::QueueTrack(track_info(&song(50))))
+    .await;
+  settle(members).await;
+  tokio::time::sleep(Duration::from_millis(260)).await;
+  settle(members).await;
+  assert_eq!(members[0].next().await[..2], [song(50), song(2)]);
+  assert_one_list(members, "by the host").await;
+  assert!(members[1].player.position_ms >= 20_000, "the song plays on");
+
+  all_play_on(members, SONG_MS).await;
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(50)));
+  }
+  all_play_on(members, SONG_MS).await;
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(2)));
+  }
+  assert_eq!(members[1].player.starts.len(), starts);
+}
+
+#[tokio::test]
+async fn a_guest_some_seconds_behind_rolls_into_the_next_song_and_is_not_cut_off() {
+  let (_relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::HostOnly).await;
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  host_plays(members, songs(1..5), 0).await;
+  members[0].play_on(SONG_MS - 500);
+  members[1].play_on(SONG_MS - 2_500);
+  members[2].play_on(SONG_MS + 800);
+  round(members).await;
+  // Ben's player ran on first and is left alone; then the host's does.
+  assert_eq!(members[2].song(), Some(song(2)));
+  members[0].play_on(1_000);
+  round(members).await;
+  assert_eq!(members[1].song(), Some(song(1)));
+  members[1].play_on(3_000);
+  round(members).await;
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(2)));
+  }
+  assert_eq!(members[1].player.starts.len(), 1);
+  assert_eq!(members[2].player.starts.len(), 1);
+}
+
+#[tokio::test]
+async fn the_hosts_repeat_one_and_shuffle_are_everyones() {
+  let (_relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::HostOnly).await;
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  host_plays(members, songs(1..5), 0).await;
+  members[0].player.repeats_one = true;
+  members[0].player.shuffle = true;
+  round(members).await;
+  all_play_on(members, SONG_MS + 10_000).await;
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(1)));
+  }
+  assert_eq!(members[1].player.starts.len(), 1);
+  assert!(
+    members[1]
+      .app
+      .lock()
+      .await
+      .party_host_list()
+      .unwrap()
+      .shuffle
+  );
+  // The guest's own player keeps the host's order: it does not shuffle by itself.
+  assert!(!members[1].player.shuffle);
+  members[0].player.repeats_one = false;
+  round(members).await;
+  all_play_on(members, SONG_MS).await;
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(2)));
+  }
+}
+
+#[tokio::test]
+async fn a_bare_pick_of_an_older_guest_plays_as_before() {
+  let (relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::SharedControl).await;
+  let from = *relay
+    .room()
+    .members
+    .iter()
+    .find(|(_, (name, _))| name == "Ana")
+    .unwrap()
+    .0;
+  let old = serde_json::json!({
+    "type": "playback_command", "action": {"play_track": {"uri": song(9)}}, "from": null,
+  });
+  relay.room().handle(from, &old.to_string());
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  settle(members).await;
+  round(members).await;
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(9)));
+  }
+}
+
+#[tokio::test]
+async fn hostile_lists_and_names_do_no_harm() {
+  let (relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::SharedControl).await;
+  let from = relay.room().host.unwrap();
+  let id = |n: u32| song(n)[14..].to_string();
+  let mut next: Vec<String> = (2..60).map(id).collect();
+  next[0] = "file:///etc/passwd".into();
+  next[1] = "\u{1b}[31m".into();
+  let state = serde_json::json!({
+    "type": "sync_state", "track_uri": song(1), "position_ms": 0, "is_playing": true,
+    "timestamp": sync::now_ms(),
+    "party": {"v": 1, "next": next, "queued": 9_999_999, "from": "a\u{0}b".repeat(100), "by": "\n",
+      "repeat": "explode", "dur": 1},
+  });
+  relay.room().handle(from, &state.to_string());
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  settle(members).await;
+  let app = members[1].app.lock().await;
+  let shared = app.party_host_list().unwrap();
+  assert_eq!(shared.next.as_ref().unwrap().len(), 18);
+  assert!(shared.queued <= 18);
+  assert_eq!(shared.from.as_ref().unwrap().chars().count(), 100);
+  assert_eq!(shared.by, None);
+  drop(app);
+
+  // A guest's: no path, no private context, no place outside the list.
+  for party in [
+    serde_json::json!({"v": 1, "list": ["file:///etc/passwd", song(5)], "at": 77}),
+    serde_json::json!({"v": 1, "context": "spotify:playlist:5555555555555555555555"}),
+    serde_json::json!({"v": 1, "context": "../../x", "at": 0}),
+  ] {
+    let from = *relay
+      .room()
+      .members
+      .iter()
+      .find(|(_, (name, _))| name == "Ana")
+      .unwrap()
+      .0;
+    members[0].app.lock().await.party_forget_pick_for_test();
+    let command = serde_json::json!({
+      "type": "playback_command", "action": {"play_track": {"uri": song(5)}}, "party": party,
+    });
+    relay.room().handle(from, &command.to_string());
+    settle(members).await;
+    assert_eq!(members[0].player.list, [song(5)]);
+  }
+}
+
+/// A list the window keeps in its shown order, under "spotagui controls playback".
+async fn sorted_start(member: &mut Member, list: Vec<String>, at: usize) {
+  member
+    .app
+    .lock()
+    .await
+    .sorted_play(crate::core::app::SortedStart {
+      context: Some("spotify:playlist:5555555555555555555555".into()),
+      tracks: list.iter().map(|uri| track_info(uri)).collect(),
+      offset: at,
+      sort: Some("title".into()),
+      controlled: true,
+    });
+}
+
+#[tokio::test]
+async fn a_sorted_list_of_the_host_is_the_rooms_and_a_guests_own_never_leaks_into_the_party() {
+  let relay = Relay::start().await;
+  let mut host = Member::host(&relay, sync::ControlMode::HostOnly).await;
+  // Ana plays a sorted list of her own under control when she joins.
+  let mut ana = Member::new(&relay);
+  ana.app.lock().await.native_queue = vec![track_info(&song(80))];
+  sorted_start(&mut ana, vec![song(33), song(31), song(32)], 0).await;
+  settle(&mut [&mut host, &mut ana]).await;
+  assert_eq!(ana.song(), Some(song(33)));
+  ana.network.join_party("ABC123".into(), "Ana".into()).await;
+
+  // The host's sorted list: its order is what everyone has next, and the song handed to the
+  // host's player is no queued row.
+  sorted_start(&mut host, vec![song(3), song(1), song(2), song(4)], 0).await;
+  let members = &mut [&mut host, &mut ana];
+  settle(members).await;
+  tokio::time::sleep(Duration::from_millis(260)).await;
+  round(members).await;
+  assert_eq!(members[0].next().await, [song(1), song(2), song(4)]);
+  assert_one_list(members, "by the host").await;
+  {
+    let app = members[1].app.lock().await;
+    assert_eq!(app.party_host_list().unwrap().queued, 0);
+    // Ana's own list stopped keeping its order: the host's plays here.
+    assert_eq!(app.sorted_order(), None);
+    assert!(app.delegated_queue_uris().is_empty());
+  }
+  all_play_on(members, SONG_MS + 6_000).await;
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(1)));
+  }
+  assert_eq!(members[1].player.starts.len(), 2, "her own and the host's");
+  assert!(!relay
+    .room()
+    .wire
+    .iter()
+    .any(|m| m.contains(&song(33)[14..])));
+
+  // Leaving: her own queue is back, nothing of the party's or of her old list in it.
+  members[1].app.lock().await.dispatch(IoEvent::LeaveParty);
+  settle(members).await;
+  let app = members[1].app.lock().await;
+  let own: Vec<_> = app
+    .native_queue
+    .iter()
+    .filter_map(|t| t.uri.clone())
+    .collect();
+  assert_eq!(own, [song(80)]);
+  assert_eq!(app.sorted_order(), None);
 }

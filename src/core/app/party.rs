@@ -27,6 +27,9 @@ impl App {
     self.party_session = session;
     self.party_seek = PartyFollowState::default();
     self.display_revisions.bump(DisplayDomain::Party);
+    // The Queue tab and the mode buttons were the host's.
+    self.display_revisions.bump(DisplayDomain::Queue);
+    self.display_revisions.bump(DisplayDomain::Playback);
   }
 
   /// The live session for an in-place update; bumps the party revision when one exists.
@@ -141,16 +144,21 @@ impl App {
       .then(|| self.party_now())
       .filter(|now| now.uri.is_some())
       .unwrap_or_default();
+    let mut info = PartyInfo {
+      v: PARTY_VERSION,
+      title: now.title.map(|title| clean_text(&title)),
+      dur: now.duration_ms,
+      ..PartyInfo::default()
+    };
+    if let Some(uri) = &now.uri {
+      self.party_share(&mut info, uri);
+    }
     SyncMessage::SyncState {
       track_uri: now.uri.unwrap_or_else(|| NO_SONG.to_string()),
       position_ms: now.position_ms,
       is_playing: now.is_playing,
       timestamp: now_ms(),
-      party: Some(Box::new(PartyInfo {
-        v: PARTY_VERSION,
-        title: now.title.map(|title| clean_text(&title)),
-        dur: now.duration_ms,
-      })),
+      party: Some(Box::new(info)),
       received: None,
     }
   }
@@ -184,6 +192,8 @@ impl App {
     );
     self.party_seek.parked = Some(parked);
     self.cancel_context_switch();
+    // A list of its own that the window keeps in order would correct the host's.
+    self.sorted_end("a party guest follows its host");
     if !self.queue_pushed.is_empty() {
       self.queue_pushed.clear();
       if self.queue_delegating() {
@@ -210,6 +220,12 @@ impl App {
       "[party] guest gets its own queue back ({} songs)",
       parked.queue.len()
     );
+    let (pushed, repeats_one) = self.party_leftovers();
+    // What the party left in Spotify's queue is taken out by the push below.
+    self.queue_pushed.extend(pushed);
+    if repeats_one && parked.repeat == RepeatState::Off {
+      self.dispatch(IoEvent::Repeat(RepeatState::Off));
+    }
     let added = std::mem::replace(&mut self.native_queue, parked.queue);
     self.native_queue.extend(added);
     self.decoded_shuffle = parked.decoded_shuffle;
@@ -268,18 +284,69 @@ impl App {
     })
   }
 
-  /// A guest picked `uri`: the host starts it. The same pick again while it starts (a double
-  /// click, two guests on one song) is the same start and not a second one at 0.
-  pub(crate) fn party_host_pick(&mut self, uri: String) {
+  /// A guest picked `uri`: the host starts it, inside the list the guest picked it from when the
+  /// pick carries one, so what plays next is the guest's list for everyone. The same pick again
+  /// while it starts (a double click, two guests on one song) is the same start and not a second
+  /// one at 0.
+  pub(crate) fn party_host_pick(
+    &mut self,
+    uri: &str,
+    info: &crate::infra::network::sync::PartyInfo,
+    by: Option<String>,
+  ) {
+    use crate::core::party_plan::{is_spotify, read_uri, LIST_MAX};
+    let Some(uri) = read_uri(uri) else {
+      return;
+    };
     if let Some((last, at)) = &self.party_seek.picked {
       if *last == uri && at.elapsed() < SAME_PICK {
         log::info!("[party] host ignores a repeated pick of {uri}");
         return;
       }
     }
-    log::info!("[party] host starts a guest's pick {uri}");
+    if !is_spotify(&uri) {
+      return;
+    }
+    log::info!(
+      "[party] host starts a guest's pick {uri}, list of {}, context={}",
+      info.list.len(),
+      info.context.is_some()
+    );
     self.party_seek.picked = Some((uri.clone(), Instant::now()));
-    self.start_playback_uris(vec![uri], None);
+    let public_context = info.context.clone().filter(|context| {
+      ["album", "artist", "show"].iter().any(|kind| {
+        context
+          .strip_prefix(&format!("spotify:{kind}:"))
+          .is_some_and(|id| id.len() == 22 && id.chars().all(|c| c.is_ascii_alphanumeric()))
+      })
+    });
+    if let Some(context) = public_context {
+      if info.at.is_some() {
+        self.start_playback_track_in_context(context.clone(), uri);
+      } else {
+        self.start_playback_context(context.clone(), None);
+      }
+      self.party_set_provider(info.name.clone(), by, &[], Some(context));
+      return;
+    }
+    let mut at = None;
+    let mut list = Vec::new();
+    for (place, song) in info.list.iter().take(LIST_MAX).enumerate() {
+      let Some(song) = read_uri(song).filter(|song| is_spotify(song)) else {
+        continue;
+      };
+      if song == uri && (at.is_none() || info.at == Some(place)) {
+        at = Some(list.len());
+      }
+      list.push(song);
+    }
+    let Some(at) = at else {
+      self.start_playback_uris(vec![uri.clone()], None);
+      self.party_set_provider(info.name.clone(), by, &[uri], None);
+      return;
+    };
+    self.start_playback_uris(list.clone(), Some(at));
+    self.party_set_provider(info.name.clone(), by, &list, None);
   }
 
   /// Whether a guest's pick is still starting here: until it settled, a track change is the
@@ -334,7 +401,16 @@ impl App {
   /// A shared-control guest sends its transport to the host instead of playing it,
   /// while the host publishes playback the party follows.
   pub(crate) fn relay_party_transport(&mut self, action: PlaybackAction) -> bool {
-    let relays = self.party_session().is_some_and(|session| {
+    let relays = self.party_relays();
+    if relays {
+      self.dispatch(IoEvent::PartyPlaybackCommand(action));
+    }
+    relays
+  }
+
+  /// Whether what this member does goes to the host instead of its own player.
+  pub(crate) fn party_relays(&self) -> bool {
+    self.party_session().is_some_and(|session| {
       session.role == PartyRole::Guest
         && session.control_mode == ControlMode::SharedControl
         // A host of this version says when it plays nothing and the relay says when it leaves, so
@@ -343,34 +419,7 @@ impl App {
           || session
             .host_state_at
             .is_some_and(|at| at.elapsed() < HOST_STATE_FRESH))
-    }) && self.party_follows_host();
-    if relays {
-      self.dispatch(IoEvent::PartyPlaybackCommand(action));
-    }
-    relays
-  }
-
-  /// A shared-control guest sends the track it picked to the host instead of playing it, under
-  /// the same conditions as [`Self::relay_party_transport`]. Why: the host's next sync state
-  /// would overwrite a local start within 2 s, and the host is the one that must play it.
-  pub(crate) fn relay_party_play_track(&mut self, uri: String) -> bool {
-    let relayed = self.relay_party_transport(PlaybackAction::PlayTrack { uri: uri.clone() });
-    log::debug!("[party] guest pick {uri}: relayed to host = {relayed}");
-    relayed
-  }
-
-  /// A guest's pick of a track in a party: `true` when it was taken over (sent to the host in
-  /// shared control, or refused with a status in host-controls), `false` to play it locally
-  /// (no party, hosting, or the party yields to local playback). `uri` is `None` for a pick
-  /// with no track (a whole context), which always stays local.
-  pub(crate) fn party_guest_pick(&mut self, uri: Option<String>) -> bool {
-    let Some(uri) = uri else {
-      return false;
-    };
-    if self.relay_party_play_track(uri) {
-      return true;
-    }
-    self.refuse_host_controls_guest()
+    }) && self.party_follows_host()
   }
 
   /// A guest in Host controls: says so and returns `true`, so the caller does nothing. `false`
@@ -569,7 +618,7 @@ const SEEK_SYNC_MAX: Duration = Duration::from_secs(1);
 const MAX_TRANSIT_MS: i64 = 5000;
 
 /// The `party` object this version sends.
-const PARTY_VERSION: u8 = 1;
+pub(crate) const PARTY_VERSION: u8 = 1;
 /// The most characters of a title or a name that go out or are taken in.
 const MAX_TEXT: usize = 100;
 /// A place given to a start is too old to use after this long (a start parked for a player).
@@ -630,6 +679,8 @@ struct Parked {
 /// sent before its own seek.
 #[derive(Default)]
 pub(crate) struct PartyFollowState {
+  /// What is shared about the list that plays.
+  pub(super) list: super::party_list::ListState,
   /// The drift correction a guest issued: the host's place it sought to, and when.
   follow: Option<(u64, Instant)>,
   /// The seek a shared-control guest sent to the host, and when; host states older than it
@@ -648,7 +699,7 @@ pub(crate) struct PartyFollowState {
   /// The guest's own queue and modes while it follows.
   parked: Option<Parked>,
   /// The last guest's pick this host started, and when.
-  picked: Option<(String, Instant)>,
+  pub(super) picked: Option<(String, Instant)>,
   /// The version of the `party` object in the host's last state; 0 for an older host.
   host_v: u8,
   /// The smallest `now - sent` seen: the clock skew plus the least latency.
@@ -656,6 +707,11 @@ pub(crate) struct PartyFollowState {
 }
 
 impl PartyFollowState {
+  /// The host song this guest's player was last seen on.
+  pub(super) fn on_song(&self) -> Option<&str> {
+    self.on.as_deref()
+  }
+
   /// Forget everything about the track that was playing.
   fn clear_track(&mut self) {
     self.follow = None;
@@ -930,6 +986,7 @@ mod tests {
     rx.try_iter()
       .filter_map(|event| match event {
         IoEvent::PartyPlaybackCommand(action) => Some(action),
+        IoEvent::PartyPick(pick) => pick.uri.map(|uri| PlaybackAction::PlayTrack { uri }),
         _ => None,
       })
       .collect()
@@ -1016,23 +1073,17 @@ mod tests {
     });
 
     let events: Vec<IoEvent> = rx.try_iter().collect();
-    let sent: Vec<&PlaybackAction> = events
+    // Each pick goes with the list it was made in (the host plays the list).
+    let sent: Vec<(Option<&str>, usize)> = events
       .iter()
       .filter_map(|e| match e {
-        IoEvent::PartyPlaybackCommand(a) => Some(a),
+        IoEvent::PartyPick(pick) => Some((pick.uri.as_deref(), pick.list.len())),
         _ => None,
       })
       .collect();
     assert_eq!(
       sent,
-      vec![
-        &PlaybackAction::PlayTrack {
-          uri: "spotify:track:a".into()
-        },
-        &PlaybackAction::PlayTrack {
-          uri: "spotify:track:c".into()
-        },
-      ]
+      vec![(Some("spotify:track:a"), 0), (Some("spotify:track:c"), 2),]
     );
     assert!(!events
       .iter()
@@ -1555,8 +1606,10 @@ mod tests {
       "spotify:track:q",
       "Q",
     )];
-    host.party_host_pick("spotify:track:a".into());
-    host.party_host_pick("spotify:track:a".into());
+    let pick = song(&format!("spotify:track:{:0>22}", 1)).uri.unwrap();
+    let info = crate::infra::network::sync::PartyInfo::default();
+    host.party_host_pick(&pick, &info, None);
+    host.party_host_pick(&pick, &info, None);
     assert_eq!(starts(&rx), 1);
     // The poll goes to the new song, back to the old one and there again.
     for uri in ["spotify:track:a", "spotify:track:old", "spotify:track:a"] {

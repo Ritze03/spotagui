@@ -69,6 +69,98 @@ pub struct PartyInfo {
   pub title: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub dur: Option<u64>,
+  // ---- from the host ----
+  /// What plays after it at the host, at most 20: tracks as bare ids, song files as their tags.
+  /// Absent while the host does not know it (a list that just started).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub next: Option<Vec<String>>,
+  /// How many of `next` were queued by hand; the rest is the list's own continuation.
+  #[serde(skip_serializing_if = "is_zero")]
+  pub queued: usize,
+  /// The name of the list that plays, and who started it (absent: the host).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub from: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub by: Option<String>,
+  /// The host's modes; `repeat` is `off`, `track` or `context`.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub shuffle: Option<bool>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub repeat: Option<String>,
+  // ---- from a guest that picked a song ----
+  /// The list the song was picked from (the part around it), and the song's place in it.
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  pub list: Vec<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub at: Option<usize>,
+  /// The album, artist or show it was picked from, instead of `list`. Never a playlist: its id
+  /// can be private, so a playlist always travels as `list`.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub context: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &usize) -> bool {
+  *n == 0
+}
+
+/// The relay drops a message over 4096 UTF-16 units without a word, and adds a name to a guest's:
+/// what this version sends stays below.
+const MAX_MESSAGE: usize = 3500;
+
+/// The message as it goes out: a list too long for the relay loses the songs farthest from the
+/// one that plays or was picked.
+fn to_wire(msg: &SyncMessage) -> Result<String, String> {
+  let write = |msg: &SyncMessage| serde_json::to_string(msg).map_err(|e| e.to_string());
+  let fits = |json: &str| json.encode_utf16().count() <= MAX_MESSAGE;
+  let mut json = write(msg)?;
+  if fits(&json) {
+    return Ok(json);
+  }
+  let mut msg = msg.clone();
+  while !fits(&json) {
+    let (SyncMessage::SyncState {
+      party: Some(party), ..
+    }
+    | SyncMessage::PlaybackCommand {
+      party: Some(party), ..
+    }) = &mut msg
+    else {
+      break;
+    };
+    if let Some(next) = party.next.as_mut().filter(|next| !next.is_empty()) {
+      next.pop();
+    } else if party.list.len() > 1 {
+      let at = party.at.unwrap_or(0);
+      if party.list.len() - 1 > at {
+        party.list.pop();
+      } else {
+        party.list.remove(0);
+        party.at = Some(at - 1);
+      }
+    } else {
+      break;
+    }
+    json = write(&msg)?;
+  }
+  Ok(json)
+}
+
+/// A song a guest picked, with the list it belongs to: what goes to the host.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PartyPick {
+  /// The song; `None` for a whole list started from its Play button.
+  pub uri: Option<String>,
+  /// The list it was picked from, whole; empty when only `context` is known.
+  pub list: Vec<String>,
+  /// The song's place in `list`.
+  pub at: Option<usize>,
+  /// The playlist, album, artist or show it was picked from. A playlist's is only used here, to
+  /// read its songs.
+  pub context: Option<String>,
+  pub name: Option<String>,
 }
 
 /// The `party` object, or `None` when it is missing or not what this version expects: a message
@@ -182,7 +274,7 @@ pub struct PartyConnection {
 
 impl PartyConnection {
   pub async fn send(&mut self, msg: &SyncMessage) -> Result<(), String> {
-    let json = serde_json::to_string(msg).map_err(|e| e.to_string())?;
+    let json = to_wire(msg)?;
     self
       .write
       .send(Message::Text(json.into()))
@@ -313,6 +405,34 @@ mod tests {
       msg,
       Some(SyncMessage::PlaybackCommand { party: Some(party), .. }) if party.v == 7
     ));
+  }
+
+  #[test]
+  fn a_long_list_is_cut_to_what_the_relay_lets_through_and_keeps_the_picked_song() {
+    let local = |n: usize| format!("spotify:local:Band:{}:Song {n}:1", "x".repeat(60));
+    let list: Vec<String> = (0..100).map(local).collect();
+    for at in [0, 50, 99] {
+      let json = to_wire(&SyncMessage::PlaybackCommand {
+        action: PlaybackAction::PlayTrack { uri: local(at) },
+        from: None,
+        party: Some(Box::new(PartyInfo {
+          v: 1,
+          list: list.clone(),
+          at: Some(at),
+          ..PartyInfo::default()
+        })),
+      })
+      .unwrap();
+      assert!(json.encode_utf16().count() <= MAX_MESSAGE);
+      let Some(SyncMessage::PlaybackCommand {
+        party: Some(party), ..
+      }) = parse_sync_message(&json)
+      else {
+        panic!("{json}");
+      };
+      assert_eq!(party.list[party.at.unwrap()], local(at));
+      assert!(party.list.len() > 20);
+    }
   }
 
   #[test]
