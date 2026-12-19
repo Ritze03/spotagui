@@ -564,7 +564,7 @@ pub(super) fn is_unknown_player_error(e: &anyhow::Error) -> bool {
 }
 
 /// How long the player gets to announce itself again before the one resend.
-const PLAYER_ANNOUNCE: Duration = Duration::from_millis(700);
+const PLAYER_ANNOUNCE: std::time::Duration = std::time::Duration::from_millis(700);
 
 /// The Soloist link, when a Spotify command goes to Soloist over its WebSocket.
 #[cfg(feature = "soloist")]
