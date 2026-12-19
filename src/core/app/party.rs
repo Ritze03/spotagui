@@ -183,6 +183,9 @@ impl App {
     };
     if let Some(uri) = &now.uri {
       self.party_share(&mut info, uri);
+    } else {
+      // An idle host is still somebody: its name and picture go along.
+      self.party_share_profile(&mut info);
     }
     SyncMessage::SyncState {
       track_uri: now.uri.unwrap_or_else(|| NO_SONG.to_string()),
@@ -784,7 +787,7 @@ const CLOCK_WINDOW: usize = 30;
 const CLOCK_TRUST_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// The `party` object this version sends.
-pub(crate) const PARTY_VERSION: u8 = 1;
+pub(crate) const PARTY_VERSION: u8 = 2;
 /// The most characters of a title or a name that go out or are taken in.
 const MAX_TEXT: usize = 100;
 /// A place given to a start is too old to use after this long (a start parked for a player).
@@ -798,7 +801,7 @@ pub(crate) const REJOIN_DELAY: Duration = Duration::from_secs(2);
 #[cfg(test)]
 pub(crate) const REJOIN_DELAY: Duration = Duration::from_millis(20);
 /// The most members a state names (the relay lets 8 in).
-const MAX_MEMBERS: usize = 8;
+pub(super) const MAX_MEMBERS: usize = 8;
 /// How long the host may play nothing before a guest pauses.
 #[cfg(not(test))]
 const HOST_IDLE: Duration = Duration::from_secs(3);
@@ -869,6 +872,8 @@ struct Parked {
 /// sent before its own seek.
 #[derive(Default)]
 pub(crate) struct PartyFollowState {
+  /// The names and pictures members share.
+  pub(super) profiles: super::party_profile::Profiles,
   /// What is shared about the list that plays.
   pub(super) list: super::party_list::ListState,
   /// A host's memory of guests' requests.

@@ -233,6 +233,56 @@ impl Skip {
   }
 }
 
+/// The longest picture address taken in or sent.
+pub(crate) const PIC_MAX: usize = 300;
+/// The longest display name a member shares (the window's own limit for a typed one).
+pub(crate) const NAME_MAX: usize = 32;
+
+/// Whether `host` serves Spotify profile pictures: the image domains of Spotify itself
+/// (`scdn.co`, `spotifycdn.com`: any subdomain, never the bare name or a longer one such as
+/// `i.scdn.co.evil.example`) and the two hosts of a Facebook-linked profile picture. Why a fixed
+/// list: the address comes from another member, and the window fetches it.
+pub(crate) fn is_profile_host(host: &str) -> bool {
+  let under = |domain: &str| {
+    host
+      .strip_suffix(domain)
+      .is_some_and(|rest| rest.len() > 1 && rest.ends_with('.'))
+  };
+  under("scdn.co")
+    || under("spotifycdn.com")
+    || host == "platform-lookaside.fbsbx.com"
+    || under("fbcdn.net")
+}
+
+/// A picture address another member sent, or `None` when it is not one this app may fetch:
+/// `https`, no login, the default port, a [`is_profile_host`] host, at most [`PIC_MAX`]
+/// characters and no control character or space (the URL parser would quietly strip them).
+pub(crate) fn read_pic(text: &str) -> Option<String> {
+  if text.len() > PIC_MAX || text.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    return None;
+  }
+  let url = url::Url::parse(text).ok()?;
+  let ok = url.scheme() == "https"
+    && url.port().is_none()
+    && url.username().is_empty()
+    && url.password().is_none()
+    && url.host_str().is_some_and(is_profile_host);
+  ok.then(|| text.to_string())
+}
+
+/// The name an account may share: its Spotify display name, unless Spotify has none and the
+/// answer is only the account id (the id is a login name that other people must not get). Blank
+/// and over-long names are cut as a typed one is.
+pub(crate) fn shareable_name(display_name: Option<&str>, account_id: &str) -> Option<String> {
+  let name: String = display_name?
+    .chars()
+    .filter(|c| !c.is_control())
+    .take(NAME_MAX)
+    .collect();
+  let name = name.trim();
+  (!name.is_empty() && name != account_id.trim()).then(|| name.to_string())
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -375,5 +425,71 @@ mod tests {
       Some(Vec::new())
     );
     assert_eq!(loaded.correct(None), None);
+  }
+
+  #[test]
+  fn a_picture_from_a_spotify_image_host_is_taken() {
+    for ok in [
+      "https://i.scdn.co/image/ab6775700000ee85aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "https://mosaic.scdn.co/640/ab67616d0000b273",
+      "https://image-cdn-ak.spotifycdn.com/image/ab67",
+      "https://platform-lookaside.fbsbx.com/platform/profilepic/?asid=1&height=300&width=300&ext=1&hash=x",
+      "https://scontent-fra5-1.xx.fbcdn.net/v/t1.0-1/p200x200/x.jpg?_nc_cat=1",
+    ] {
+      assert_eq!(read_pic(ok).as_deref(), Some(ok), "{ok}");
+    }
+  }
+
+  #[test]
+  fn a_hostile_picture_address_is_dropped() {
+    let long = format!("https://i.scdn.co/image/{}", "a".repeat(PIC_MAX));
+    for bad in [
+      "http://i.scdn.co/image/abc",
+      "https://evil.example/image/abc",
+      "https://i.scdn.co.evil.example/image/abc",
+      "https://evil.example/i.scdn.co",
+      "https://scdn.co/image/abc",
+      "https://xscdn.co/image/abc",
+      "https://notfbcdn.net/x",
+      "https://fbsbx.com/x",
+      "https://other.fbsbx.com/x",
+      "https://i.scdn.co@evil.example/image/abc",
+      "https://user:pw@i.scdn.co/image/abc",
+      "https://i.scdn.co:8443/image/abc",
+      "https://127.0.0.1/image/abc",
+      "https://i.scdn.co/image/a\nb",
+      "https://i.scdn.co/image/a\tb",
+      "https://i.scdn.co/image/a b",
+      "https://i.scdn.co/image/a\u{7}b",
+      "file:///etc/passwd",
+      "javascript:alert(1)",
+      "spotify:track:abc",
+      "",
+      "https://",
+      long.as_str(),
+    ] {
+      assert_eq!(read_pic(bad), None, "{bad:?}");
+    }
+  }
+
+  #[test]
+  fn a_display_name_is_shared_but_the_account_id_never_is() {
+    assert_eq!(
+      shareable_name(Some("Nia Okafor"), "31abc"),
+      Some("Nia Okafor".into())
+    );
+    assert_eq!(
+      shareable_name(Some("  Nia \n"), "31abc"),
+      Some("Nia".into())
+    );
+    // Spotify answers the account id as the name when the profile has none.
+    assert_eq!(shareable_name(Some("31abc"), "31abc"), None);
+    assert_eq!(shareable_name(Some(" 31abc "), "31abc"), None);
+    assert_eq!(shareable_name(None, "31abc"), None);
+    assert_eq!(shareable_name(Some("   "), "31abc"), None);
+    assert_eq!(
+      shareable_name(Some(&"x".repeat(80)), "id").map(|n| n.len()),
+      Some(NAME_MAX)
+    );
   }
 }

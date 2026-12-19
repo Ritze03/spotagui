@@ -38,6 +38,10 @@ A song from your music folder is shared by its tags only (artist, album, title a
 
 A guest whose connection breaks joins again by itself with the same code and name (three tries). A host cannot get its code back: it is told and starts a new party; its guests get their own queue back.
 
+## Names and pictures
+
+Your Spotify display name and profile picture are shared with the party: the desktop app starts the "Your name" field with your display name (you can change it; a name you typed or saved wins) and shows everyone's picture next to their name. A host's name is shown to its guests as well. Your account id (the login name) is never shared, so an account without a display name shows no pre-filled name. Only pictures served by Spotify's own image hosts (and the Facebook hosts Spotify uses for linked profiles) are shown; anything else a member sends is ignored. A guest's picture reaches the others only while the room is in **Shared control** (the relay passes nothing else from a guest); in **Host only** guests show their initials. Older versions ignore all of it.
+
 ## Control modes
 
 | Mode | Behavior |

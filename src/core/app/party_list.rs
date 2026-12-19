@@ -150,6 +150,7 @@ impl App {
         .map(|name| clean_text(name))
         .collect()
     });
+    self.party_share_profile(info);
     info.shuffle = snapshot.as_ref().map(|snapshot| snapshot.shuffle);
     info.repeat = snapshot.as_ref().map(|snapshot| {
       match snapshot.repeat {

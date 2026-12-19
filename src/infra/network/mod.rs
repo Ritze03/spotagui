@@ -2050,13 +2050,20 @@ impl Network {
     info: Option<sync::PartyInfo>,
   ) {
     log::debug!("[party] guest sends command {action:?}");
-    let seen = self.app.lock().await.party_seen();
+    let (seen, pic) = {
+      let app = self.app.lock().await;
+      let pic = matches!(action, sync::PlaybackAction::Hello)
+        .then(|| app.party_account_pic())
+        .flatten();
+      (app.party_seen(), pic)
+    };
     let msg = sync::SyncMessage::PlaybackCommand {
       action,
       from: None,
       party: Some(Box::new(sync::PartyInfo {
         v: crate::core::app::PARTY_VERSION,
         seen,
+        pic,
         ..info.unwrap_or_default()
       })),
     };
@@ -2132,6 +2139,7 @@ impl Network {
             log::info!("[party] joined again");
             app.set_party_status(sync::PartyStatus::Joined);
             app.party_rejoined();
+            app.party_hello_again();
             app.set_status_message("Back in the party".to_string(), 3);
           }
         }
@@ -2152,6 +2160,7 @@ impl Network {
               session.guests.remove(pos);
             }
           }
+          app.party_guest_gone(&name);
           let strings = app.strings();
           app.set_status_message(strings.status.infra.party_left(&name), 3);
         }
@@ -2253,6 +2262,12 @@ impl Network {
     // A host that plays nothing to follow: it is there, and that is all.
     if let Some(members) = &party.members {
       app.party_take_members(members);
+    }
+    app.party_take_profiles(&party);
+    // Tell the host who we are (our picture) once the room lets a guest speak.
+    if app.party_wants_hello() {
+      app.party_hello_sent();
+      app.dispatch(IoEvent::PartyPlaybackCommand(sync::PlaybackAction::Hello));
     }
     if track_uri == sync::NO_SONG {
       app.note_host_state();
@@ -2363,6 +2378,15 @@ impl Network {
     party: sync::PartyInfo,
   ) {
     let mut app = self.app.lock().await;
+    // A guest says who it is: it changes nothing at the player, so it needs no mode check, only
+    // the limit every request has.
+    if matches!(action, sync::PlaybackAction::Hello) {
+      if app.party_host_admits(from.as_deref(), false) {
+        app.party_host_hello(from.as_deref(), &party);
+        app.dispatch(IoEvent::SyncPlayback);
+      }
+      return;
+    }
     // The relay enforces the mode too, but a host must not trust that.
     let relays = matches!(
       app.party_session(),
@@ -2413,6 +2437,8 @@ impl Network {
       sync::PlaybackAction::PlayTrack { uri } => {
         app.party_host_pick(&uri, &party, from);
       }
+      // Handled above, before the mode check.
+      sync::PlaybackAction::Hello => {}
     }
 
     // Queued behind the command on the serial pump; the 2 s tick repeats it.

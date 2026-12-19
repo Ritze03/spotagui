@@ -9,6 +9,9 @@ pub struct UserInfo {
   pub display_name: Option<String>,
   /// ISO 3166-1 alpha-2 country code (e.g. `"US"`), when known.
   pub country: Option<String>,
+  /// The profile picture's address as the profile answers it (`images[0]`), when it has one. A
+  /// party shares it only after `party_plan::read_pic` accepted it.
+  pub image_url: Option<String>,
 }
 
 /// State backing the recap popup.

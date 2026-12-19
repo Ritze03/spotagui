@@ -1726,12 +1726,15 @@ fn party_view(app: &App) -> PartyView {
     phase,
     available: app.spotify_connected,
     error: failed.then(|| error.to_owned()),
+    account_name: app.party_account_name(),
+    account_pic: app.party_account_pic(),
     ..PartyView::default()
   };
   if let Some(session) = app.party_session() {
     view.code = session.code.clone();
     view.host_name = session.host_name.clone();
     view.guests = session.guests.clone();
+    (view.host_pic, view.guest_pics) = app.party_pics();
     view.shared_control = session.control_mode == ControlMode::SharedControl;
   }
   view
@@ -1878,6 +1881,28 @@ mod tests {
     );
     assert_eq!(engine_of(false, true, Some("Phone"), "spotagui"), None);
     assert_eq!(engine_of(false, false, Some("spotagui"), "spotagui"), None);
+  }
+
+  #[test]
+  fn the_party_view_offers_the_display_name_and_never_the_account_id() {
+    let mut app = App::default();
+    let account = |name: Option<&str>| crate::core::app::UserInfo {
+      id: "acct-1".into(),
+      display_name: name.map(str::to_owned),
+      country: None,
+      image_url: Some("https://i.scdn.co/image/me".into()),
+    };
+    assert_eq!(party_view(&app).account_name, None);
+    *app.user_mut() = Some(account(Some("Nia Okafor")));
+    let view = party_view(&app);
+    assert_eq!(view.account_name.as_deref(), Some("Nia Okafor"));
+    assert_eq!(
+      view.account_pic.as_deref(),
+      Some("https://i.scdn.co/image/me")
+    );
+    // Spotify answers the account id when the profile has no name: nothing to offer.
+    *app.user_mut() = Some(account(Some("acct-1")));
+    assert_eq!(party_view(&app).account_name, None);
   }
 
   #[test]

@@ -132,6 +132,7 @@ mod party;
 mod party_commands;
 mod party_files;
 mod party_list;
+mod party_profile;
 mod persistence;
 mod playback_routing;
 pub(crate) use party::{

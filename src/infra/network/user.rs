@@ -25,6 +25,10 @@ fn user_info(user: PrivateUser) -> UserInfo {
     // Store the ISO 3166-1 alpha-2 code as a plain string so no rspotify
     // type leaks into App state; `App::get_user_country` re-derives it.
     country,
+    image_url: user
+      .images
+      .and_then(|images| images.into_iter().next())
+      .map(|image| image.url),
   }
 }
 

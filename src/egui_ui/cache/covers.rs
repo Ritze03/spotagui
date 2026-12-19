@@ -76,7 +76,11 @@ impl Policy {
   fn check(&self, url: &str) -> Option<Url> {
     let url = Url::parse(url).ok()?;
     let host = url.host_str()?;
-    if !self.hosts.iter().any(|h| h == host) && !(self.strict && is_spotify_cdn(host)) {
+    // A party member's profile picture can be a Facebook-linked one (`party_plan::read_pic`
+    // accepts those two hosts and nothing else of a peer's).
+    let allowed = self.hosts.iter().any(|h| h == host)
+      || (self.strict && (is_spotify_cdn(host) || crate::core::party_plan::is_profile_host(host)));
+    if !allowed {
       return None;
     }
     let strict_ok = url.scheme() == "https"
@@ -456,6 +460,15 @@ mod tests {
       assert!(fetchable(url), "{url}");
     }
     assert!(!fetchable("https://example.com/a.jpg"));
+    // A Facebook-linked profile picture of a party member, and nothing else of Facebook's.
+    for url in [
+      "https://platform-lookaside.fbsbx.com/platform/profilepic/?asid=1",
+      "https://scontent.xx.fbcdn.net/v/x.jpg",
+    ] {
+      assert!(fetchable(url), "{url}");
+    }
+    assert!(!fetchable("https://www.facebook.com/x.jpg"));
+    assert!(!fetchable("https://fbcdn.net.evil.example/x.jpg"));
     assert!(strict
       .policy
       .check("https://image-cdn-ak.spotifycdn.com/image/x")

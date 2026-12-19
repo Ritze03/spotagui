@@ -1414,3 +1414,152 @@ async fn a_new_host_song_whose_list_is_not_known_yet_loads_alone() {
     );
   }
 }
+
+// ---- names and pictures ----
+
+const PIC: &str = "https://i.scdn.co/image/ab6775700000ee85";
+
+async fn sign_in(member: &Member, id: &str, name: Option<&str>, pic: Option<&str>) {
+  *member.app.lock().await.user_mut() = Some(crate::core::app::UserInfo {
+    id: id.to_string(),
+    display_name: name.map(str::to_string),
+    country: None,
+    image_url: pic.map(|pic| format!("{PIC}{pic}")),
+  });
+}
+
+#[tokio::test]
+async fn members_see_each_others_spotify_name_and_picture_in_everyone_controls() {
+  let (relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::SharedControl).await;
+  sign_in(&host, "acct-host-id", Some("Nia Okafor"), Some("host")).await;
+  sign_in(&ana, "acct-ana-id", Some("Ana"), Some("ana")).await;
+  // Ben has no picture and only the account id for a name.
+  sign_in(&ben, "acct-ben-id", Some("acct-ben-id"), None).await;
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  // An idle host names no members: the members list rides on a playing host's states.
+  host_plays(members, songs(1..4), 0).await;
+  round(members).await;
+
+  // The host lists its guests' pictures, in the order of its guests.
+  let (_, pics) = members[0].app.lock().await.party_pics();
+  assert_eq!(pics, [Some(format!("{PIC}ana")), None]);
+  // A guest sees the host's name and picture and the other guest's, never its own twice.
+  let app = members[2].app.lock().await;
+  assert_eq!(app.party_session().unwrap().host_name, "Nia Okafor");
+  assert_eq!(app.party_session().unwrap().guests, ["Ana"]);
+  assert_eq!(
+    app.party_pics(),
+    (Some(format!("{PIC}host")), vec![Some(format!("{PIC}ana"))])
+  );
+  drop(app);
+  // The account id is shared nowhere on the wire.
+  assert!(relay.room().wire.iter().all(|raw| !raw.contains("acct-")));
+}
+
+#[tokio::test]
+async fn a_guests_picture_stays_with_the_host_only_while_it_is_in_the_room() {
+  let (_relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::SharedControl).await;
+  sign_in(&ana, "a", Some("Ana"), Some("ana")).await;
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  host_plays(members, songs(1..4), 0).await;
+  round(members).await;
+  assert_eq!(
+    members[0].app.lock().await.party_pics().1,
+    [Some(format!("{PIC}ana")), None]
+  );
+  members[1].app.lock().await.dispatch(IoEvent::LeaveParty);
+  settle(members).await;
+  round(members).await;
+  let (_, pics) = members[2].app.lock().await.party_pics();
+  assert!(pics.is_empty());
+  assert_eq!(members[0].app.lock().await.party_pics().1, [None]);
+}
+
+#[tokio::test]
+async fn in_host_controls_the_relay_passes_no_guest_message_so_only_the_hosts_profile_travels() {
+  let (relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::HostOnly).await;
+  sign_in(&host, "h", Some("Nia Okafor"), Some("host")).await;
+  sign_in(&ana, "a", Some("Ana"), Some("ana")).await;
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  round(members).await;
+  round(members).await;
+  // Nobody was asked to send a hello: the relay would have dropped it.
+  assert!(relay
+    .room()
+    .wire
+    .iter()
+    .all(|raw| !raw.contains("\"hello\"")));
+  assert_eq!(members[0].app.lock().await.party_pics().1, [None, None]);
+  let app = members[1].app.lock().await;
+  assert_eq!(app.party_pics().0, Some(format!("{PIC}host")));
+  assert_eq!(app.party_session().unwrap().host_name, "Nia Okafor");
+  drop(app);
+  // Switching the room to Everyone controls lets the guests say who they are.
+  members[0].apply(Action::TogglePartyControlMode).await;
+  settle(members).await;
+  round(members).await;
+  round(members).await;
+  assert_eq!(
+    members[0].app.lock().await.party_pics().1,
+    [Some(format!("{PIC}ana")), None]
+  );
+}
+
+#[tokio::test]
+async fn a_picture_that_is_not_a_spotify_image_never_reaches_a_window() {
+  let (relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::SharedControl).await;
+  // The account says an address outside the allow-list: it is not even sent.
+  *ana.app.lock().await.user_mut() = Some(crate::core::app::UserInfo {
+    id: "a".into(),
+    display_name: Some("Ana".into()),
+    country: None,
+    image_url: Some("https://evil.example/pic.png".into()),
+  });
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  round(members).await;
+  round(members).await;
+  assert!(relay
+    .room()
+    .wire
+    .iter()
+    .all(|raw| !raw.contains("evil.example")));
+  // A hostile member that sends its own hello gets nothing listed.
+  let hostile = serde_json::json!({
+    "type": "playback_command", "action": "hello",
+    "party": {"v": 2, "pic": "https://i.scdn.co.evil.example/x"},
+  });
+  let id = relay
+    .room()
+    .members
+    .iter()
+    .find(|(_, (n, _))| n == "Ana")
+    .map(|(id, _)| *id)
+    .unwrap();
+  relay.room().handle(id, &hostile.to_string());
+  settle(members).await;
+  round(members).await;
+  assert_eq!(members[0].app.lock().await.party_pics().1, [None, None]);
+}
+
+#[tokio::test]
+async fn an_older_host_without_profiles_is_followed_and_never_sent_a_hello() {
+  let (relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::SharedControl).await;
+  sign_in(&ana, "a", Some("Ana"), Some("ana")).await;
+  {
+    let mut room = relay.room();
+    let old = serde_json::json!({
+      "type": "sync_state", "track_uri": song(5), "position_ms": 0, "is_playing": true,
+      "timestamp": sync::now_ms(), "party": {"v": 1, "members": ["Ana", "Ben"]},
+    });
+    let from = room.host.unwrap();
+    room.handle(from, &old.to_string());
+  }
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  settle(members).await;
+  assert_eq!(members[1].player.list, [song(5)]);
+  assert!(relay
+    .room()
+    .wire
+    .iter()
+    .all(|raw| !raw.contains("\"hello\"")));
+}

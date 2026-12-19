@@ -700,6 +700,7 @@ fn unfollow_playlist_resolves_the_current_user() {
     id: "me-123".to_string(),
     display_name: None,
     country: None,
+    image_url: None,
   });
 
   app.apply(Action::UnfollowPlaylist("p1".to_string()));
@@ -1694,6 +1695,7 @@ fn search_active_source_resolves_a_loaded_users_country() {
     id: "user1".to_string(),
     display_name: None,
     country: Some("US".to_string()),
+    image_url: None,
   });
   app.active_source = Source::Spotify;
 

@@ -8,11 +8,12 @@
 
 use super::scroll;
 use crate::core::action::Action;
+use crate::egui_ui::cache::{Covers, Size};
 use crate::egui_ui::link::Command;
 use crate::egui_ui::model::{PartyPhase, PartyView, Snapshot};
 use crate::egui_ui::style::{self, mix, Palette};
 use crate::egui_ui::widgets::prefs::{self, Pill};
-use crate::egui_ui::widgets::Icon;
+use crate::egui_ui::widgets::{self, Icon};
 use eframe::egui::{
   pos2, vec2, Align, Align2, Color32, CornerRadius, Frame, Id, Key, Label, Layout, Margin, Rect,
   Response, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, Vec2,
@@ -56,6 +57,8 @@ pub struct State {
   /// The code typed so far, already normalised.
   code: String,
   name: String,
+  /// The name was typed or remembered, so the account's name no longer fills it in.
+  named: bool,
   /// The code field takes the focus the next time it is drawn.
   focus: bool,
   copied: Option<Instant>,
@@ -71,6 +74,16 @@ pub struct State {
 impl State {
   pub fn seed_name(&mut self, name: &str) {
     self.name = limit_name(name);
+    self.named = !self.name.is_empty();
+  }
+
+  /// The account's display name goes into an empty name field once, unless one was typed or
+  /// remembered (what the user types wins). It is not remembered itself: only a typed name is
+  /// (`commands_for`).
+  fn prefill(&mut self, account: Option<&str>) {
+    if let Some(name) = prefilled(&self.name, self.named, account) {
+      self.name = name;
+    }
   }
 
   #[cfg(test)]
@@ -138,6 +151,14 @@ fn limit_name(text: &str) -> String {
   text.chars().take(NAME_LIMIT).collect()
 }
 
+/// What the name field starts with: the account's display name, only while nothing was typed or
+/// remembered and the field is empty. The engine gives no name when Spotify has only the account
+/// id, because an id must not go to other people.
+fn prefilled(current: &str, named: bool, account: Option<&str>) -> Option<String> {
+  let account = account?.trim();
+  (!named && current.is_empty() && !account.is_empty()).then(|| limit_name(account))
+}
+
 /// The code and name a join sends, when both are there: the engine wants all six characters and
 /// a name that is not blank.
 pub fn join_request(code: &str, name: &str) -> Option<(String, String)> {
@@ -194,11 +215,17 @@ fn commands_for(intent: Intent, view: &PartyView, state: &State) -> Vec<Command>
     // The engine's old failure goes first, so it neither shows again nor hides a new one.
     Intent::Host => vec![Command::DismissError, Command::act(Action::StartParty)],
     Intent::Join => match join_request(&state.code, &state.name) {
-      Some((code, name)) => vec![
-        Command::PartyName(name.clone()),
-        Command::DismissError,
-        Command::act(Action::JoinParty { code, name }),
-      ],
+      Some((code, name)) => {
+        // Only a name the user chose is remembered: the account's own follows the account.
+        let remember = state.named.then(|| Command::PartyName(name.clone()));
+        remember
+          .into_iter()
+          .chain([
+            Command::DismissError,
+            Command::act(Action::JoinParty { code, name }),
+          ])
+          .collect()
+      }
       None => Vec::new(),
     },
     Intent::Leave => act(Action::LeaveParty),
@@ -213,6 +240,8 @@ fn commands_for(intent: Intent, view: &PartyView, state: &State) -> Vec<Command>
 struct Member<'a> {
   name: &'a str,
   host: bool,
+  /// A Spotify image address the engine checked.
+  pic: Option<&'a str>,
 }
 
 /// You first, then the others, the host marked: a guest learns only who joined after it.
@@ -220,6 +249,7 @@ fn members(view: &PartyView) -> Vec<Member<'_>> {
   let mut list = vec![Member {
     name: "You",
     host: view.is_host(),
+    pic: view.account_pic.as_deref(),
   }];
   if !view.is_host() {
     list.push(Member {
@@ -229,9 +259,14 @@ fn members(view: &PartyView) -> Vec<Member<'_>> {
         &view.host_name
       },
       host: true,
+      pic: view.host_pic.as_deref(),
     });
   }
-  list.extend(view.guests.iter().map(|name| Member { name, host: false }));
+  list.extend(view.guests.iter().enumerate().map(|(at, name)| Member {
+    name,
+    host: false,
+    pic: view.guest_pics.get(at).and_then(Option::as_deref),
+  }));
   list
 }
 
@@ -254,11 +289,13 @@ pub fn show(
   ui: &mut Ui,
   view: &Snapshot,
   state: &mut State,
+  covers: &Covers,
   palette: &Palette,
   at: Instant,
   commands: &mut Vec<Command>,
 ) {
   let party = &*view.party;
+  state.prefill(party.account_name.as_deref());
   let mut intents = Vec::new();
   let chosen = screen(party, state.cancelling);
   commands.extend(state.settle(party, at));
@@ -272,7 +309,7 @@ pub fn show(
       Screen::Start => start(ui, party, state, palette, &mut intents),
       Screen::Connecting => connecting(ui, palette, false, &mut intents),
       Screen::Cancelling => connecting(ui, palette, true, &mut intents),
-      Screen::Room => room(ui, party, state, palette, at, &mut intents),
+      Screen::Room => room(ui, party, state, covers, palette, at, &mut intents),
       Screen::Failed(error) => failed(ui, error, palette, &mut intents),
     }
   });
@@ -513,6 +550,9 @@ fn join_form(
   let mut name = state.name.clone();
   let response = prefs::field(ui, palette, &mut name, "Your name", false, enabled, width);
   entered |= pressed_enter(ui, &response);
+  if response.changed() {
+    state.named = true;
+  }
   state.name = limit_name(&name);
   ui.add_space(18.0);
   let ready = join_request(&state.code, &state.name).is_some() && !pending;
@@ -641,6 +681,7 @@ fn room(
   ui: &mut Ui,
   party: &PartyView,
   state: &mut State,
+  covers: &Covers,
   palette: &Palette,
   at: Instant,
   intents: &mut Vec<Intent>,
@@ -688,7 +729,7 @@ fn room(
     // `.members` has no heading in the mock: the cover's badge says how many are in.
     let list = members(party);
     for (index, member) in list.iter().enumerate() {
-      member_row(ui, palette, member, index, ui.available_width());
+      member_row(ui, palette, covers, member, index, ui.available_width());
     }
     ui.add_space(16.0);
     controls(ui, party, palette, intents);
@@ -736,22 +777,46 @@ fn code(ui: &mut Ui, palette: &Palette, code: &str) {
   }
 }
 
-fn member_row(ui: &mut Ui, palette: &Palette, member: &Member, index: usize, width: f32) {
+fn member_row(
+  ui: &mut Ui,
+  palette: &Palette,
+  covers: &Covers,
+  member: &Member,
+  index: usize,
+  width: f32,
+) {
   ui.allocate_ui_with_layout(
     vec2(width, MEMBER_HEIGHT),
     Layout::left_to_right(Align::Center),
     |ui| {
       ui.spacing_mut().item_spacing.x = 12.0;
       let (rect, _) = ui.allocate_exact_size(Vec2::splat(AVATAR), Sense::hover());
-      ui.painter()
-        .circle_filled(rect.center(), AVATAR / 2.0, AVATARS[index % AVATARS.len()]);
-      ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        initial(member.name),
-        style::bold(11.9),
-        AVATAR_INK,
-      );
+      // The Spotify picture once the cover cache has it, a circle (radius = half the side)
+      // like the avatars of the mock; until then, and for a member with none, the letters.
+      let pic = member
+        .pic
+        .filter(|url| covers.get(url, Size::Thumb).is_some());
+      if let Some(url) = pic {
+        widgets::paint_cover(
+          ui,
+          palette,
+          covers,
+          Some(url),
+          Size::Thumb,
+          rect,
+          AVATAR / 2.0,
+        );
+      } else {
+        ui.painter()
+          .circle_filled(rect.center(), AVATAR / 2.0, AVATARS[index % AVATARS.len()]);
+        ui.painter().text(
+          rect.center(),
+          Align2::CENTER_CENTER,
+          initial(member.name),
+          style::bold(11.9),
+          AVATAR_INK,
+        );
+      }
       let badge = member.host.then(|| {
         ui.painter()
           .layout_no_wrap("Host".to_owned(), style::semibold(10.5), palette.on_accent)
@@ -937,6 +1002,7 @@ mod tests {
     State {
       code: code.into(),
       name: name.into(),
+      named: true,
       ..State::default()
     }
   }
@@ -1160,5 +1226,86 @@ mod tests {
     assert_eq!(initial("Wren Halloran"), "WH");
     assert_eq!(initial("Bartholomew Maximilian Featherstonehaugh"), "BM");
     assert_eq!(initial(""), "?");
+  }
+
+  #[test]
+  fn the_name_field_starts_with_the_account_name_and_what_was_typed_or_remembered_wins() {
+    let mut empty = State::default();
+    empty.prefill(Some("  Nia Okafor "));
+    assert_eq!(empty.name, "Nia Okafor");
+    // Pre-filled is not remembered: the account's own name follows the account.
+    assert!(!empty.named);
+    // A remembered name wins, also over a different account name.
+    let mut remembered = State::default();
+    remembered.seed_name("Mo");
+    remembered.prefill(Some("Nia Okafor"));
+    assert_eq!(remembered.name, "Mo");
+    // A name the user typed and then cleared stays cleared.
+    let mut cleared = State {
+      named: true,
+      ..State::default()
+    };
+    cleared.prefill(Some("Nia Okafor"));
+    assert_eq!(cleared.name, "");
+    // A field already holding text is left alone.
+    assert_eq!(prefilled("Mo", false, Some("Nia")), None);
+  }
+
+  #[test]
+  fn an_account_with_only_an_id_pre_fills_nothing() {
+    // The engine gives no name when Spotify's answer is the account id.
+    let mut state = State::default();
+    state.prefill(None);
+    state.prefill(Some("   "));
+    assert_eq!(state.name, "");
+    assert_eq!(
+      prefilled("", false, Some("x".repeat(50).as_str())).map(|n| n.len()),
+      Some(NAME_LIMIT)
+    );
+  }
+
+  #[test]
+  fn only_a_chosen_name_is_remembered_on_join() {
+    let view = PartyView::default();
+    let mut pre = State::default();
+    pre.code = "ABC123".into();
+    pre.prefill(Some("Nia"));
+    assert_eq!(
+      commands_for(Intent::Join, &view, &pre),
+      vec![
+        Command::DismissError,
+        Command::act(Action::JoinParty {
+          code: "ABC123".into(),
+          name: "Nia".into()
+        }),
+      ]
+    );
+  }
+
+  #[test]
+  fn each_member_row_carries_its_own_picture() {
+    let view = PartyView {
+      account_pic: Some("https://i.scdn.co/image/me".into()),
+      host_pic: Some("https://i.scdn.co/image/host".into()),
+      guest_pics: vec![None, Some("https://i.scdn.co/image/g2".into())],
+      guests: vec!["A".into(), "B".into()],
+      ..guest()
+    };
+    let pics: Vec<_> = members(&view).iter().map(|m| m.pic).collect();
+    assert_eq!(
+      pics,
+      vec![
+        Some("https://i.scdn.co/image/me"),
+        Some("https://i.scdn.co/image/host"),
+        None,
+        Some("https://i.scdn.co/image/g2"),
+      ]
+    );
+    // A list shorter than the guests (an old host sent none) leaves them without.
+    let none = PartyView {
+      guest_pics: Vec::new(),
+      ..view
+    };
+    assert!(members(&none).iter().skip(2).all(|m| m.pic.is_none()));
   }
 }

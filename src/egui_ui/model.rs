@@ -1065,6 +1065,19 @@ pub struct PartyView {
   pub shared_control: bool,
   /// A party needs a Spotify session to start or join.
   pub available: bool,
+  /// What the account shares (`App::party_account_name`, `party_account_pic`): the display name
+  /// the join form starts with (none when Spotify has only the account id) and the picture shown
+  /// beside "You".
+  #[serde(default)]
+  pub account_name: Option<String>,
+  #[serde(default)]
+  pub account_pic: Option<String>,
+  /// The host's picture, and one slot per entry of `guests`, each a Spotify image address the
+  /// engine already checked (`party_plan::read_pic`).
+  #[serde(default)]
+  pub host_pic: Option<String>,
+  #[serde(default)]
+  pub guest_pics: Vec<Option<String>>,
   /// The engine's failure to start or join, while it is live.
   pub error: Option<String>,
 }

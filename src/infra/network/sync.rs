@@ -62,6 +62,11 @@ pub enum PlaybackAction {
   SetRepeat {
     mode: String,
   },
+  /// A guest tells the host who it is (its picture, in the `party` object) once it is allowed
+  /// to speak: in Everyone controls, the only mode the relay passes a guest's message in. Changes
+  /// nothing at the host's player. Sent only to a host whose state carries `v` 2 or more: an
+  /// older one cannot read the message at all.
+  Hello,
 }
 
 /// The song of a host that plays nothing a guest can follow. Why not an empty string: an older
@@ -103,6 +108,17 @@ pub struct PartyInfo {
   /// The guests the host sees, so every guest sees all of them (at most 8).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub members: Option<Vec<String>>,
+  /// The picture address of each of `members`, in the same order, `""` for none. A list of its
+  /// own and not part of `members`, so a guest that does not know it still reads the names.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub pics: Option<Vec<String>>,
+  /// The sender's own Spotify profile: the host's display name (`who`) and picture address, or a
+  /// guest's picture in its `hello`. Only what `party_plan::shareable_name` and `read_pic` let
+  /// through is sent, and the same checks run again where it is read.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub who: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub pic: Option<String>,
   /// Something everyone should read: a guest's song file the host does not have was skipped.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub note: Option<String>,
@@ -152,7 +168,15 @@ fn to_wire(msg: &SyncMessage) -> Result<String, String> {
     else {
       break;
     };
-    if let Some(next) = party.next.as_mut().filter(|next| !next.is_empty()) {
+    // Names win over pictures: the pictures go first, the last member's first.
+    if let Some(pics) = &mut party.pics {
+      match pics.iter_mut().rev().find(|pic| !pic.is_empty()) {
+        Some(pic) => pic.clear(),
+        None => party.pics = None,
+      }
+    } else if party.pic.is_some() {
+      party.pic = None;
+    } else if let Some(next) = party.next.as_mut().filter(|next| !next.is_empty()) {
       next.pop();
     } else if party.list.len() > 1 {
       let at = party.at.unwrap_or(0);
@@ -478,5 +502,135 @@ mod tests {
         ..
       })
     ));
+  }
+
+  fn state(party: PartyInfo) -> SyncMessage {
+    SyncMessage::SyncState {
+      track_uri: "spotify:track:0000000000000000000001".into(),
+      position_ms: 0,
+      is_playing: true,
+      timestamp: 1,
+      party: Some(Box::new(party)),
+      received: None,
+    }
+  }
+
+  fn long_pic(n: usize) -> String {
+    format!(
+      "https://platform-lookaside.fbsbx.com/platform/profilepic/?asid={n}&{}",
+      "x".repeat(200)
+    )
+  }
+
+  #[test]
+  fn names_and_pictures_survive_the_wire_and_an_older_reader_still_gets_the_names() {
+    let json = to_wire(&state(PartyInfo {
+      v: 2,
+      who: Some("Nia".into()),
+      pic: Some("https://i.scdn.co/image/h".into()),
+      members: Some(vec!["Ana".into(), "Ben".into()]),
+      pics: Some(vec!["https://i.scdn.co/image/a".into(), String::new()]),
+      ..PartyInfo::default()
+    }))
+    .unwrap();
+    let Some(SyncMessage::SyncState {
+      party: Some(party), ..
+    }) = parse_sync_message(&json)
+    else {
+      panic!("{json}");
+    };
+    assert_eq!(party.who.as_deref(), Some("Nia"));
+    assert_eq!(party.pic.as_deref(), Some("https://i.scdn.co/image/h"));
+    assert_eq!(party.members, Some(vec!["Ana".into(), "Ben".into()]));
+    assert_eq!(party.pics.as_ref().map(Vec::len), Some(2));
+    // What a reader of the old shape sees: the same names as a plain list of strings.
+    let old: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(old["party"]["members"], serde_json::json!(["Ana", "Ben"]));
+  }
+
+  #[test]
+  fn a_state_without_the_new_fields_has_none_and_sends_none() {
+    let json = to_wire(&state(PartyInfo {
+      v: 1,
+      members: Some(vec!["Ana".into()]),
+      ..PartyInfo::default()
+    }))
+    .unwrap();
+    assert!(!json.contains("pic") && !json.contains("who"));
+    let old = r#"{"type":"sync_state","track_uri":"u","position_ms":0,"is_playing":true,"timestamp":0,"party":{"v":1,"members":["Ana"]}}"#;
+    let Some(SyncMessage::SyncState {
+      party: Some(party), ..
+    }) = parse_sync_message(old)
+    else {
+      panic!();
+    };
+    assert_eq!((party.pic, party.pics, party.who), (None, None, None));
+    assert_eq!(party.members, Some(vec!["Ana".into()]));
+  }
+
+  #[test]
+  fn a_hello_is_a_command_with_a_picture_and_no_other_meaning() {
+    let json = to_wire(&SyncMessage::PlaybackCommand {
+      action: PlaybackAction::Hello,
+      from: None,
+      party: Some(Box::new(PartyInfo {
+        v: 2,
+        pic: Some("https://i.scdn.co/image/g".into()),
+        ..PartyInfo::default()
+      })),
+    })
+    .unwrap();
+    assert!(json.contains(r#""action":"hello""#));
+    let Some(SyncMessage::PlaybackCommand {
+      action,
+      party: Some(party),
+      ..
+    }) = parse_sync_message(&json)
+    else {
+      panic!("{json}");
+    };
+    assert_eq!(action, PlaybackAction::Hello);
+    assert_eq!(party.pic.as_deref(), Some("https://i.scdn.co/image/g"));
+  }
+
+  #[test]
+  fn eight_long_pictures_do_not_push_a_state_over_the_relays_limit_and_names_win() {
+    let members: Vec<String> = (0..8)
+      .map(|n| format!("Member {n} {}", "n".repeat(60)))
+      .collect();
+    let next: Vec<String> = (0..20).map(|n| format!("{n:0>22}")).collect();
+    let info = PartyInfo {
+      v: 2,
+      who: Some("Nia".into()),
+      pic: Some(long_pic(99)),
+      members: Some(members.clone()),
+      pics: Some((0..8).map(long_pic).collect()),
+      next: Some(next.clone()),
+      ..PartyInfo::default()
+    };
+    // Both together would be far over the limit.
+    assert!(
+      serde_json::to_string(&state(info.clone()))
+        .unwrap()
+        .encode_utf16()
+        .count()
+        > MAX_MESSAGE
+    );
+    let json = to_wire(&state(info)).unwrap();
+    assert!(json.encode_utf16().count() <= MAX_MESSAGE);
+    let Some(SyncMessage::SyncState {
+      party: Some(party), ..
+    }) = parse_sync_message(&json)
+    else {
+      panic!("{json}");
+    };
+    // The names and the whole next list stay; pictures went first.
+    assert_eq!(party.members, Some(members));
+    assert_eq!(party.next, Some(next));
+    let kept = party
+      .pics
+      .map_or(0, |pics| pics.iter().filter(|p| !p.is_empty()).count());
+    assert!(kept < 8);
+    assert!(kept > 0 || party.pic.is_none());
   }
 }

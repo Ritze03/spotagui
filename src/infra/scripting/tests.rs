@@ -1651,6 +1651,7 @@ mod action_tests {
       id: "me-123".to_string(),
       display_name: None,
       country: None,
+      image_url: None,
     });
     let engine = ScriptEngine::new().unwrap();
     engine

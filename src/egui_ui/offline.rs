@@ -54,9 +54,16 @@ fn demo_party(scenario: &str) -> PartyView {
     shared_control: shared,
     available: true,
     error: None,
+    // The host and the first guest have a Spotify picture, the second guest has none (letters).
+    account_name: Some("Alex Rivera".to_owned()),
+    account_pic: Some(demo::cover_url(3)),
+    host_pic: Some(demo::cover_url(1)),
+    guest_pics: vec![Some(demo::cover_url(2)), None],
   };
   let none = PartyView {
     available: true,
+    account_name: Some("Alex Rivera".to_owned()),
+    account_pic: Some(demo::cover_url(3)),
     ..PartyView::default()
   };
   match scenario {
@@ -76,6 +83,7 @@ fn demo_party(scenario: &str) -> PartyView {
         "Tomás Reyes".to_owned(),
         "Bartholomew Maximilian Featherstonehaugh-Worthington the Third".to_owned(),
       ],
+      guest_pics: vec![None, Some(demo::cover_url(4)), Some(demo::cover_url(5))],
       ..none
     },
     "guest" => guest(false),
@@ -771,6 +779,8 @@ pub fn echo(snapshot: &mut Snapshot, action: &Action, now: Instant) {
         phase: PartyPhase::Hosting,
         code: DEMO_CODE.to_owned(),
         available: true,
+        account_name: snapshot.party.account_name.clone(),
+        account_pic: snapshot.party.account_pic.clone(),
         ..PartyView::default()
       });
     }
@@ -780,12 +790,17 @@ pub fn echo(snapshot: &mut Snapshot, action: &Action, now: Instant) {
         code: code.clone(),
         host_name: "Nia Okafor".to_owned(),
         available: true,
+        account_name: snapshot.party.account_name.clone(),
+        account_pic: snapshot.party.account_pic.clone(),
+        host_pic: Some(demo::cover_url(1)),
         ..PartyView::default()
       });
     }
     Action::LeaveParty => {
       snapshot.party = Arc::new(PartyView {
         available: true,
+        account_name: snapshot.party.account_name.clone(),
+        account_pic: snapshot.party.account_pic.clone(),
         ..PartyView::default()
       });
     }

@@ -21,13 +21,15 @@ The host sends `sync_state` every 2 s and after a guest's command; a guest sends
 | `title`, `dur` | host | title and length of the playing song |
 | `next`, `queued` | host | what plays after it (at most 20; tracks as bare ids, song files as their `spotify:local:` tags) and how many of those are queued by hand; absent while the host does not know it yet |
 | `from`, `by` | host | the name of the list that plays and the guest who started it (absent: the host) |
+| `who`, `pic` | host; `pic` also guest | the sender's Spotify display name (host only; never the account id) and profile picture address |
+| `members`, `pics` | host | the guests' names (at most 8) and, in the same order, each one's picture address (`""` for none); `pics` is a list of its own so an older guest still reads `members` as plain names |
 | `shuffle`, `repeat` | host | the host's modes (`off`, `track`, `context`) |
 | `list`, `at` | guest | a pick's list (the part around the song, at most 100) and the song's place in it |
 | `context`, `name` | guest | an album, artist or show to play as what it is (never a playlist), and the list's name |
 | `note` | host | for 10 s: a guest's song file the host did not have was skipped |
 | `seen` | guest | the host's song on the guest's screen when it sent a command |
 
-New command actions (`queue_tracks {tracks, front}`, `set_shuffle {on}`, `set_repeat {mode}`) go only to a host whose state carries `v`: an older one cannot read a message with an action it does not know.
+New command actions (`queue_tracks {tracks, front}`, `set_shuffle {on}`, `set_repeat {mode}`, `hello`) go only to a host whose state carries `v` (`hello`: 2 or more; `PARTY_VERSION` is 2): an older one cannot read a message with an action it does not know.
 
 The relay drops a message over 4096 characters without a word; `sync.rs:to_wire` cuts `next` and `list` (the songs farthest from the playing or picked one first) until it is under 3500. Everything in the object is bounded where it is read (`core/party_plan.rs:read_uri`, `read_list`; `clean_text` for names): a uri is one track, episode or `spotify:local:` entry of at most 300 characters, never a path.
 
@@ -99,6 +101,17 @@ Everyone controls: every request goes to the host, nothing acts on the guest's o
 - Play now on a row of the host's list at a guest: the host jumps there (`party_jump_to`: its own queue, a sorted list, or Spotify's queue); taking rows out is the host's alone.
 - Smart DJ, "Play next" of a whole list (context switch): wait until the guest leaves ("... waits until you leave the party"). The guest's Smart DJ does not tick while it follows.
 - Limits at the host (`party_plan::Limiter`): 10 requests per member in 5 s, seeks 30 apart. *Why:* a client that repeats a request must not keep the host's player busy.
+
+## Names and pictures
+
+*Why (the user):* "Can we take the spotify account name + profile picture for the party?"
+
+- The host puts its own `who` and `pic` and its guests' `pics` in every state (`party_profile.rs:party_share_profile`, also while it plays nothing). A guest sends one `hello` (action `hello`, its `pic`) once the host's state says `v` 2 and the room is Everyone controls; it goes again after joining again (`party_hello_again`). The host keeps the picture by the name the relay added (`from`), only for a name it lists as a guest, and drops it at `guest_left` unless another guest has that name.
+- *Why a guest's picture only travels in Everyone controls:* the relay (`worker-relay/src/index.ts`, `handleMessage`) passes a guest's message to the host only in shared control and knows no other type; it is not changed. In Host controls only the host's name and picture travel and guests show initials; switching to Everyone controls makes every guest say hello at its next host state. A relay that also passed a `hello` in Host controls would remove that limit.
+- *Why the pictures are separate from `members`:* a list of objects would break an older guest's read of the names.
+- *Security:* an address from another member is untrusted. `party_plan::read_pic` takes only `https`, no login, no port, at most 300 characters, no control character or space, and a host that is `*.scdn.co`, `*.spotifycdn.com`, `*.fbcdn.net` or `platform-lookaside.fbsbx.com` (not `i.scdn.co.evil.example`); anything else is dropped. The same check runs when it is sent, when it is read, and again in the window's cover cache, which never follows a redirect. Names go through `party_plan::shareable_name` (control characters out, 32 characters, never equal to the account id) and `clean_text`.
+- *Budget:* `to_wire` drops pictures before anything else when a state is too long (the last member's first, then the host's own), so names and the song list win.
+- Where the account's name and picture come from: `App.user` (`UserInfo.display_name`, `image_url`), loaded by `GetUser` from `GET me`; no extra Spotify call.
 
 ## The room
 

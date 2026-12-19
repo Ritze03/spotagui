@@ -543,7 +543,15 @@ pub fn show(
       at,
       &mut out.commands,
     ),
-    Page::Party => party::show(ui, view, &mut state.party, palette, at, &mut out.commands),
+    Page::Party => party::show(
+      ui,
+      view,
+      &mut state.party,
+      covers,
+      palette,
+      at,
+      &mut out.commands,
+    ),
     Page::Search(query) => search::show(
       ui,
       query,

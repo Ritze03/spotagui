@@ -105,6 +105,7 @@ pub fn user_info(id: &str) -> UserInfo {
     id: id.to_string(),
     display_name: Some("Test User".to_string()),
     country: None,
+    image_url: None,
   }
 }
 

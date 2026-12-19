@@ -118,6 +118,8 @@ impl App {
 
   pub(crate) fn user_mut(&mut self) -> &mut Option<UserInfo> {
     self.display_revisions.bump(DisplayDomain::Library);
+    // The party page offers the account's name and shows its picture.
+    self.display_revisions.bump(DisplayDomain::Party);
     &mut self.user
   }
 
