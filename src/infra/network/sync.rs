@@ -49,6 +49,19 @@ pub enum PlaybackAction {
   PlayTrack {
     uri: String,
   },
+  /// Songs for the host's queue (tracks as bare ids), at its front or its end. Sent only to a
+  /// host that speaks the `party` object: an older one cannot read the message at all.
+  QueueTracks {
+    tracks: Vec<String>,
+    front: bool,
+  },
+  SetShuffle {
+    on: bool,
+  },
+  /// `off`, `track` or `context`.
+  SetRepeat {
+    mode: String,
+  },
 }
 
 /// The song of a host that plays nothing a guest can follow. Why not an empty string: an older
@@ -99,6 +112,9 @@ pub struct PartyInfo {
   pub context: Option<String>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
+  /// The host's song on the sender's screen when it sent a command: a skip is meant for it.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub seen: Option<String>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]

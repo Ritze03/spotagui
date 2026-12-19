@@ -740,6 +740,9 @@ impl App {
   /// there. Returns whether a start was made.
   #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
   pub fn sorted_play_entry(&mut self, entry: usize, uri: &str) -> bool {
+    if self.party_guest_jump(uri) {
+      return true;
+    }
     let Some(session) = self.sorted.session.as_ref() else {
       return false;
     };

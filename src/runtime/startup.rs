@@ -1254,6 +1254,13 @@ async fn handle_mpris_events(
         mpris_manager.emit_seeked(new_position_ms as u64);
       }
       MprisEvent::SetShuffle(shuffle) => {
+        if app
+          .lock()
+          .await
+          .party_guest_ask(crate::core::app::GuestAsk::Shuffle(Some(shuffle)))
+        {
+          continue;
+        }
         #[cfg(feature = "streaming")]
         if let Some(ref player) = current_player {
           if let Err(e) = player.set_shuffle(shuffle) {
@@ -1294,6 +1301,18 @@ async fn handle_mpris_events(
           LoopStatusEvent::Track => RepeatState::Track,
           LoopStatusEvent::Playlist => RepeatState::Context,
         };
+        let setting = match repeat_state {
+          RepeatState::Off => crate::core::action::RepeatSetting::Off,
+          RepeatState::Track => crate::core::action::RepeatSetting::Track,
+          RepeatState::Context => crate::core::action::RepeatSetting::Context,
+        };
+        if app
+          .lock()
+          .await
+          .party_guest_ask(crate::core::app::GuestAsk::Repeat(Some(setting)))
+        {
+          continue;
+        }
         #[cfg(feature = "streaming")]
         if let Some(ref player) = current_player {
           if let Err(e) = player.set_repeat_mode(repeat_state) {

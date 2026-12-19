@@ -34,6 +34,9 @@ impl App {
   /// playlist or album.
   #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
   pub fn request_context_switch(&mut self, uri: String, name: String) -> bool {
+    if self.party_guest_refuses("Playing a list next") {
+      return false;
+    }
     if !is_switchable(&uri) {
       return false;
     }

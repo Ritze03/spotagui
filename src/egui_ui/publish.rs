@@ -1576,6 +1576,9 @@ fn queue_view(app: &App, scanned: &[TrackInfo]) -> QueueView {
       },
       manual: host.queued,
       loaded: host.next.is_some(),
+      // Play now on a row asks the host to jump there.
+      editable: true,
+      shared: true,
       party: app.party_list_label(),
       ..QueueView::default()
     };
@@ -1601,6 +1604,7 @@ fn queue_view(app: &App, scanned: &[TrackInfo]) -> QueueView {
       .map(|switch| (switch.uri.clone(), switch.name.clone())),
     locals: Vec::new(),
     party: app.party_list_label(),
+    shared: false,
   };
   // A mixed playlist's local songs at the place where they will play.
   if let Some(next) = app.mixed_upcoming(&queue_locals::context_uris(&view)) {

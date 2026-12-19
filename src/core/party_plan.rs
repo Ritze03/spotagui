@@ -152,6 +152,87 @@ impl Loaded {
   }
 }
 
+/// The most songs the host's queue takes from guests (its own songs count too).
+pub(crate) const GUEST_QUEUE_MAX: usize = 200;
+/// Requests a member may send in [`RATE_WINDOW`]; seeks are counted apart.
+const RATE_MAX: usize = 10;
+const SEEK_RATE_MAX: usize = 30;
+const RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+/// A skip for a song that changed this recently is late (another member's skip moved it).
+const SKIP_LATE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How many requests each member sent lately.
+#[derive(Debug, Default)]
+pub(crate) struct Limiter {
+  sent: std::collections::HashMap<(String, bool), std::collections::VecDeque<std::time::Instant>>,
+}
+
+impl Limiter {
+  pub(crate) fn admit(&mut self, member: &str, seek: bool, now: std::time::Instant) -> bool {
+    if self.sent.len() > 64 {
+      self.sent.clear();
+    }
+    let max = if seek { SEEK_RATE_MAX } else { RATE_MAX };
+    let sent = self.sent.entry((member.to_string(), seek)).or_default();
+    while sent
+      .front()
+      .is_some_and(|at| now.saturating_duration_since(*at) >= RATE_WINDOW)
+    {
+      sent.pop_front();
+    }
+    if sent.len() >= max {
+      return false;
+    }
+    sent.push_back(now);
+    true
+  }
+}
+
+/// The host's memory for skips: when its song last changed, and the last skip that counted (who,
+/// for which song, when).
+#[derive(Debug, Default)]
+pub(crate) struct Skip {
+  song: Option<(String, std::time::Instant)>,
+  last: Option<(String, Option<String>, std::time::Instant)>,
+}
+
+impl Skip {
+  pub(crate) fn song_is(&mut self, uri: Option<&str>, now: std::time::Instant) {
+    if self.song.as_ref().map(|(song, _)| song.as_str()) != uri {
+      self.song = uri.map(|uri| (uri.to_string(), now));
+    }
+  }
+
+  /// Whether a skip of `member` for the song `seen` counts while `now_song` plays. Quick presses
+  /// of one member all count; a second member's skip for a song someone skipped a moment ago
+  /// does not, nor one for a song that just changed (an older guest says no song: it counts
+  /// unless the same song was just skipped).
+  pub(crate) fn counts(
+    &mut self,
+    member: &str,
+    seen: Option<&str>,
+    now_song: Option<&str>,
+    now: std::time::Instant,
+  ) -> bool {
+    self.song_is(now_song, now);
+    let recent = |at: std::time::Instant| now.saturating_duration_since(at) < SKIP_LATE;
+    let meant = seen.or(now_song).map(str::to_owned);
+    let counts = match &self.last {
+      Some((last, _, at)) if last == member && recent(*at) => true,
+      Some((_, song, at)) if recent(*at) && *song == meant => false,
+      _ => match seen {
+        None => true,
+        Some(seen) if Some(seen) == now_song => true,
+        Some(_) => !self.song.as_ref().is_some_and(|(_, at)| recent(*at)),
+      },
+    };
+    if counts {
+      self.last = Some((member.to_string(), meant, now));
+    }
+    counts
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -231,6 +312,40 @@ mod tests {
     );
     let unique: std::collections::HashSet<_> = list.iter().collect();
     assert_eq!(unique.len(), list.len());
+  }
+
+  #[test]
+  fn two_members_skipping_the_same_song_skip_one_song() {
+    let t0 = std::time::Instant::now();
+    let at = |s: u64| t0 + std::time::Duration::from_millis(s);
+    let mut skip = Skip::default();
+    skip.song_is(Some("a"), t0);
+    assert!(skip.counts("Ana", Some("a"), Some("a"), at(10_000)));
+    // Ben saw song a too, but it is b now: late.
+    assert!(!skip.counts("Ben", Some("a"), Some("b"), at(10_300)));
+    // Ana presses again on b before her screen shows it: hers count.
+    assert!(skip.counts("Ana", Some("a"), Some("b"), at(10_600)));
+    // Long after a change, a skip for an old song is a real one (a slow screen).
+    skip.song_is(Some("c"), at(11_000));
+    assert!(skip.counts("Ben", Some("x"), Some("c"), at(20_000)));
+    // Two at once, before the host's player moved: one song.
+    assert!(skip.counts("Ana", Some("c"), Some("c"), at(30_000)));
+    assert!(!skip.counts("Ben", Some("c"), Some("c"), at(30_010)));
+    // An older guest says nothing: it counts.
+    assert!(skip.counts("Old", None, Some("d"), at(40_000)));
+  }
+
+  #[test]
+  fn a_member_that_floods_the_host_is_held_back_and_seeks_count_apart() {
+    let t0 = std::time::Instant::now();
+    let mut limiter = Limiter::default();
+    for _ in 0..RATE_MAX {
+      assert!(limiter.admit("Ana", false, t0));
+    }
+    assert!(!limiter.admit("Ana", false, t0));
+    assert!(limiter.admit("Ben", false, t0));
+    assert!(limiter.admit("Ana", true, t0));
+    assert!(limiter.admit("Ana", false, t0 + RATE_WINDOW));
   }
 
   #[test]

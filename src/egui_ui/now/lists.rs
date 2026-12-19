@@ -619,7 +619,7 @@ pub fn queue(
       // own rows (see `remove_entry`).
       let playable = entry.is_some();
       let removable = match entry {
-        Some(Entry::Spotify(_)) => i < queue.context_start(),
+        Some(Entry::Spotify(_)) => i < queue.context_start() && !queue.shared,
         Some(Entry::Local) => false,
         other => other.is_some(),
       };

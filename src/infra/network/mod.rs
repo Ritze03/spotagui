@@ -1987,15 +1987,15 @@ impl Network {
     info: Option<sync::PartyInfo>,
   ) {
     log::debug!("[party] guest sends command {action:?}");
+    let seen = self.app.lock().await.party_seen();
     let msg = sync::SyncMessage::PlaybackCommand {
       action,
       from: None,
-      party: info.map(|info| {
-        Box::new(sync::PartyInfo {
-          v: crate::core::app::PARTY_VERSION,
-          ..info
-        })
-      }),
+      party: Some(Box::new(sync::PartyInfo {
+        v: crate::core::app::PARTY_VERSION,
+        seen,
+        ..info.unwrap_or_default()
+      })),
     };
     if let Some(conn) = &mut self.party_connection {
       if let Err(e) = conn.send(&msg).await {
@@ -2256,15 +2256,37 @@ impl Network {
       return;
     }
 
-    // Plain Spotify events, not the `App` key chains: a host's Next through
-    // `App::next_track` would hand the sink to its own queue and lock the
-    // party out.
+    let seek = matches!(action, sync::PlaybackAction::Seek { .. });
+    if !app.party_host_admits(from.as_deref(), seek) {
+      return;
+    }
+    let skip = matches!(
+      action,
+      sync::PlaybackAction::NextTrack
+        | sync::PlaybackAction::PrevTrack
+        | sync::PlaybackAction::ForcePrevTrack
+    );
+    if skip && !app.party_host_skip_counts(from.as_deref(), party.seen.as_deref()) {
+      app.dispatch(IoEvent::SyncPlayback);
+      return;
+    }
+    // Skips go through the host's own key chains: a guest's Next does what the host's does (its
+    // own queue, a mixed or sorted list keep their order). Play and pause stay plain events.
     match action {
       sync::PlaybackAction::Play => app.dispatch(IoEvent::StartPlayback(None, None, None)),
       sync::PlaybackAction::Pause => app.dispatch(IoEvent::PausePlayback),
-      sync::PlaybackAction::NextTrack => app.dispatch(IoEvent::NextTrack),
-      sync::PlaybackAction::PrevTrack => app.dispatch(IoEvent::PreviousTrack),
-      sync::PlaybackAction::ForcePrevTrack => app.dispatch(IoEvent::ForcePreviousTrack),
+      sync::PlaybackAction::NextTrack => {
+        app.apply(crate::core::action::Action::NextTrack);
+      }
+      sync::PlaybackAction::PrevTrack => {
+        app.apply(crate::core::action::Action::PreviousTrack);
+      }
+      sync::PlaybackAction::ForcePrevTrack => {
+        app.apply(crate::core::action::Action::ForcePreviousTrack);
+      }
+      sync::PlaybackAction::QueueTracks { tracks, front } => app.party_host_queue(&tracks, front),
+      ref mode @ (sync::PlaybackAction::SetShuffle { .. }
+      | sync::PlaybackAction::SetRepeat { .. }) => app.party_host_mode(mode),
       sync::PlaybackAction::Seek { position_ms } => {
         if let Ok(position_ms) = u32::try_from(position_ms) {
           app.party_host_seek(position_ms);

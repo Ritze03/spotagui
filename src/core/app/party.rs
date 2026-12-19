@@ -329,6 +329,11 @@ impl App {
       self.party_set_provider(info.name.clone(), by, &[], Some(context));
       return;
     }
+    // A song of the list that plays (a row of the Queue tab, or a search hit that is next
+    // anyway): the host jumps there and the list stays.
+    if info.list.is_empty() && self.party_jump_to(&uri) {
+      return;
+    }
     let mut at = None;
     let mut list = Vec::new();
     for (place, song) in info.list.iter().take(LIST_MAX).enumerate() {
@@ -681,6 +686,8 @@ struct Parked {
 pub(crate) struct PartyFollowState {
   /// What is shared about the list that plays.
   pub(super) list: super::party_list::ListState,
+  /// A host's memory of guests' requests.
+  pub(super) commands: super::party_commands::CommandState,
   /// The drift correction a guest issued: the host's place it sought to, and when.
   follow: Option<(u64, Instant)>,
   /// The seek a shared-control guest sent to the host, and when; host states older than it
@@ -701,7 +708,7 @@ pub(crate) struct PartyFollowState {
   /// The last guest's pick this host started, and when.
   pub(super) picked: Option<(String, Instant)>,
   /// The version of the `party` object in the host's last state; 0 for an older host.
-  host_v: u8,
+  pub(super) host_v: u8,
   /// The smallest `now - sent` seen: the clock skew plus the least latency.
   clock_floor_ms: Option<i64>,
 }

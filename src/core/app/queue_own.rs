@@ -89,6 +89,16 @@ impl App {
   /// plays before an earlier one). Returns how many were queued.
   #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
   pub fn queue_next_many(&mut self, tracks: Vec<TrackInfo>) -> usize {
+    // A party guest sends the whole selection as one request.
+    if self.party_guest_ask(GuestAsk::Queue {
+      uris: tracks
+        .iter()
+        .filter_map(|track| track.uri.clone())
+        .collect(),
+      front: true,
+    }) {
+      return 0;
+    }
     let mut queued = 0;
     // Last to first at the front: the selection ends up in row order.
     for track in tracks.into_iter().rev() {

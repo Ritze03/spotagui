@@ -3,6 +3,7 @@
 //! and their Spotify players are replaced by [`Player`], which does what the engine's events ask.
 //! Nothing here reaches a real relay or Spotify.
 
+use super::sync::PlaybackAction;
 use super::*;
 use crate::core::action::Action;
 use crate::core::app::QueueState;
@@ -446,6 +447,22 @@ impl Member {
         }
         IoEvent::Shuffle(on) => self.player.shuffle = on,
         IoEvent::AddItemToQueue(uri) => self.player.queue.push(uri),
+        IoEvent::PlayQueueEntry(uri, _) => {
+          self.player.position_ms = 0;
+          if let Some(at) = self.player.queue.iter().position(|u| *u == uri) {
+            self.player.queue.drain(..=at);
+            self.player.queued_now = Some(uri);
+          } else if let Some(at) = self
+            .player
+            .list
+            .iter()
+            .skip(self.player.at)
+            .position(|u| *u == uri)
+          {
+            self.player.queued_now = None;
+            self.player.at += at;
+          }
+        }
         IoEvent::Repeat(state) => {
           self.player.repeats_one = state == rspotify::model::RepeatState::Track;
         }
@@ -986,4 +1003,131 @@ async fn a_sorted_list_of_the_host_is_the_rooms_and_a_guests_own_never_leaks_int
     .collect();
   assert_eq!(own, [song(80)]);
   assert_eq!(app.sorted_order(), None);
+}
+
+// ---- guests' requests ----
+
+#[tokio::test]
+async fn two_guests_pressing_next_for_the_same_song_skip_one_song() {
+  let (relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::SharedControl).await;
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  host_plays(members, songs(1..9), 0).await;
+  round(members).await;
+  members[1].apply(Action::NextTrack).await;
+  members[2].apply(Action::NextTrack).await;
+  settle(members).await;
+  round(members).await;
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(2)));
+  }
+  let commands = relay
+    .room()
+    .wire
+    .iter()
+    .filter(|m| m.contains("next_track"))
+    .count();
+  assert_eq!(commands, 2, "both were sent, one counted");
+  // Ana presses twice quickly: she means two songs.
+  members[1].apply(Action::NextTrack).await;
+  members[1].apply(Action::NextTrack).await;
+  settle(members).await;
+  round(members).await;
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(4)));
+  }
+}
+
+#[tokio::test]
+async fn a_guest_queues_shuffles_and_jumps_through_the_host() {
+  let (_relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::SharedControl).await;
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  host_plays(members, songs(1..9), 0).await;
+  members[1]
+    .apply(Action::QueueTrack(track_info(&song(60))))
+    .await;
+  members[1]
+    .app
+    .lock()
+    .await
+    .queue_next_many(vec![track_info(&song(61)), track_info(&song(62))]);
+  settle(members).await;
+  tokio::time::sleep(Duration::from_millis(260)).await;
+  round(members).await;
+  // Nothing went into Ana's own queue; the host's has them, named.
+  assert!(members[1].app.lock().await.native_queue.is_empty());
+  // The bench's player is a remote device, whose queue has no front: all three are next.
+  let mut next = members[0].next().await[..3].to_vec();
+  next.sort();
+  assert_eq!(next, [song(60), song(61), song(62)]);
+  assert_one_list(members, "by the host").await;
+  let rows = members[2].app.lock().await.party_host_rows();
+  assert_eq!(
+    rows[0].name,
+    format!("Song {}", rows[0].uri.clone().unwrap())
+  );
+
+  members[2].apply(Action::ToggleShuffle).await;
+  settle(members).await;
+  round(members).await;
+  assert!(members[0].player.shuffle);
+  assert!(
+    members[1]
+      .app
+      .lock()
+      .await
+      .party_host_list()
+      .unwrap()
+      .shuffle
+  );
+  assert!(!members[1].player.shuffle);
+
+  // Play now on the host's third row at Ben: the host jumps there, its list stays.
+  members[2]
+    .app
+    .lock()
+    .await
+    .play_spotify_queue_entry(song(60), 2);
+  settle(members).await;
+  tokio::time::sleep(Duration::from_millis(260)).await;
+  round(members).await;
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(60)));
+  }
+}
+
+#[tokio::test]
+async fn host_controls_keeps_a_guests_queue_and_modes_at_home_and_sends_nothing() {
+  let (relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::HostOnly).await;
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  host_plays(members, songs(1..9), 0).await;
+  let sent = relay.room().wire.len();
+  members[1]
+    .apply(Action::QueueTrack(track_info(&song(60))))
+    .await;
+  members[1].apply(Action::ToggleShuffle).await;
+  members[1].apply(Action::CycleRepeat).await;
+  settle(members).await;
+  assert!(relay.room().wire[sent..]
+    .iter()
+    .all(|m| m.contains("sync_state")));
+  assert!(members[1].app.lock().await.native_queue.is_empty());
+  assert!(!members[1].player.shuffle);
+  assert!(!members[0].player.shuffle);
+}
+
+#[tokio::test]
+async fn a_guest_that_floods_the_host_moves_it_only_so_far() {
+  let (_relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::SharedControl).await;
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  host_plays(members, songs(1..60), 0).await;
+  for _ in 0..40 {
+    members[1]
+      .app
+      .lock()
+      .await
+      .dispatch(IoEvent::PartyPlaybackCommand(PlaybackAction::NextTrack));
+  }
+  settle(members).await;
+  let at = members[0].player.at;
+  assert!((1..=10).contains(&at), "{at}");
 }

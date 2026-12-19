@@ -5,7 +5,7 @@
 //! keybinding, so native-streaming fast paths and throttling/coalescing are
 //! automatically honoured.
 
-use crate::core::app::{ActiveBlock, App, RouteId};
+use crate::core::app::{ActiveBlock, App, GuestAsk, RouteId};
 use crate::core::plugin_api;
 use crate::infra::network::sync::PartyPick;
 use crate::infra::network::IoEvent;
@@ -45,6 +45,8 @@ impl App {
       Action::SetVolume(v) => self.set_volume_percent(v),
       Action::VolumeUp => self.increase_volume(),
       Action::VolumeDown => self.decrease_volume(),
+      Action::SetShuffle(desired) if self.party_guest_ask(GuestAsk::Shuffle(Some(desired))) => {}
+      Action::SetRepeat(setting) if self.party_guest_ask(GuestAsk::Repeat(Some(setting))) => {}
       Action::SetShuffle(desired) => {
         let current = plugin_api::playback_state(self)
           .map(|p| p.shuffle)

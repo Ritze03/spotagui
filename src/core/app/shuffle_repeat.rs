@@ -155,6 +155,9 @@ impl App {
   }
 
   pub fn shuffle(&mut self) {
+    if self.party_guest_ask(GuestAsk::Shuffle(None)) {
+      return;
+    }
     // A file of a mixed playlist plays: the shuffle belongs to the playlist, whatever kind of
     // song is on, so it is not the decoded flag that toggles.
     if self.mixed_set_shuffle(None) {
@@ -231,6 +234,9 @@ impl App {
   }
 
   pub fn repeat(&mut self) {
+    if self.party_guest_ask(GuestAsk::Repeat(None)) {
+      return;
+    }
     // Decoded (non-Spotify) sources have no `current_playback_context`; cycle the
     // player-global decoded repeat instead, mirroring Spotify's
     // Off -> Repeat All -> Repeat One -> Off.

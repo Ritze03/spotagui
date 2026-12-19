@@ -24,6 +24,9 @@ The host sends `sync_state` every 2 s and after a guest's command; a guest sends
 | `shuffle`, `repeat` | host | the host's modes (`off`, `track`, `context`) |
 | `list`, `at` | guest | a pick's list (the part around the song, at most 100) and the song's place in it |
 | `context`, `name` | guest | an album, artist or show to play as what it is (never a playlist), and the list's name |
+| `seen` | guest | the host's song on the guest's screen when it sent a command |
+
+New command actions (`queue_tracks {tracks, front}`, `set_shuffle {on}`, `set_repeat {mode}`) go only to a host whose state carries `v`: an older one cannot read a message with an action it does not know.
 
 The relay drops a message over 4096 characters without a word; `sync.rs:to_wire` cuts `next` and `list` (the songs farthest from the playing or picked one first) until it is under 3500. Everything in the object is bounded where it is read (`core/party_plan.rs:read_uri`, `read_list`; `clean_text` for names): a uri is one track, episode or `spotify:local:` entry of at most 300 characters, never a path.
 
@@ -68,6 +71,17 @@ Put aside while it follows (`party_park`) and given back on every way out (`part
 
 - Everyone controls: the picked song is sent to the host with its list (see One list for everyone), nothing starts locally. Host controls: refused with the status. An older host plays the song alone, as before.
 - The same pick again within 2 s is the same start, and for 12 s after a pick the host's own queue does not answer a track change with a corrective start (`party_host_pick`, `party_pick_settles`). *Why:* a song must not begin again at the host because a late report looked like a wrong one.
+
+## A guest's requests (`core/app/party_commands.rs`)
+
+Everyone controls: every request goes to the host, nothing acts on the guest's own player. Host controls: refused with "The host controls playback", nothing is sent.
+
+- Next, Previous: the host runs them through its own key chains (`Action::NextTrack` and so on), so its own queue, a mixed or a sorted list keep their order, the same as the host's own key. *Why a guest says `seen`:* two members pressing Next for one song skip one song. One member's quick presses all count; another member's skip for a song skipped a moment ago does not, nor one for a song that changed in the last 5 s (`party_plan::Skip`).
+- Add to queue, Play next (one request for a whole selection): the songs go into the host's own queue (`party_host_queue`, at most 200 there), named once read (`GetPartyTracks` at the host). They stay in the host's queue like its own songs, also when the party ends.
+- Shuffle and repeat buttons, keys and MPRIS: the guest asks for the host's state flipped or set (`set_shuffle`, `set_repeat`); the buttons show the host's.
+- Play now on a row of the host's list at a guest: the host jumps there (`party_jump_to`: its own queue, a sorted list, or Spotify's queue); taking rows out is the host's alone.
+- Smart DJ, "Play next" of a whole list (context switch): wait until the guest leaves ("... waits until you leave the party"). The guest's Smart DJ does not tick while it follows.
+- Limits at the host (`party_plan::Limiter`): 10 requests per member in 5 s, seeks 30 apart. *Why:* a client that repeats a request must not keep the host's player busy.
 
 ## The player Spotify does not know (404)
 

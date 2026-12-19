@@ -196,6 +196,9 @@ impl App {
   /// once and refetched. UNVERIFIED against a real Soloist. Returns whether it was dispatched.
   #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
   pub fn play_spotify_queue_entry(&mut self, uri: String, index: usize) -> bool {
+    if self.party_guest_jump(&uri) {
+      return true;
+    }
     if !self.spotify_queue_is_editable() {
       return false;
     }
@@ -210,6 +213,9 @@ impl App {
   /// refetched. UNVERIFIED against a real Soloist. Returns whether it was dispatched.
   #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
   pub fn remove_spotify_queue_entry(&mut self, uri: String, index: usize) -> bool {
+    if self.party_guest_refuses("Taking songs out of the queue") {
+      return false;
+    }
     if !self.spotify_queue_is_editable() {
       return false;
     }
@@ -261,6 +267,12 @@ impl App {
 
   /// Add an item to the Spotify Web API queue of the active device.
   pub(crate) fn add_to_spotify_queue(&mut self, uri: String) {
+    if self.party_guest_ask(GuestAsk::Queue {
+      uris: vec![uri.clone()],
+      front: false,
+    }) {
+      return;
+    }
     if self.apple_music_owns_playback() || uri.starts_with("applemusic:") {
       self.set_status_message(self.strings().status.app.music_cannot_queue, 4);
       return;
@@ -294,6 +306,13 @@ impl App {
   }
 
   fn queue_track(&mut self, track: TrackInfo, front: bool) -> bool {
+    // A party guest's songs go to the host's queue, the room's.
+    if self.party_guest_ask(GuestAsk::Queue {
+      uris: track.uri.iter().cloned().collect(),
+      front,
+    }) {
+      return false;
+    }
     // Music keeps its own queue, which spotatui can't reach.
     if self.apple_music_owns_playback() {
       self.set_status_message(self.strings().status.app.music_cannot_queue, 4);

@@ -116,6 +116,10 @@ id never leaves), and `GetPartyTracks` reads the names of the host's next songs;
 pump behind the auth gate (a party needs Spotify), on no lane and are no transport. The host's list
 (`next`, `from`, `by`) is built by `core/app/party_list.rs`; the pure rules (what goes on the wire,
 the 100-song window, a guest's one-song queue correction) are `core/party_plan.rs`.
+Guests' other requests (queue, shuffle, repeat, skips with the song they saw) are
+`PlaybackAction::{QueueTracks, SetShuffle, SetRepeat}` and are answered in
+`core/app/party_commands.rs`; a host runs a guest's skip through its own `Action` chain, and limits
+each member's requests.
 
 Seeking (`core/app/party.rs`, `core/app/seek.rs`): a guest's drift (> 3 s) is corrected by
 `follow_seek` through `App::party_seek_player`, which records the seek like a user's (progress,

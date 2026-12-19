@@ -290,6 +290,10 @@ pub struct QueueView {
   /// (`App::party_list_label`).
   #[serde(default)]
   pub party: Option<String>,
+  /// The rows are a party host's list at a guest: they can be played (the host jumps there),
+  /// never taken out.
+  #[serde(default)]
+  pub shared: bool,
 }
 
 /// A local song listed in the continuation of the Queue tab.

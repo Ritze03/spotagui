@@ -155,7 +155,11 @@ impl App {
       return false;
     }
     list.looked_at = Some(Instant::now());
-    let now = shared_part(&self.party_host_state());
+    let state = self.party_host_state();
+    if let SyncMessage::SyncState { track_uri, .. } = &state {
+      self.party_host_song_is(Some(track_uri));
+    }
+    let now = shared_part(&state);
     now.is_some() && now != self.party_seek.list.sent
   }
 
@@ -270,8 +274,19 @@ impl App {
 
   /// The names of the host's songs arrived.
   pub(crate) fn party_learn_tracks(&mut self, tracks: Vec<TrackInfo>) {
+    if matches!(&self.party_session, Some(s) if s.role == PartyRole::Host) {
+      // A guest's songs in the host's queue get their names.
+      for track in tracks {
+        for queued in self.native_queue.iter_mut() {
+          if queued.uri == track.uri && queued.id.is_none() {
+            *queued = track.clone();
+          }
+        }
+      }
+      return;
+    }
     let list = &mut self.party_seek.list;
-    if !matches!(&self.party_session, Some(s) if s.role == PartyRole::Guest) {
+    if self.party_session.is_none() {
       return;
     }
     for track in tracks {
@@ -465,7 +480,7 @@ fn shared_part(state: &SyncMessage) -> Option<(String, bool, PartyInfo)> {
 }
 
 /// A row for a song nothing is known of but its uri.
-fn unnamed_track(uri: &str) -> TrackInfo {
+pub(super) fn unnamed_track(uri: &str) -> TrackInfo {
   let tags = crate::core::local_entry::parse_uri(uri);
   let named = |text: &str| clean_text(text);
   TrackInfo {

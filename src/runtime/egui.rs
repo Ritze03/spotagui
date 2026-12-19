@@ -518,7 +518,10 @@ async fn serve_until_quit(
         mixed_read::kick(&mut app, &local.matcher(), &mixed_tx);
         publisher.publish(&app, now);
         local.publish(shared);
-        dj.tick(&mut app, &shared.snapshot(), now);
+        // A party guest plays the host's list: its Smart DJ waits until it leaves.
+        if !app.party_guest_follows() {
+          dj.tick(&mut app, &shared.snapshot(), now);
+        }
         dj.publish(shared);
         // A playlist page that is open whole teaches the membership record for free.
         if let Some(view) = shared.snapshot().collections.playlist.as_ref() {
@@ -631,6 +634,10 @@ async fn serve_until_quit(
       message = inbox.recv() => match message {
         Some(Inbound::Call(egui_ui::link::Call::SmartDj(on))) => {
           let mut app = app.lock().await;
+          if app.party_guest_refuses("The Smart DJ") {
+            publisher.publish(&app, Instant::now());
+            continue;
+          }
           dj.toggle(&mut app, &shared.snapshot(), on);
           dj.publish(shared);
           publisher.publish(&app, Instant::now());
@@ -640,7 +647,10 @@ async fn serve_until_quit(
           // (the page's `apply_page_action` only adds a guard against a page writing program paths).
           let mut app = app.lock().await;
           // While the Smart DJ order plays, Next goes down its order, not the playlist's.
-          if matches!(*action, Action::NextTrack) && dj.intercept_next(&mut app, &shared.snapshot()) {
+          if matches!(*action, Action::NextTrack)
+            && !app.party_guest_follows()
+            && dj.intercept_next(&mut app, &shared.snapshot())
+          {
             publisher.publish(&app, Instant::now());
             continue;
           }
