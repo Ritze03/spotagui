@@ -32,7 +32,7 @@ The host is the hub: its player is the clock, and what plays next is the host's 
 
 ## Song files
 
-A song from your music folder is shared by its tags only (artist, album, title and length), never by its path or file name. Every member looks for the same song in its own music folder the way local songs of Spotify playlists are matched, and plays its own copy. A guest without it stays silent for that song and is told which song it is; when the host does not have a song a guest picked, it is skipped for everyone and everyone is told. "Use local files" and "Play local songs" stay your own settings.
+A song from your music folder is shared by its tags only (artist, album, title and length), never by its path. An untagged file has its file name as its title, the way Spotify lists such a file in a playlist. Every member looks for the same song in its own music folder the way local songs of Spotify playlists are matched, and plays its own copy. A guest without it stays silent for that song and is told which song it is; when the host does not have a song a guest picked, it is skipped for everyone and everyone is told. "Use local files" and "Play local songs" stay your own settings.
 
 ## A broken connection
 
@@ -42,7 +42,7 @@ A guest whose connection breaks joins again by itself with the same code and nam
 
 | Mode | Behavior |
 | --- | --- |
-| **Host only** (default) | Only the host controls playback; guests follow. |
+| **Host only** (default) | Only the host controls playback; guests follow. A guest's seek, Next and Previous are refused; pause stays its own. |
 | **Shared control** | The host accepts playback commands from guests: play, pause, next, previous, picking a track (with its list), seeking (progress bar, seek keys, a click on a lyric line, media keys) and, in the desktop app, the queue, shuffle and repeat. The guest's own player moves at once and the host tells everyone the new place. A guest in **Host only** mode who tries to seek or pick is told "The host controls playback" and nothing moves. |
 
 ## While a party runs

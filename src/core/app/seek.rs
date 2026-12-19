@@ -62,6 +62,10 @@ impl App {
     if self.active_decoded_source() {
       if let Some(pos) = self.active_source_position_ms() {
         let new_progress = (pos as u32).saturating_add(self.user_config.behavior.seek_milliseconds);
+        // A song file in a party: the same party hooks as a Spotify seek.
+        if self.party_swallows_seek(new_progress) {
+          return;
+        }
         self.song_progress_ms = new_progress as u128;
         self.seek_ms = None;
         self.dispatch(IoEvent::Seek(new_progress));
@@ -140,6 +144,10 @@ impl App {
     if self.active_decoded_source() {
       if let Some(pos) = self.active_source_position_ms() {
         let new_progress = (pos as u32).saturating_sub(self.user_config.behavior.seek_milliseconds);
+        // A song file in a party: the same party hooks as a Spotify seek.
+        if self.party_swallows_seek(new_progress) {
+          return;
+        }
         self.song_progress_ms = new_progress as u128;
         self.seek_ms = None;
         self.dispatch(IoEvent::Seek(new_progress));
@@ -268,6 +276,11 @@ impl App {
   fn execute_source_seek(&mut self, position_ms: u32) {
     self.pending_source_seek = None;
     self.last_source_seek = Some(Instant::now());
+    // A song file in a party: a guest's seek also goes to the host (one past the end is the
+    // host's next song only), a host's is told to its guests at once.
+    if self.party_swallows_seek(position_ms) {
+      return;
+    }
     self.dispatch(IoEvent::Seek(position_ms));
   }
 

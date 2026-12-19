@@ -1015,6 +1015,13 @@ impl App {
     self.mixed_finish(why, true, false);
   }
 
+  /// A party guest follows its host: its own playlist session (and a start that waits for its
+  /// order) ends, so no file of its own starts at a song change of the host's.
+  pub(super) fn mixed_end_for_party(&mut self) {
+    self.mixed.pending = None;
+    self.mixed_end("a party guest follows its host");
+  }
+
   /// `release_sink`: take the decoded session of the file down. False only where the file's
   /// session is already gone and the claim is meant to stay (a user's stop). `keep_queue`: a new
   /// session follows at once, so queued files wait for it instead of being dropped.
@@ -1458,6 +1465,10 @@ impl App {
       return;
     };
     if !context.starts_with("spotify:playlist:") || !uri.starts_with("spotify:") {
+      return;
+    }
+    // A party guest's player plays the host's songs: no session of its own.
+    if self.party_parked_queue().is_some() {
       return;
     }
     if self.mixed_reading()
@@ -2844,6 +2855,19 @@ mod tests {
       IoEvent::StartPlayback(Some(context), Some(uris), Some(0))
         if context == LIST && uris == &[track(name)]
     )
+  }
+
+  #[test]
+  fn a_party_guest_ends_its_own_session_and_adopts_none_while_it_follows() {
+    let (mut app, rx) = adopted(two_in_a_row(), "r1");
+    app.party_park();
+    assert_eq!(app.mixed_context(), None);
+    // The guest's player is still in its own playlist: nothing starts a file of its own.
+    at(&mut app, spotify_obs("r2", 1_000));
+    at(&mut app, spotify_obs("r2", 0));
+    assert_eq!(app.mixed_context(), None);
+    assert_eq!(app.mixed_take_read(), None);
+    assert!(!drain(&rx).iter().any(|event| is_file_start(event, "r3")));
   }
 
   /// A session adopted from a playing Spotify song, as the tick does it.

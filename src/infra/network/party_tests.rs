@@ -39,6 +39,9 @@ struct Room {
   /// Every message that passed, with who sent it: what went over the wire.
   wire: Vec<String>,
   dropped: usize,
+  /// The next this many joins are refused after the upgrade, as the relay does when the old
+  /// connection of a guest still counts.
+  refuse: usize,
 }
 
 impl Room {
@@ -194,9 +197,15 @@ async fn serve(
         id,
         &serde_json::json!({"type": "room_created", "code": "ABC123", "control_mode": mode}),
       );
-    } else if room.host.is_none() {
+    } else if room.host.is_none() || room.refuse > 0 {
+      let message = if room.host.is_none() {
+        "Room not found"
+      } else {
+        room.refuse -= 1;
+        "Too many connections from your IP"
+      };
       let _ = out.send(Message::Text(
-        serde_json::json!({"type": "error", "message": "Room not found"})
+        serde_json::json!({"type": "error", "message": message})
           .to_string()
           .into(),
       ));
@@ -1341,4 +1350,67 @@ async fn a_host_that_stops_playing_stops_its_guests_once() {
   members[1].player.playing = true;
   round(members).await;
   assert!(members[1].player.playing);
+}
+
+#[tokio::test]
+async fn a_guest_the_relay_refuses_while_it_joins_again_tries_again_and_stays_in_the_party() {
+  let (relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::SharedControl).await;
+  ana.app.lock().await.native_queue = vec![track_info(&song(80))];
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  host_plays(members, songs(1..9), 0).await;
+  relay.room().refuse = 1;
+  relay.cut("Ana");
+  for _ in 0..30 {
+    settle(members).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+  }
+  round(members).await;
+  assert_eq!(relay.room().refuse, 0, "the first try was refused");
+  let app = members[1].app.lock().await;
+  assert_eq!(*app.party_status(), sync::PartyStatus::Joined);
+  assert!(app.party_session().is_some());
+  assert!(!app.party_rejoining());
+  assert!(app.api_error().is_empty(), "{:?}", app.api_error());
+  assert_eq!(app.status_message(), Some("Back in the party"));
+  assert_eq!(app.party_parked_queue().map(<[_]>::len), Some(1));
+}
+
+#[tokio::test]
+async fn a_host_controls_guest_cannot_skip_and_its_player_is_not_moved() {
+  let (_relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::HostOnly).await;
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  host_plays(members, songs(1..9), 0).await;
+  members[1].apply(Action::NextTrack).await;
+  settle(members).await;
+  assert_eq!(members[1].song(), Some(song(1)));
+  assert_eq!(members[0].song(), Some(song(1)));
+  let said = members[1]
+    .app
+    .lock()
+    .await
+    .status_message()
+    .map(str::to_owned);
+  assert!(said.is_some_and(|said| said.contains("host")));
+}
+
+#[tokio::test]
+async fn a_new_host_song_whose_list_is_not_known_yet_loads_alone() {
+  let (relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::HostOnly).await;
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  host_plays(members, songs(1..9), 0).await;
+  round(members).await;
+  // The host's first state of song 2 does not know its list yet.
+  let from = relay.room().host.unwrap();
+  relay
+    .room()
+    .handle(from, &host_state(&song(2), serde_json::json!({})));
+  settle(members).await;
+  for guest in &members[1..] {
+    let list = &guest.player.list;
+    assert_eq!(
+      list.iter().filter(|uri| **uri == song(2)).count(),
+      1,
+      "{list:?}"
+    );
+  }
 }

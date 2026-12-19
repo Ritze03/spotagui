@@ -790,6 +790,12 @@ pub(super) async fn shutdown_frontend(
   history_collector: crate::infra::history::HistoryCollectorHandle,
   restore_frontend: impl FnOnce(&mut Driver),
 ) {
+  // A party guest gives its player its own queue, shuffle and repeat back first, so what is
+  // saved below is its own. Best effort: the player hears what the pump sends in the wait.
+  if app.lock().await.party_leave_on_quit() {
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+  }
+
   // Capture the exact final position of a non-Spotify session on a graceful
   // quit (the throttled in-loop save is up to a few seconds stale). Done
   // synchronously before teardown so the player is still alive to read from.

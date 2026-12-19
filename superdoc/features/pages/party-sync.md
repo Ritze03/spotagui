@@ -42,7 +42,7 @@ The relay drops a message over 4096 characters without a word; `sync.rs:to_wire`
 - Not the host's song: one start, repeated after 6 s when it did not take, at most 3 times per host song.
 - A player that ran on into another song while the host stays is given 5 s, then brought back (`RUN_ON_GRACE`). *Why:* two players never end a song at the same moment.
 - The start begins at the host's place, paused when the host is, with shuffle and repeat off (`App::party_start`, `party_start_for`; `seek_to` and `initially_paused` in the play command, `LoadRequestOptions` for librespot). UNVERIFIED whether Soloist honours both; when it does not, the drift correction seeks once.
-- The age of a state is its time on the network (smallest clock difference seen in the party taken out) plus the time it waited here for the engine (`received`, stamped by the socket task).
+- The age of a state is its time on the network (the smallest clock difference among the last 30 states taken out, so an early wrong timestamp or a clock step ages out; a timestamp a day away counts as no delay) plus the time it waited here for the engine (`received`, stamped by the socket task).
 
 ## One list for everyone
 
@@ -52,20 +52,22 @@ The relay drops a message over 4096 characters without a word; `sync.rs:to_wire`
 - The host plays the list from the song (`App::party_host_pick`) and remembers who provided it (`party_set_provider`) until it starts something outside it (`party_note_start`). Its state then says `next`, `from` and `by`; a change of song, list or modes goes out within 250 ms (`party_share_due`, from the tick), not with the next 2 s state.
 - `next` is what the host's own Queue tab lists: its own queue, Spotify's hand-queued songs, then the continuation (a mixed playlist's with its song files, a sorted list's own order, else the player's list; `App::party_upcoming`).
 - A guest's Queue tab and its shuffle and repeat buttons show the host's (`party_host_list`, `party_host_rows`; names it does not hold are read once with `GetPartyTracks`). The heading is "Next from <list>, by <member>" (`party_list_label`), "by the host" when the host started it; the host sees the same heading while a guest's list plays.
-- A guest's player gets the host's song plus the host's next songs up to the first it cannot play (`party_list_to_load`), so it moves on by itself and gaplessly. When the host's next song changes (a queue edit, a reorder), only that one song is put into Spotify's queue (`party_plan::Loaded::correct`, `SetUserQueue`); the playing song is never restarted to load a new list. The host's repeat-one is set on the guest's player too; shuffle is not (the guest plays the host's order).
+- A guest's player gets the host's song plus the host's next songs up to the first it cannot play (`party_list_to_load`; only a `next` the host sent for this very song, `HostList::song`: right after a song change the host's first state may not know the new list, and the old one would load the song twice), so it moves on by itself and gaplessly. When the host's next song changes (a queue edit, a reorder), only that one song is put into Spotify's queue (`party_plan::Loaded::correct`, `SetUserQueue`); the playing song is never restarted to load a new list. The host's repeat-one is set on the guest's player too; shuffle is not (the guest plays the host's order).
 - A guest a few seconds behind the host at a song change rolls into the next song by itself when its player has it next and at most 4 s are left (`party_rolls_on`, at most 5 s). *Why:* starting it would cut the end of the song.
 - A blip remains in two cases: the host changes its next song in the last moment of a song (the push has not reached the guest's player yet), and a song file comes next or ends (a song file plays alone on a guest; the host's next state starts what follows, see Song files).
+- A mixed playlist session (`mixed_playlist.rs`) never runs on a guest that follows either: `party_park` ends it and none is adopted while parked, so no song file of its own starts at a host's song change.
 - A sorted list (`sorted_play.rs`) never runs on a guest that follows: `party_park` ends it and `sorted_tick` ends one that appears, so it cannot correct the host's order, and its handed next song never reaches the party's list or the guest's restored queue. A sorted list at the host is the room's list in its own order.
 
 ## A guest's own queue, shuffle and repeat
 
-Put aside while it follows (`party_park`) and given back on every way out (`party_unpark`, called by `set_party_session`): leaving, the host ending, a lost connection. What is saved to disk meanwhile is the guest's own queue and shuffle, so closing the app inside a party loses nothing. *Why:* an armed queue started its own songs at the host's song changes, and the guest's shuffle mixed the host's songs.
+Put aside while it follows (`party_park`) and given back on every way out (`party_unpark`, called by `set_party_session`): leaving, the host ending, a lost connection. What is saved to disk meanwhile is the guest's own queue and shuffle. Closing the app inside a party leaves it the same way (`party_leave_on_quit`, first in `shutdown_frontend`) and gives the pump 400 ms to tell the player; that part is best effort: a player that does not hear it in time keeps the party's shuffle-off, repeat-one or pushed song until the next start, while the saved queue and shuffle are the guest's own either way. *Why:* an armed queue started its own songs at the host's song changes, and the guest's shuffle mixed the host's songs.
 
 ## Seeking
 
 - Host seeks: guests follow within about a second. The host publishes a state once the seeking pauses (250 ms quiet, at most 1 s of steps), not one per step of a held key or drag. A guest seeks once, then waits 5 s for it to take; if it still did not, it tries again. A later, different jump by the host is followed at once.
 - Everyone controls: a guest's seek (bar, seek keys, lyric click, MPRIS SetPosition and Seek, Windows media keys) is sent as `PlaybackAction::Seek` and also moves the guest's own player and bar at once; host states from before the seek are ignored until one agrees with it. A seek past the end is the host's next track. The host seeks (`party_host_seek`) and publishes immediately.
-- Host controls: a guest's seek is refused with the status "The host controls playback"; nothing moves.
+- Host controls: a guest's seek, Next and Previous are refused with the status "The host controls playback"; nothing moves (play and pause stay the guest's own). Also while it plays its own copy of the host's song file.
+- A song file (a decoded source) seeks through the same party hooks (`party_swallows_seek` in the decoded branches of `seek.rs`); its length comes from `party_now`. MPRIS and Windows media keys go through `party_seek_gate`, which also keeps a relayed seek past the end from skipping the guest's own player.
 - *Why:* the state repeats every 2 s and the player (Soloist especially) reports a seek late, so a guest that judged each state alone seeked again and again, or was pulled back by a stale anchor.
 
 ## A guest's pick
@@ -77,12 +79,15 @@ Put aside while it follows (`party_park`) and given back on every way out (`part
 
 *Why (the user):* "if one client wants to play a local file, it should then check the same way we check playlists with local files if the other user has the same local file as well."
 
-- A song file never travels as a path or a file name: only as its tags, `spotify:local:<artist>:<album>:<title>:<seconds>`, the form a Spotify playlist holds it in (`party_entry_of`, from the music folder's list, or `party_playing_entry` from the playing song's tags).
+- A song file never travels as a path: only as its tags, `spotify:local:<artist>:<album>:<title>:<seconds>`, the form a Spotify playlist holds it in (`party_entry_of`, from the music folder's list, or `party_playing_entry` from the playing song's tags).
+- An untagged file has its file name (without folder or extension) for a title, as in Spotify playlists' local rows. *Why:* that is the only name another member's copy of the same untagged file can be matched by.
 - Every member finds its own copy with the matcher the playlists' local rows use (`egui_ui/local_match.rs`, "Use local files" and "Play local songs" applied); the runtime hands it to the engine with `App::set_party_files` whenever the folder or the switches change.
 - The host plays a file: its state names the tags; each guest plays its own copy (alone; the host's next state starts what follows) or, without one, is silent for the song and reads "You don't have '<title>' by <artist>. You're back with the next song." It never plays a Spotify song of the same name (it may be another recording).
 - A guest picks or queues a file: it goes as its tags. The host plays its own copy; without one it skips the song for the room, goes on with the next Spotify song of the guest's list, and every member reads "The host doesn't have '<title>' by <artist>, so it was skipped" (`note`).
 - The host's own mixed playlist (`mixed_playlist.rs`) is shared like any list: its song files are in `next` by their tags.
-- Not done: a guest's list that holds song files plays at the host without them (the host's mixed session needs the playlist's id, which is never sent); only a picked or queued file plays.
+- Play now on a song file row of the host's list at a guest: the host plays it from where its list holds it (`party_jump_to` with its own file), not a second time alone.
+- Not done: a guest's list that holds song files plays at the host without them (the host's mixed session needs the playlist's id, which is never sent); only a picked or queued file plays. A pick from the Local files page plays that one file at the host, not the rest of the page.
+- Not done: Liked Songs cannot be picked as a whole list (its collection context is not sent); a song of it plays with the list the window shows.
 
 ## A guest's requests (`core/app/party_commands.rs`)
 
@@ -97,8 +102,8 @@ Everyone controls: every request goes to the host, nothing acts on the guest's o
 
 ## The room
 
-- Members: the host's state names its guests (`members`, at most 8, cleaned), so every guest's page lists all of them (`party_take_members`; its own name once left out). Two guests may share a name.
-- A guest's broken connection (the socket task says `CONNECTION_LOST`): it joins again with its code and name, three tries 2, 4 and 6 s apart, with its session and its put-aside queue kept (`party_connection_lost`, `rejoin_party`); after that the party ends for it and its own queue is back. *Why:* a network change must not end the party. A host's broken connection ends its party with "Start a new party to go on" (the relay never gives a code back); the relay closes the room for its guests.
+- Members: the host's state names its guests (`members`, at most 8, cleaned), so every guest's page lists all of them (`party_take_members`; its own name once left out). Two guests may share a name: the host's list counts every join and takes one name out per leave, so a guest that joins again before its old connection's leave stays in it. A request made while a guest joins again is not kept: "Not sent: joining the party again".
+- A guest's broken connection (the socket task says `CONNECTION_LOST`): it joins again with its code and name, three tries 2, 4 and 6 s apart (it is back in only at the relay's `joined_room`; a refusal after the upgrade, such as a full room or the old connection still counting, is one failed try, `party_rejoining`), with its session and its put-aside queue kept (`party_connection_lost`, `rejoin_party`); after that the party ends for it and its own queue is back. *Why:* a network change must not end the party. A host's broken connection ends its party with "Start a new party to go on" (the relay never gives a code back); the relay closes the room for its guests.
 - A host that plays nothing a guest can follow for 3 s: a guest still on the room's song pauses, once (`party_host_idle`).
 
 ## The player Spotify does not know (404)

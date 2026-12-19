@@ -1857,11 +1857,9 @@ impl Network {
         tokio::spawn(sync::start_party_reader(read, incoming_tx));
         self.party_connection = Some(conn);
         self.party_incoming_rx = Some(incoming_rx);
-        let mut app = self.app.lock().await;
-        log::info!("[party] joined again");
-        app.set_party_status(sync::PartyStatus::Joined);
-        app.party_rejoined();
-        app.set_status_message("Back in the party".to_string(), 3);
+        // The relay may still refuse after the upgrade (a full room, a closed one, too many
+        // connections while the old one still counts): only its `joined_room` is a way back in.
+        log::info!("[party] connected again; waiting for the relay to let us in");
       }
       Err(e) => {
         log::info!("[party] joining again failed: {e}");
@@ -2066,6 +2064,11 @@ impl Network {
       if let Err(e) = conn.send(&msg).await {
         log::error!("Failed to send playback command: {}", e);
       }
+    } else {
+      // Between a broken connection and the way back in: nothing is kept for later.
+      self
+        .show_status_message("Not sent: joining the party again".to_string(), 4)
+        .await;
     }
   }
 
@@ -2125,13 +2128,19 @@ impl Network {
               session.control_mode = sync::ControlMode::from_wire(&mode);
             }
           }
+          if app.party_rejoining() {
+            log::info!("[party] joined again");
+            app.set_party_status(sync::PartyStatus::Joined);
+            app.party_rejoined();
+            app.set_status_message("Back in the party".to_string(), 3);
+          }
         }
         sync::SyncMessage::GuestJoined { name } => {
           let mut app = self.app.lock().await;
+          // A list with repeats: two guests may share a name, and a guest that joins again is in
+          // it twice until its old connection's leave arrives.
           if let Some(session) = app.party_session_mut() {
-            if !session.guests.contains(&name) {
-              session.guests.push(name.clone());
-            }
+            session.guests.push(name.clone());
           }
           let strings = app.strings();
           app.set_status_message(strings.status.infra.party_joined(&name), 3);
@@ -2189,6 +2198,12 @@ impl Network {
           } else {
             self.party_connection_lost().await;
           }
+          return;
+        }
+        // The relay refused a guest that joins again: one more try, not the end of the party.
+        sync::SyncMessage::Error { message } if self.app.lock().await.party_rejoining() => {
+          log::info!("[party] the relay refused joining again: {message}");
+          self.party_connection_lost().await;
           return;
         }
         sync::SyncMessage::Error { message } => {
@@ -2254,7 +2269,7 @@ impl Network {
     app.note_host_state();
     app.party_park();
     app.party_hear_note(party.note.as_deref());
-    let unnamed = app.party_take_list(&party);
+    let unnamed = app.party_take_list(&party, &track_uri);
     // A song file plays as this member's own copy, found the way a playlist's local rows are.
     let track_uri = if crate::core::local_entry::is_local_uri(&track_uri) {
       match app.party_file_of(&track_uri) {
@@ -3624,6 +3639,24 @@ mod tests {
       app.display_revisions().get(DisplayDomain::Party),
       before + 1
     );
+  }
+
+  #[tokio::test]
+  async fn guests_of_one_name_and_a_guest_that_joins_again_are_each_counted() {
+    let (app, _rx) = app_with_a_session();
+    let mut network = party_network(&app, sync::PartyRole::Host).await;
+    let joined = |name: &str| sync::SyncMessage::GuestJoined {
+      name: name.to_string(),
+    };
+    let left = |name: &str| sync::SyncMessage::GuestLeft {
+      name: name.to_string(),
+    };
+    // Two guests named alike, then one of them joins again before its old socket's leave.
+    for message in [joined("Ana"), joined("Ana"), joined("Ana"), left("Ana")] {
+      relay(&mut network, message).await;
+    }
+    let guests = app.lock().await.party_session().unwrap().guests.clone();
+    assert_eq!(guests, ["Ana", "Ana"]);
   }
 
   #[tokio::test]

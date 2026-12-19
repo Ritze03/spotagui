@@ -23,6 +23,9 @@ const ROLL_PATIENCE: Duration = Duration::from_secs(5);
 pub(crate) struct HostList {
   /// `None` while the host does not know it.
   pub next: Option<Vec<String>>,
+  /// The host's song `next` comes after. Why: right after a song change the host's first state
+  /// may not know the new list yet, and the old one would load the new song twice.
+  pub song: Option<String>,
   pub queued: usize,
   pub from: Option<String>,
   pub by: Option<String>,
@@ -230,7 +233,7 @@ impl App {
   // ---- a guest ----
 
   /// The host shared its list. Returns the ids of the tracks whose names are not known here.
-  pub(crate) fn party_take_list(&mut self, info: &PartyInfo) -> Vec<String> {
+  pub(crate) fn party_take_list(&mut self, info: &PartyInfo, song: &str) -> Vec<String> {
     if info.v == 0 {
       return Vec::new();
     }
@@ -254,8 +257,15 @@ impl App {
         Some("context") => Some(RepeatSetting::Context),
         _ => Some(RepeatSetting::Off),
       },
-      // A list that just started: what was shown stays until the host knows the new one.
-      next: next.or_else(|| self.party_seek.list.host.as_ref()?.next.clone()),
+      // The same song: what was shown stays until the host knows its list again. Another song:
+      // the old list is not this one's.
+      next: next.or_else(|| {
+        let shown = self.party_seek.list.host.as_ref()?;
+        (shown.song.as_deref() == Some(song))
+          .then(|| shown.next.clone())
+          .flatten()
+      }),
+      song: Some(song.to_string()),
     };
     if self.party_seek.list.host.as_ref() == Some(&host) {
       return Vec::new();
@@ -357,7 +367,9 @@ impl App {
     let mut list = vec![uri.to_string()];
     let host = self.party_seek.list.host.as_ref();
     // A song file plays alone: the host's next state brings the song after it.
+    // Only the list that belongs to this song: without one, the song alone.
     if let Some(next) = host
+      .filter(|host| host.song.as_deref() == Some(uri))
       .and_then(|host| host.next.as_ref())
       .filter(|_| party_plan::is_spotify(uri))
     {

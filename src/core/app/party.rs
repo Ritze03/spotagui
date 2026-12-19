@@ -32,6 +32,20 @@ impl App {
     self.display_revisions.bump(DisplayDomain::Playback);
   }
 
+  /// The app quits inside a party: a guest gives its player its own queue, shuffle and repeat
+  /// back and takes the song the party pushed into Spotify's queue out, as leaving does. `true`
+  /// when that sent something to the player, so the quit gives the pump a moment for it.
+  pub(crate) fn party_leave_on_quit(&mut self) -> bool {
+    if self.party_session.is_none() {
+      return false;
+    }
+    let parked = self.party_seek.parked.is_some();
+    log::info!("[party] the app quits inside a party");
+    self.set_party_status(PartyStatus::Disconnected);
+    self.set_party_session(None);
+    parked
+  }
+
   /// The live session for an in-place update; bumps the party revision when one exists.
   pub(crate) fn party_session_mut(&mut self) -> Option<&mut PartySession> {
     let session = self.party_session.as_mut()?;
@@ -203,6 +217,11 @@ impl App {
     })
   }
 
+  /// A guest is joining again after a broken connection (until the relay lets it in).
+  pub(crate) fn party_rejoining(&self) -> bool {
+    self.party_seek.rejoins > 0
+  }
+
   pub(crate) fn party_rejoined(&mut self) {
     self.party_seek.rejoins = 0;
   }
@@ -283,6 +302,7 @@ impl App {
     self.cancel_context_switch();
     // A list of its own that the window keeps in order would correct the host's.
     self.sorted_end("a party guest follows its host");
+    self.mixed_end_for_party();
     if !self.queue_pushed.is_empty() {
       self.queue_pushed.clear();
       if self.queue_delegating() {
@@ -368,7 +388,7 @@ impl App {
       0
     };
     Some(PartyStartAt {
-      position_ms: u32::try_from(begin.position_ms + waited).unwrap_or(0),
+      position_ms: u32::try_from(begin.position_ms.saturating_add(waited)).unwrap_or(0),
       paused: !begin.playing,
     })
   }
@@ -396,6 +416,10 @@ impl App {
     // A guest's song file: the host plays its own copy, or skips it for the room.
     if crate::core::local_entry::is_local_uri(&uri) {
       match self.party_file_of(&uri) {
+        // Play now on a row of the host's own list: it plays from there.
+        Some(file) if info.list.is_empty() && self.party_jump_to(&file) => {
+          self.party_seek.picked = Some((uri.clone(), Instant::now()));
+        }
         Some(file) => {
           log::info!("[party] host plays its copy of a guest's song file");
           self.party_seek.picked = Some((uri.clone(), Instant::now()));
@@ -407,7 +431,7 @@ impl App {
           let rest: Vec<String> = info
             .list
             .iter()
-            .skip(info.at.map_or(info.list.len(), |at| at + 1))
+            .skip(info.at.map_or(info.list.len(), |at| at.saturating_add(1)))
             .filter_map(|song| read_uri(song))
             .collect();
           if let Some(next) = rest.iter().find(|song| is_spotify(song)).cloned() {
@@ -524,6 +548,14 @@ impl App {
   /// A shared-control guest sends its transport to the host instead of playing it,
   /// while the host publishes playback the party follows.
   pub(crate) fn relay_party_transport(&mut self, action: PlaybackAction) -> bool {
+    // A guest in Host controls skips nothing: its player would only be put back.
+    if matches!(
+      action,
+      PlaybackAction::NextTrack | PlaybackAction::PrevTrack | PlaybackAction::ForcePrevTrack
+    ) && self.refuse_host_controls_guest()
+    {
+      return true;
+    }
     let relays = self.party_relays();
     if relays {
       self.dispatch(IoEvent::PartyPlaybackCommand(action));
@@ -550,7 +582,7 @@ impl App {
   pub(crate) fn refuse_host_controls_guest(&mut self) -> bool {
     let host_only_guest = self.party_session().is_some_and(|session| {
       session.role == PartyRole::Guest && session.control_mode == ControlMode::HostOnly
-    }) && !self.party_yields_to_local_playback();
+    }) && self.party_follows_host();
     if host_only_guest {
       self.set_status_message(self.strings().status.app.party_host_controls, 4);
     }
@@ -571,8 +603,8 @@ impl App {
     if self.refuse_host_controls_guest() {
       return true;
     }
-    self.note_party_seek(position_ms);
-    false
+    // A relayed seek past the end is the host's next song, not this player's own.
+    self.party_swallows_seek(position_ms)
   }
 
   /// [`Self::note_party_seek`] for a seek about to be executed locally; `true` when the host
@@ -582,7 +614,14 @@ impl App {
     self.note_party_seek(position_ms)
       && self
         .playing_duration_ms()
-        .is_some_and(|duration| position_ms >= duration)
+        .map(u64::from)
+        .or_else(|| {
+          self
+            .active_decoded_source()
+            .then(|| self.party_now().duration_ms)
+            .flatten()
+        })
+        .is_some_and(|duration| u64::from(position_ms) >= duration)
   }
 
   /// A seek reached the Spotify player (`position_ms`). A shared-control guest sends it to the
@@ -739,6 +778,10 @@ const SEEK_SYNC_QUIET: Duration = Duration::from_millis(250);
 const SEEK_SYNC_MAX: Duration = Duration::from_secs(1);
 /// The most a state's age is taken to be (ms); more is a clock that cannot be trusted.
 const MAX_TRANSIT_MS: i64 = 5000;
+/// How many host states the clock skew is taken from (about a minute of states).
+const CLOCK_WINDOW: usize = 30;
+/// A timestamp further than this from the own clock is ignored.
+const CLOCK_TRUST_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// The `party` object this version sends.
 pub(crate) const PARTY_VERSION: u8 = 1;
@@ -860,8 +903,10 @@ pub(crate) struct PartyFollowState {
   rejoins: u8,
   /// Since when the host has played nothing.
   idle_since: Option<Instant>,
-  /// The smallest `now - sent` seen: the clock skew plus the least latency.
-  clock_floor_ms: Option<i64>,
+  /// The latest `now - sent` values (at most [`CLOCK_WINDOW`]); their smallest is the clock skew
+  /// plus the least latency. A window, not an all-time minimum: one early wrong timestamp or a
+  /// clock step ages out instead of making every later state look old.
+  clock_seen: std::collections::VecDeque<i64>,
 }
 
 impl PartyFollowState {
@@ -877,10 +922,19 @@ impl PartyFollowState {
   }
 
   fn transit_ms(&mut self, now_ms: u64, sent_ms: u64) -> u64 {
-    let diff = now_ms as i64 - sent_ms as i64;
-    let floor = self.clock_floor_ms.map_or(diff, |floor| floor.min(diff));
-    self.clock_floor_ms = Some(floor);
-    (diff - floor).clamp(0, MAX_TRANSIT_MS) as u64
+    let diff = i64::try_from(now_ms)
+      .unwrap_or(i64::MAX)
+      .saturating_sub(i64::try_from(sent_ms).unwrap_or(i64::MAX));
+    // A timestamp a day away from this clock is not a clock skew: it is not believed.
+    if diff.unsigned_abs() > CLOCK_TRUST_MS {
+      return 0;
+    }
+    if self.clock_seen.len() >= CLOCK_WINDOW {
+      self.clock_seen.pop_front();
+    }
+    self.clock_seen.push_back(diff);
+    let floor = self.clock_seen.iter().copied().min().unwrap_or(diff);
+    diff.saturating_sub(floor).clamp(0, MAX_TRANSIT_MS) as u64
   }
 }
 
@@ -898,7 +952,7 @@ fn follow_seek(
 ) -> Option<u32> {
   let expected = |target: u64, at: Instant| {
     if playing {
-      target + now.saturating_duration_since(at).as_millis() as u64
+      target.saturating_add(now.saturating_duration_since(at).as_millis() as u64)
     } else {
       target
     }
@@ -1576,6 +1630,87 @@ mod tests {
     assert_eq!(state.transit_ms(114_030, 104_000), 0);
     // The cap stays.
     assert_eq!(state.transit_ms(130_000, 104_000), 5_000);
+  }
+
+  #[test]
+  fn an_early_wrong_timestamp_ages_out_and_a_hostile_one_is_ignored() {
+    let mut state = PartyFollowState::default();
+    // One state stamped 4 s in the future would make every later one look 4 s old.
+    assert_eq!(state.transit_ms(100_000, 104_000), 0);
+    for i in 0..CLOCK_WINDOW as u64 {
+      state.transit_ms(102_050 + i * 2_000, 102_000 + i * 2_000);
+    }
+    assert_eq!(state.transit_ms(200_050, 200_000), 0);
+    // Timestamps a day away (or at the ends of u64) change nothing.
+    assert_eq!(state.transit_ms(200_050, u64::MAX), 0);
+    assert_eq!(state.transit_ms(u64::MAX, 0), 0);
+    assert_eq!(state.transit_ms(202_090, 202_000), 40);
+  }
+
+  #[test]
+  fn a_media_key_seek_past_the_end_moves_only_the_host() {
+    let (mut shared, rx) = guest_at(0, ControlMode::SharedControl);
+    let past = shared.playing_duration_ms().unwrap() + 1;
+    assert!(
+      shared.party_seek_gate(past),
+      "the player does not skip by itself"
+    );
+    assert_eq!(events(&rx), [format!("relay seek {past}")]);
+  }
+
+  #[test]
+  fn a_host_controls_guest_playing_its_copy_of_the_hosts_file_is_still_refused() {
+    let (mut app, rx) = guest_at(0, ControlMode::HostOnly);
+    app.party_seek.host_v = PARTY_VERSION;
+    // Its own copy of the host's song file plays: the party is still the host's.
+    assert!(app.party_follows_host());
+    assert!(app.refuse_host_controls_guest());
+    app.next_track();
+    assert!(events(&rx).is_empty());
+  }
+
+  #[test]
+  fn quitting_inside_a_party_gives_a_guest_its_own_queue_and_shuffle_back() {
+    let (mut app, rx) = guest_at(0, ControlMode::SharedControl);
+    let mut context = track_context();
+    context.shuffle_state = true;
+    app.current_playback_context = Some(context);
+    app.native_queue = vec![crate::core::test_helpers::queued_track(TRACK, "Own")];
+    app.party_park();
+    assert!(app.native_queue.is_empty());
+    rx.try_iter().count();
+
+    assert!(app.party_leave_on_quit());
+    assert!(app.party_session().is_none());
+    assert_eq!(app.native_queue.len(), 1);
+    assert!(rx
+      .try_iter()
+      .any(|event| matches!(event, IoEvent::Shuffle(true))));
+    assert!(!app.party_leave_on_quit(), "once");
+  }
+
+  #[test]
+  fn hostile_places_do_not_overflow() {
+    let (mut app, _rx) = app_in_party(PartyRole::Host, ControlMode::SharedControl);
+    let info = crate::infra::network::sync::PartyInfo {
+      v: PARTY_VERSION,
+      list: vec!["spotify:local:A:B:C:1".to_string()],
+      at: Some(usize::MAX),
+      ..Default::default()
+    };
+    app.party_host_pick("spotify:local:A:B:C:1", &info, None);
+    app.party_seek.begin = Some(PartyStart {
+      uris: vec![TRACK.to_string()],
+      position_ms: u64::MAX,
+      playing: true,
+      at: Instant::now(),
+    });
+    assert_eq!(
+      app
+        .party_start_for(&[TRACK.to_string()])
+        .map(|at| at.position_ms),
+      Some(0)
+    );
   }
 
   // ---- following a track ----
