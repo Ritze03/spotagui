@@ -40,6 +40,7 @@ Picks, following, seeking and the messages are their own page: [Party sync](part
 
 ## Known limits
 
+- A guest's own songs, the Queue tab and the shuffle and repeat buttons show the host's while it follows ([Party sync](party-sync.md)); the guest list comes from the host's state, so every guest sees all members.
 - The engine side (relay, sync, control mode, guests) is upstream's: see `src/infra/network/AGENTS.md` ("Listening Party / sync"). The page never touches the connection.
 - The page sends the shared `Action::TogglePartyControlMode`; the engine's network layer works with the `IoEvent::SetPartyControlMode` that the network AGENTS file names.
 

@@ -2,7 +2,7 @@
 
 A **Listening Party** keeps the playback of a host and one or more guests in sync, so everyone hears the same track at the same position. spotatui connects them through a small WebSocket relay.
 
-Every participant needs a Spotify login, and Spotify in spotatui needs Premium. The party follows Spotify tracks only: while the host plays another source, the room stays open but the guests get nothing new.
+Every participant needs a Spotify login, and Spotify in spotatui needs Premium. The party follows Spotify tracks and, in the desktop app, song files from your music folder (see below). While the host plays another source (a radio, Apple Music), the room stays open; a guest that still plays the party's song pauses after a few seconds.
 
 ## Opening the party menu
 
@@ -20,12 +20,30 @@ Press `1`, `h` or `Enter` to start a party. spotatui creates a room on the relay
 
 Press `2` or `j`, type the 6-character code, then your display name (up to 32 characters), and press `Enter`. Your playback then follows the host. When your position drifts by more than about 3 seconds, spotatui seeks once and then gives the seek a few seconds to take, with the network delay taken into account (a clock that is off by itself is not mistaken for delay). If the host skips ahead inside the song, you follow within about a second. A song that your player lists under another id than the host's is still the same song and is not started again. `l` leaves the party.
 
+## Everyone hears the same list (desktop app)
+
+The host is the hub: its player is the clock, and what plays next is the host's list for everyone. Every member's Queue tab shows the same songs under "Next from <list>, by <member>" ("by the host" when the host started it). A guest's own queue, shuffle and repeat are put aside while it is in the party and come back when it leaves, when the host ends the party, or when the connection is lost; nothing of the party's is saved as your own queue.
+
+- A guest's pick in **Shared control** sends the whole list it was picked from (a playlist's songs, never its id), so the list plays on for everyone after it. The host's shuffle and repeat are the room's.
+- Each guest's player gets the host's next songs too, so songs change at the same moment without a restart. When the host changes what comes next, only that one song is handed to each guest's player.
+- Next and Previous of two members for the same song skip one song, not two.
+- Adding to the queue, Play next, shuffle and repeat go to the host. Play now on a row of the Queue tab makes the host jump there.
+- Smart DJ and "Play next" of a whole list wait until a guest leaves.
+
+## Song files
+
+A song from your music folder is shared by its tags only (artist, album, title and length), never by its path or file name. Every member looks for the same song in its own music folder the way local songs of Spotify playlists are matched, and plays its own copy. A guest without it stays silent for that song and is told which song it is; when the host does not have a song a guest picked, it is skipped for everyone and everyone is told. "Use local files" and "Play local songs" stay your own settings.
+
+## A broken connection
+
+A guest whose connection breaks joins again by itself with the same code and name (three tries). A host cannot get its code back: it is told and starts a new party; its guests get their own queue back.
+
 ## Control modes
 
 | Mode | Behavior |
 | --- | --- |
 | **Host only** (default) | Only the host controls playback; guests follow. |
-| **Shared control** | The host accepts playback commands from guests: play, pause, next, previous, picking a track and seeking (progress bar, seek keys, a click on a lyric line, media keys). The guest's own player moves at once and the host tells everyone the new place. A guest in **Host only** mode who tries to seek or pick is told "The host controls playback" and nothing moves. |
+| **Shared control** | The host accepts playback commands from guests: play, pause, next, previous, picking a track (with its list), seeking (progress bar, seek keys, a click on a lyric line, media keys) and, in the desktop app, the queue, shuffle and repeat. The guest's own player moves at once and the host tells everyone the new place. A guest in **Host only** mode who tries to seek or pick is told "The host controls playback" and nothing moves. |
 
 ## While a party runs
 

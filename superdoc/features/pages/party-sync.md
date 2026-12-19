@@ -95,6 +95,12 @@ Everyone controls: every request goes to the host, nothing acts on the guest's o
 - Smart DJ, "Play next" of a whole list (context switch): wait until the guest leaves ("... waits until you leave the party"). The guest's Smart DJ does not tick while it follows.
 - Limits at the host (`party_plan::Limiter`): 10 requests per member in 5 s, seeks 30 apart. *Why:* a client that repeats a request must not keep the host's player busy.
 
+## The room
+
+- Members: the host's state names its guests (`members`, at most 8, cleaned), so every guest's page lists all of them (`party_take_members`; its own name once left out). Two guests may share a name.
+- A guest's broken connection (the socket task says `CONNECTION_LOST`): it joins again with its code and name, three tries 2, 4 and 6 s apart, with its session and its put-aside queue kept (`party_connection_lost`, `rejoin_party`); after that the party ends for it and its own queue is back. *Why:* a network change must not end the party. A host's broken connection ends its party with "Start a new party to go on" (the relay never gives a code back); the relay closes the room for its guests.
+- A host that plays nothing a guest can follow for 3 s: a guest still on the room's song pauses, once (`party_host_idle`).
+
 ## The player Spotify does not know (404)
 
 A play can be answered "Requested entity was not found": Spotify does not know the device the command goes to, or ours it comes from (likely, not proven). `infra/spotify/player.rs:command` logs which of the two the cluster misses and registers this session again; `player_command_with_saved_device_retry` asks Soloist to announce itself and sends the command once more; after that the user reads "The player is not reachable right now. Press play again." This holds outside a party too.

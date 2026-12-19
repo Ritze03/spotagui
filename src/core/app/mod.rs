@@ -134,7 +134,9 @@ mod party_files;
 mod party_list;
 mod persistence;
 mod playback_routing;
-pub(crate) use party::{clean_text, PartyNow, PartyStartAt, PARTY_VERSION};
+pub(crate) use party::{
+  clean_text, party_lost_text, PartyNow, PartyStartAt, PARTY_VERSION, REJOIN_DELAY,
+};
 pub(crate) use party_commands::GuestAsk;
 pub(crate) use playback_routing::PlaybackOwner;
 #[cfg(test)]

@@ -39,6 +39,9 @@ appending. This file stays in context for the whole session.
 - **Soloist** — Spotify's own player binary, an alternative to the built-in librespot engine (`behavior.playback_engine`); see `src/infra/soloist/AGENTS.md`.
 - **own queue** — App::native_queue as the master copy of the queued tracks; Spotify/Soloist is handed only its head track (and a phone's added entries are imported to its end). See src/infra/queue/AGENTS.md.
 - **party** — the engine's listening party (host or join with a code); the window only shows it (`pages/party.rs`).
+- **host as hub** — in a party the host's player is the clock and decides; a guest's action is a request to the host. See `superdoc/features/pages/party-sync.md`.
+- **provider** — the party member whose list plays for everyone ("Next from <list>, by <member>"). See `superdoc/features/pages/party-sync.md`.
+- **short entries** — songs on the party wire: tracks as bare 22-character ids, song files as `spotify:local:` tags, never paths (`core/party_plan.rs:wire_uri`).
 - **offline / demo mode** — `spotagui --offline`: the window with no engine and invented data (`offline.rs`, `demo.rs`). See `superdoc/architecture/building-and-testing.md`.
 - **mixed session** — `core/app/mixed_playlist.rs`: a Spotify playlist with local entries played in order; Spotify's player keeps the context and spotagui inserts the files. See `superdoc/features/pages/local-files.md`.
 - **sorted session** — `core/app/sorted_play.rs`: a list the window plays in its shown order (sorted, filtered, Liked, top tracks); the engine, not the player, decides each next song. See `superdoc/features/pages/sort-play.md`.

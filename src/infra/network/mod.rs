@@ -248,6 +248,8 @@ pub enum IoEvent {
   PartyPlaybackCommand(sync::PlaybackAction),
   /// Send the song a guest picked, with the list it is in, to the party host.
   PartyPick(Box<sync::PartyPick>),
+  /// Join the party again after a guest's connection broke (same code, same name).
+  RejoinParty,
   /// Read the names of the host's upcoming songs (bare track ids) for a guest's Queue tab.
   GetPartyTracks(Vec<String>),
   /// Search tracks to add to a new playlist
@@ -638,6 +640,7 @@ impl Network {
         | IoEvent::GenerateRecap(_)
         | IoEvent::StartParty(_)
         | IoEvent::JoinParty { .. }
+        | IoEvent::RejoinParty
         | IoEvent::SetPartyControlMode(_)
         | IoEvent::LeaveParty
         | IoEvent::SyncPlayback
@@ -1247,6 +1250,7 @@ impl Network {
         self.party_playback_command(action, None).await;
       }
       IoEvent::PartyPick(pick) => self.party_send_pick(*pick).await,
+      IoEvent::RejoinParty => self.rejoin_party().await,
       IoEvent::GetPartyTracks(ids) => self.get_party_tracks(ids).await,
       IoEvent::SearchTracksForPlaylist(query) => {
         self.search_tracks_for_playlist(query).await;
@@ -1790,6 +1794,7 @@ impl Network {
           host_name: String::new(),
           host_state_at: None,
         }));
+        app.party_set_me(&name);
       }
       Err(e) => {
         let mut app = self.app.lock().await;
@@ -1801,6 +1806,66 @@ impl Network {
             strings.status.infra.party_join_failed(&e.to_string()),
           )
         };
+      }
+    }
+  }
+
+  /// A guest's connection broke: it joins again with its code and name, three times at most,
+  /// with its session (and so its own queue, put aside) kept meanwhile. Why: a phone that
+  /// changes networks, or a relay that restarts, must not end the party for the guest.
+  async fn party_connection_lost(&mut self) {
+    self.party_connection = None;
+    self.party_incoming_rx = None;
+    let mut app = self.app.lock().await;
+    let Some(tries) = app.party_next_rejoin() else {
+      app.set_party_status(sync::PartyStatus::Disconnected);
+      app.set_party_session(None);
+      app.set_status_message(crate::core::app::party_lost_text(false), 8);
+      return;
+    };
+    log::info!("[party] the connection broke; joining again, try {tries}");
+    app.set_party_status(sync::PartyStatus::Connecting);
+    app.set_status_message(
+      "The party connection broke. Joining again\u{2026}".to_string(),
+      4,
+    );
+    let shared = Arc::clone(&self.app);
+    tokio::spawn(async move {
+      tokio::time::sleep(crate::core::app::REJOIN_DELAY * u32::from(tries)).await;
+      shared.lock().await.dispatch(IoEvent::RejoinParty);
+    });
+  }
+
+  async fn rejoin_party(&mut self) {
+    let (code, name, relay_url) = {
+      let app = self.app.lock().await;
+      let (Some(session), Some(me)) = (app.party_session(), app.party_me()) else {
+        return;
+      };
+      if *app.party_status() != sync::PartyStatus::Connecting {
+        return;
+      }
+      (
+        session.code.clone(),
+        me.to_string(),
+        app.user_config.behavior.relay_server_url.clone(),
+      )
+    };
+    match sync::connect_to_relay(&relay_url, "join", &[("code", &code), ("name", &name)]).await {
+      Ok((conn, read)) => {
+        let (incoming_tx, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(sync::start_party_reader(read, incoming_tx));
+        self.party_connection = Some(conn);
+        self.party_incoming_rx = Some(incoming_rx);
+        let mut app = self.app.lock().await;
+        log::info!("[party] joined again");
+        app.set_party_status(sync::PartyStatus::Joined);
+        app.party_rejoined();
+        app.set_status_message("Back in the party".to_string(), 3);
+      }
+      Err(e) => {
+        log::info!("[party] joining again failed: {e}");
+        self.party_connection_lost().await;
       }
     }
   }
@@ -2108,6 +2173,24 @@ impl Network {
           let strings = app.strings();
           app.set_status_message(strings.status.infra.party_ended.to_string(), 5);
         }
+        sync::SyncMessage::Error { message } if message.starts_with(sync::CONNECTION_LOST) => {
+          let host = matches!(
+            self.app.lock().await.party_session(),
+            Some(s) if s.role == sync::PartyRole::Host
+          );
+          if host {
+            // A host's code cannot be got back: it starts a new party.
+            self.party_connection = None;
+            self.party_incoming_rx = None;
+            let mut app = self.app.lock().await;
+            app.set_party_status(sync::PartyStatus::Disconnected);
+            app.set_party_session(None);
+            app.set_status_message(crate::core::app::party_lost_text(true), 8);
+          } else {
+            self.party_connection_lost().await;
+          }
+          return;
+        }
         sync::SyncMessage::Error { message } => {
           self.party_connection = None;
           self.party_incoming_rx = None;
@@ -2153,10 +2236,16 @@ impl Network {
       return;
     }
     // A host that plays nothing to follow: it is there, and that is all.
+    if let Some(members) = &party.members {
+      app.party_take_members(members);
+    }
     if track_uri == sync::NO_SONG {
       app.note_host_state();
+      // A host that stopped playing what the room heard: the guest stops too, once.
+      app.party_host_idle();
       return;
     }
+    app.party_host_plays();
     // The canonical URI: a bare id would compare unequal to the current
     // track's URI and restart it on every state. A song file comes as its tags.
     let Some(track_uri) = crate::core::party_plan::read_uri(&track_uri) else {

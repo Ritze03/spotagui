@@ -119,7 +119,6 @@ impl Room {
   }
 }
 
-#[allow(dead_code)]
 struct Relay {
   url: String,
   room: Arc<std::sync::Mutex<Room>>,
@@ -153,7 +152,6 @@ impl Relay {
   }
 
   /// The socket of the member `name` dies without a goodbye.
-  #[allow(dead_code)]
   fn cut(&self, name: &str) {
     let id = self
       .room()
@@ -494,6 +492,7 @@ impl Member {
         event @ (IoEvent::SyncPlayback
         | IoEvent::PartyPlaybackCommand(..)
         | IoEvent::SetPartyControlMode(_)
+        | IoEvent::RejoinParty
         | IoEvent::LeaveParty) => self.network.handle_network_event(event).await,
         _ => {}
       }
@@ -1263,4 +1262,83 @@ fn a_playing_song_file_is_named_by_its_tags_and_never_by_its_path() {
   );
   assert_eq!(app.party_entry_of("file:///me/other.mp3"), None);
   assert_eq!(app.party_entry_of(&song(1)), Some(song(1)));
+}
+
+// ---- the room ----
+
+#[tokio::test]
+async fn a_guest_whose_connection_breaks_joins_again_and_keeps_its_own_queue_aside() {
+  let (relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::SharedControl).await;
+  ana.app.lock().await.native_queue = vec![track_info(&song(80))];
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  host_plays(members, songs(1..9), 0).await;
+  round(members).await;
+  assert_eq!(
+    members[2].app.lock().await.party_session().unwrap().guests,
+    ["Ana"]
+  );
+
+  relay.cut("Ana");
+  for _ in 0..20 {
+    settle(members).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+  }
+  round(members).await;
+  {
+    let app = members[1].app.lock().await;
+    assert_eq!(*app.party_status(), sync::PartyStatus::Joined);
+    assert!(app.native_queue.is_empty(), "still put aside");
+    assert_eq!(app.party_parked_queue().map(<[_]>::len), Some(1));
+  }
+  assert_eq!(relay.room().members.len(), 3);
+  // She is a member again: her Next counts at the host.
+  members[1].apply(Action::NextTrack).await;
+  settle(members).await;
+  round(members).await;
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(2)));
+  }
+}
+
+#[tokio::test]
+async fn a_host_whose_connection_breaks_is_told_and_its_guests_get_their_queue_back() {
+  let (relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::HostOnly).await;
+  ana.app.lock().await.native_queue = vec![track_info(&song(80))];
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  host_plays(members, songs(1..9), 0).await;
+  relay.cut("Host");
+  for _ in 0..10 {
+    settle(members).await;
+  }
+  let app = members[0].app.lock().await;
+  assert!(app.party_session().is_none());
+  assert_eq!(
+    app.status_message(),
+    Some("The connection to the party was lost. Start a new party to go on.")
+  );
+  drop(app);
+  let app = members[1].app.lock().await;
+  assert!(app.party_session().is_none());
+  assert_eq!(app.native_queue.len(), 1);
+}
+
+#[tokio::test]
+async fn a_host_that_stops_playing_stops_its_guests_once() {
+  let (_relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::HostOnly).await;
+  let members = &mut [&mut host, &mut ana, &mut ben];
+  host_plays(members, songs(1..9), 0).await;
+  // The host goes to something no guest can follow.
+  members[0].player = Player::default();
+  members[0].app.lock().await.current_playback_context = None;
+  members[0].seen = None;
+  for _ in 0..3 {
+    round(members).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+  }
+  assert!(!members[1].player.playing);
+  assert!(!members[2].player.playing);
+  // Ana plays something herself: she is not paused again.
+  members[1].player.playing = true;
+  round(members).await;
+  assert!(members[1].player.playing);
 }

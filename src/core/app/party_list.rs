@@ -139,6 +139,14 @@ impl App {
       })
       .filter(|name| !name.is_empty());
     info.note = self.party_note();
+    info.members = self.party_session().map(|session| {
+      session
+        .guests
+        .iter()
+        .take(8)
+        .map(|name| clean_text(name))
+        .collect()
+    });
     info.shuffle = snapshot.as_ref().map(|snapshot| snapshot.shuffle);
     info.repeat = snapshot.as_ref().map(|snapshot| {
       match snapshot.repeat {

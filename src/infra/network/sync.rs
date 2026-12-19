@@ -100,6 +100,9 @@ pub struct PartyInfo {
   pub shuffle: Option<bool>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub repeat: Option<String>,
+  /// The guests the host sees, so every guest sees all of them (at most 8).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub members: Option<Vec<String>>,
   /// Something everyone should read: a guest's song file the host does not have was skipped.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub note: Option<String>,
@@ -343,11 +346,22 @@ pub fn parse_sync_message(text: &str) -> Option<SyncMessage> {
   }
 }
 
+/// What the socket task says when the connection broke without the relay saying why: a guest
+/// joins again with the same code ([`Network::rejoin_party`](super::Network)).
+pub const CONNECTION_LOST: &str = "Connection lost";
+
 pub async fn start_party_reader(
   mut read: SplitStream<WsStream>,
   incoming_tx: tokio::sync::mpsc::UnboundedSender<SyncMessage>,
 ) {
-  while let Some(result) = read.next().await {
+  loop {
+    let Some(result) = read.next().await else {
+      // The socket ended without a close frame: the connection broke.
+      let _ = incoming_tx.send(SyncMessage::Error {
+        message: format!("{CONNECTION_LOST}: the connection ended"),
+      });
+      break;
+    };
     match result {
       Ok(Message::Text(text)) => {
         if let Some(mut msg) = parse_sync_message(&text) {
@@ -367,7 +381,7 @@ pub async fn start_party_reader(
       Err(e) => {
         error!("WebSocket read error: {}", e);
         let _ = incoming_tx.send(SyncMessage::Error {
-          message: format!("Connection lost: {}", e),
+          message: format!("{CONNECTION_LOST}: {e}"),
         });
         break;
       }

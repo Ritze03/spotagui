@@ -180,6 +180,73 @@ impl App {
     }
   }
 
+  /// A guest's name, kept to join again with after a broken connection.
+  pub(crate) fn party_set_me(&mut self, name: &str) {
+    self.party_seek.me = Some(name.to_string());
+  }
+
+  pub(crate) fn party_me(&self) -> Option<&str> {
+    self.party_seek.me.as_deref()
+  }
+
+  /// The next try to join again, counted from 1; `None` when the tries are used up (or there
+  /// is no session to join again).
+  pub(crate) fn party_next_rejoin(&mut self) -> Option<u8> {
+    let can = self
+      .party_session()
+      .is_some_and(|session| session.role == PartyRole::Guest)
+      && self.party_seek.me.is_some()
+      && self.party_seek.rejoins < REJOIN_TRIES;
+    can.then(|| {
+      self.party_seek.rejoins += 1;
+      self.party_seek.rejoins
+    })
+  }
+
+  pub(crate) fn party_rejoined(&mut self) {
+    self.party_seek.rejoins = 0;
+  }
+
+  /// The host's list of guests: every guest sees them all (itself once left out).
+  pub(crate) fn party_take_members(&mut self, members: &[String]) {
+    let mut members: Vec<String> = members
+      .iter()
+      .take(MAX_MEMBERS)
+      .map(|name| clean_text(name))
+      .filter(|name| !name.is_empty())
+      .collect();
+    if let Some(me) = &self.party_seek.me {
+      if let Some(at) = members.iter().position(|name| name == me) {
+        members.remove(at);
+      }
+    }
+    if self.party_session().is_some_and(|s| s.guests != members) {
+      if let Some(session) = self.party_session_mut() {
+        session.guests = members;
+      }
+    }
+  }
+
+  /// The host plays nothing a guest can follow: a guest that still plays the room's song pauses
+  /// once it has been so for a moment. Why: the host stopped or went to a radio; the guest would
+  /// else play on alone.
+  pub(crate) fn party_host_idle(&mut self) {
+    let since = *self.party_seek.idle_since.get_or_insert_with(Instant::now);
+    if since.elapsed() < HOST_IDLE && self.party_seek.on.is_some() {
+      return;
+    }
+    if self.party_seek.on.take().is_some()
+      && crate::core::plugin_api::playback_state(self).is_some_and(|p| p.is_playing)
+    {
+      log::info!("[party] the host plays nothing: the guest pauses");
+      self.dispatch(IoEvent::PausePlayback);
+    }
+  }
+
+  pub(crate) fn party_host_plays(&mut self) {
+    self.party_seek.idle_since = None;
+  }
+
   /// Whether the host plays something no guest can follow (Apple Music, a parked backend).
   pub(crate) fn party_host_cannot_share(&self) -> bool {
     self.apple_music_owns_playback() || self.native_parked_here()
@@ -266,7 +333,7 @@ impl App {
   }
 
   /// The guest's own queue while the party has it put aside: what is saved to disk.
-  pub(super) fn party_parked_queue(&self) -> Option<&[TrackInfo]> {
+  pub(crate) fn party_parked_queue(&self) -> Option<&[TrackInfo]> {
     self
       .party_seek
       .parked
@@ -680,6 +747,30 @@ const MAX_TEXT: usize = 100;
 /// A place given to a start is too old to use after this long (a start parked for a player).
 const START_PLACE_VALID: Duration = Duration::from_secs(30);
 
+/// How often a guest joins again after its connection broke.
+const REJOIN_TRIES: u8 = 3;
+/// The wait before the first try (the n-th waits n times as long).
+#[cfg(not(test))]
+pub(crate) const REJOIN_DELAY: Duration = Duration::from_secs(2);
+#[cfg(test)]
+pub(crate) const REJOIN_DELAY: Duration = Duration::from_millis(20);
+/// The most members a state names (the relay lets 8 in).
+const MAX_MEMBERS: usize = 8;
+/// How long the host may play nothing before a guest pauses.
+#[cfg(not(test))]
+const HOST_IDLE: Duration = Duration::from_secs(3);
+#[cfg(test)]
+const HOST_IDLE: Duration = Duration::from_millis(30);
+
+/// What a member reads when its connection to the party could not be got back.
+pub(crate) fn party_lost_text(host: bool) -> String {
+  if host {
+    "The connection to the party was lost. Start a new party to go on.".to_string()
+  } else {
+    "The party could not be reached again. Your own queue is back.".to_string()
+  }
+}
+
 /// The same pick inside this time is the same start.
 const SAME_PICK: Duration = Duration::from_secs(2);
 /// How long a guest's pick takes to settle at the host, see [`App::party_pick_settles`].
@@ -764,6 +855,11 @@ pub(crate) struct PartyFollowState {
   pub(super) lacked: Option<String>,
   /// The host's note this guest said last.
   pub(super) heard_note: Option<String>,
+  /// A guest's own name in the party (to join again with), and how often it tried in a row.
+  me: Option<String>,
+  rejoins: u8,
+  /// Since when the host has played nothing.
+  idle_since: Option<Instant>,
   /// The smallest `now - sent` seen: the clock skew plus the least latency.
   clock_floor_ms: Option<i64>,
 }
