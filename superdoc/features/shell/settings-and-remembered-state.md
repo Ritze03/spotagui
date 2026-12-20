@@ -26,13 +26,13 @@ spotagui keeps its own small settings file, separate from the engine's `config.y
 | `max_volume` | 100 | the maximum volume in percent (10..100, clamped on use, a damaged value reads 100); mirrored into `volume::user_cap()` by the handle, which also pushes the output gain to the players; see [player-bar](player-bar.md) |
 | `scroll_percent` | 100 | wheel scroll speed in percent of 108 points a notch (50..300, clamped, a damaged value reads 100); `style::sync_scroll` applies it to egui's `line_scroll_speed` each frame the bar draws |
 | `collection_sorts` | empty | each collection page's remembered sort, keyed `playlist:<uri>`, `album:<id>`, `liked`, ...; the view only, the playlist on Spotify is never reordered; a damaged entry is dropped alone ([track-table.md](../pages/track-table.md#remembered-sort)) |
-| `party_name` | empty | the name a guest joined a party with. *Why:* the engine has no display name of its own (its terminal and web frontends ask each time) |
+| `party_name` | empty | legacy: the name a guest once joined a party with. Read so old files parse, never used or written now: a guest joins under its Spotify display name (see `pages/party.md`) |
 | `window_size` | none | inner size in points the last time the window was normal; no position, because Wayland has none |
 | `last_page` | none | the page open when the window last settled or closed |
 
 - **Tolerance of damage.** `window_size` and `last_page` use `lenient`: a value of another shape (an unknown page variant, text where a size should be) reads as its default, so one bad value never resets the others. A file that does not parse at all is renamed `settings.yml.bad` and defaults are used; an empty file is the defaults. A file that cannot be read logs a warning and uses defaults. A missing file creates nothing.
 - **Saving.** `SettingsHandle::update(change)` applies the change and, only when something changed, saves on a background thread: a temp file `.settings.yml.<pid>.tmp` in the same folder, then rename; saves run one at a time, each writing the latest value; a failure logs a warning. The write is a plain atomic replace (no private-permission helper; the folder itself is private). `wait_saved_for(limit)` bounds the wait at shutdown (2 s in `on_exit`).
-- **Who writes.** Only commands from the window: `Command::Colour`, `ColourAmount`, `VizStyle`, `ToggleVizStyle`, `LyricsOffset`, `MaxVolume`, `ScrollSpeed`, `PartyName`, `PlaylistsTabOrder`, `PlaylistsPinnedFirst`, `RememberSort` (`Window::dispatch`), `keep_librespot` (the startup question and the engine row), and the remembered size and page below.
+- **Who writes.** Only commands from the window: `Command::Colour`, `ColourAmount`, `VizStyle`, `ToggleVizStyle`, `LyricsOffset`, `MaxVolume`, `ScrollSpeed`, `PlaylistsTabOrder`, `PlaylistsPinnedFirst`, `RememberSort` (`Window::dispatch`), `keep_librespot` (the startup question and the engine row), and the remembered size and page below.
 
 `folders_first` (bool, default on, a damaged value reads as on) is the Library's "Folders first";
 `Command::FoldersFirst` saves it and `Window::ui` feeds it to the Library page each frame.
