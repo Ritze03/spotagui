@@ -67,8 +67,6 @@ pub enum Command {
   /// A collection page's sort changed: remember it under the page's key (`settings.yml`,
   /// `collection_sorts`); the page's own order forgets it.
   RememberSort(String, super::pages::TrackSort),
-  /// The name the guest joined a party with, remembered as spotagui's own setting.
-  PartyName(String),
   /// Dismiss the engine's live error (a failed party start or join), through its own call.
   DismissError,
   /// Something only an `App` method does (there is no `Action` for it).

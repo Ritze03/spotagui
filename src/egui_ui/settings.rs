@@ -386,8 +386,9 @@ settings! {
   /// a damaged entry is dropped alone.
   #[serde(deserialize_with = "lenient_sorts")]
   collection_sorts: BTreeMap<String, TrackSort> = BTreeMap::new(),
-  /// The name a guest joins a listening party with, remembered from the last join. The engine
-  /// has no display name of its own (its terminal and web frontends ask for one each time).
+  /// Legacy: older builds remembered the name typed into the join form here. A guest now joins
+  /// under its Spotify display name and nothing reads or writes this any more; the key stays so
+  /// old files still parse.
   party_name: String = String::new(),
   /// The window's inner size in points the last time it was a normal window (not maximised, not
   /// fullscreen); the next launch opens at it. No position: Wayland has none.

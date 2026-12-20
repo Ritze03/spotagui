@@ -152,16 +152,6 @@ impl State {
     self.collection.remembered = sorts;
   }
 
-  /// The name a guest joins with, as the settings remembered it.
-  pub fn seed_party_name(&mut self, name: &str) {
-    self.party.seed_name(name);
-  }
-
-  #[cfg(test)]
-  pub fn party_name(&self) -> &str {
-    self.party.name()
-  }
-
   /// The party is being left from outside the page.
   pub fn note_party_leave(&mut self, view: &Snapshot) {
     self.party.note_leave(&view.party);

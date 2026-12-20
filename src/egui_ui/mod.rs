@@ -308,7 +308,6 @@ impl Window {
   ) -> Self {
     let mut shell = shell::State::default();
     let saved = settings.get();
-    shell.content.pages.seed_party_name(&saved.party_name);
     shell.content.pages.library.folders_first = saved.folders_first;
     shell.content.pages.library.seed_sort(saved.library_sort);
     shell.content.pages.library.tab = saved.sidebar();
@@ -658,9 +657,6 @@ impl Window {
               settings.collection_sorts.insert(key, sort);
             }
           });
-        }
-        Command::PartyName(name) => {
-          self.settings.update(|settings| settings.party_name = name);
         }
         Command::DismissError if self.offline => {
           self.link.shared.update(offline::dismiss_party_error);
@@ -1111,16 +1107,10 @@ mod window_tests {
       )
     };
     let window = make(&settings);
-    assert_eq!(window.shell.content.pages.party_name(), "");
     assert!(matches!(
       dismiss_roundtrip(&window, &ctx),
       Some(Inbound::DismissError)
     ));
-    window.dispatch(&ctx, vec![Command::PartyName("Mo".into())]);
-    settings.wait_saved();
-    let reloaded =
-      settings::SettingsHandle::new(dir.path().to_path_buf(), settings::load(dir.path()));
-    assert_eq!(make(&reloaded).shell.content.pages.party_name(), "Mo");
   }
 }
 
@@ -1295,7 +1285,8 @@ mod remember_tests {
     assert_eq!(*window.shell.content.pages.nav.current(), nav::Page::Home);
     assert!(window.startup.is_empty());
     assert_eq!(settings.get().viz_style, settings::VizStyle::Glow);
-    assert_eq!(window.shell.content.pages.party_name(), "Mo");
+    // The old party_name key still parses; the join ignores it.
+    assert_eq!(settings.get().party_name, "Mo");
   }
 
   #[test]

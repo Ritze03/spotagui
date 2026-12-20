@@ -56,9 +56,12 @@ const CODE_ID: &str = "party-code";
 pub struct State {
   /// The code typed so far, already normalised.
   code: String,
+  /// The name typed into the fallback field, used only while the account has no shareable
+  /// display name (`account`).
   name: String,
-  /// The name was typed or remembered, so the account's name no longer fills it in.
-  named: bool,
+  /// The account's shareable Spotify display name, trimmed and cut: a guest joins under it and
+  /// the page then has no name field.
+  account: Option<String>,
   /// The code field takes the focus the next time it is drawn.
   focus: bool,
   copied: Option<Instant>,
@@ -72,23 +75,18 @@ pub struct State {
 }
 
 impl State {
-  pub fn seed_name(&mut self, name: &str) {
-    self.name = limit_name(name);
-    self.named = !self.name.is_empty();
+  /// Takes the engine's shareable display name (never an account id; `None` while the profile
+  /// loads or when Spotify has none) from the view, once a frame.
+  fn take_account(&mut self, account: Option<&str>) {
+    self.account = account
+      .map(str::trim)
+      .filter(|name| !name.is_empty())
+      .map(limit_name);
   }
 
-  /// The account's display name goes into an empty name field once, unless one was typed or
-  /// remembered (what the user types wins). It is not remembered itself: only a typed name is
-  /// (`commands_for`).
-  fn prefill(&mut self, account: Option<&str>) {
-    if let Some(name) = prefilled(&self.name, self.named, account) {
-      self.name = name;
-    }
-  }
-
-  #[cfg(test)]
-  pub fn name(&self) -> &str {
-    &self.name
+  /// The name a join goes out under: the Spotify display name, else what was typed.
+  fn join_name(&self) -> &str {
+    self.account.as_deref().unwrap_or(&self.name)
   }
 
   pub fn focus_code(&mut self) {
@@ -151,14 +149,6 @@ fn limit_name(text: &str) -> String {
   text.chars().take(NAME_LIMIT).collect()
 }
 
-/// What the name field starts with: the account's display name, only while nothing was typed or
-/// remembered and the field is empty. The engine gives no name when Spotify has only the account
-/// id, because an id must not go to other people.
-fn prefilled(current: &str, named: bool, account: Option<&str>) -> Option<String> {
-  let account = account?.trim();
-  (!named && current.is_empty() && !account.is_empty()).then(|| limit_name(account))
-}
-
 /// The code and name a join sends, when both are there: the engine wants all six characters and
 /// a name that is not blank.
 pub fn join_request(code: &str, name: &str) -> Option<(String, String)> {
@@ -214,18 +204,11 @@ fn commands_for(intent: Intent, view: &PartyView, state: &State) -> Vec<Command>
   match intent {
     // The engine's old failure goes first, so it neither shows again nor hides a new one.
     Intent::Host => vec![Command::DismissError, Command::act(Action::StartParty)],
-    Intent::Join => match join_request(&state.code, &state.name) {
-      Some((code, name)) => {
-        // Only a name the user chose is remembered: the account's own follows the account.
-        let remember = state.named.then(|| Command::PartyName(name.clone()));
-        remember
-          .into_iter()
-          .chain([
-            Command::DismissError,
-            Command::act(Action::JoinParty { code, name }),
-          ])
-          .collect()
-      }
+    Intent::Join => match join_request(&state.code, state.join_name()) {
+      Some((code, name)) => vec![
+        Command::DismissError,
+        Command::act(Action::JoinParty { code, name }),
+      ],
       None => Vec::new(),
     },
     Intent::Leave => act(Action::LeaveParty),
@@ -295,7 +278,7 @@ pub fn show(
   commands: &mut Vec<Command>,
 ) {
   let party = &*view.party;
-  state.prefill(party.account_name.as_deref());
+  state.take_account(party.account_name.as_deref());
   let mut intents = Vec::new();
   let chosen = screen(party, state.cancelling);
   commands.extend(state.settle(party, at));
@@ -306,7 +289,7 @@ pub fn show(
     // `.pcards` sits 10 px under the sub line; the room's card 18.
     ui.add_space(if screen == Screen::Start { 10.0 } else { 18.0 });
     match screen {
-      Screen::Start => start(ui, party, state, palette, &mut intents),
+      Screen::Start => start(ui, party, state, covers, palette, &mut intents),
       Screen::Connecting => connecting(ui, palette, false, &mut intents),
       Screen::Cancelling => connecting(ui, palette, true, &mut intents),
       Screen::Room => room(ui, party, state, covers, palette, at, &mut intents),
@@ -418,6 +401,7 @@ fn start(
   ui: &mut Ui,
   party: &PartyView,
   state: &mut State,
+  covers: &Covers,
   palette: &Palette,
   intents: &mut Vec<Intent>,
 ) {
@@ -470,7 +454,7 @@ fn start(
         "Join a party",
         "Enter the six-character code from the host.",
       );
-      join_form(ui, party, state, pending, palette, intents);
+      join_form(ui, party, state, pending, covers, palette, intents);
     });
     heights[1] = join;
   };
@@ -499,6 +483,7 @@ fn join_form(
   party: &PartyView,
   state: &mut State,
   pending: bool,
+  covers: &Covers,
   palette: &Palette,
   intents: &mut Vec<Intent>,
 ) {
@@ -547,15 +532,23 @@ fn join_form(
   );
   state.code = normalize_code(&state.code);
   ui.add_space(10.0);
-  let mut name = state.name.clone();
-  let response = prefs::field(ui, palette, &mut name, "Your name", false, enabled, width);
-  entered |= pressed_enter(ui, &response);
-  if response.changed() {
-    state.named = true;
+  if let Some(account) = state.account.clone() {
+    joining_as(
+      ui,
+      palette,
+      covers,
+      &account,
+      party.account_pic.as_deref(),
+      width,
+    );
+  } else {
+    let mut name = state.name.clone();
+    let response = prefs::field(ui, palette, &mut name, "Your name", false, enabled, width);
+    entered |= pressed_enter(ui, &response);
+    state.name = limit_name(&name);
   }
-  state.name = limit_name(&name);
   ui.add_space(18.0);
-  let ready = join_request(&state.code, &state.name).is_some() && !pending;
+  let ready = join_request(&state.code, state.join_name()).is_some() && !pending;
   let join = button(
     ui,
     palette,
@@ -791,32 +784,7 @@ fn member_row(
     |ui| {
       ui.spacing_mut().item_spacing.x = 12.0;
       let (rect, _) = ui.allocate_exact_size(Vec2::splat(AVATAR), Sense::hover());
-      // The Spotify picture once the cover cache has it, a circle (radius = half the side)
-      // like the avatars of the mock; until then, and for a member with none, the letters.
-      let pic = member
-        .pic
-        .filter(|url| covers.get(url, Size::Thumb).is_some());
-      if let Some(url) = pic {
-        widgets::paint_cover(
-          ui,
-          palette,
-          covers,
-          Some(url),
-          Size::Thumb,
-          rect,
-          AVATAR / 2.0,
-        );
-      } else {
-        ui.painter()
-          .circle_filled(rect.center(), AVATAR / 2.0, AVATARS[index % AVATARS.len()]);
-        ui.painter().text(
-          rect.center(),
-          Align2::CENTER_CENTER,
-          initial(member.name),
-          style::bold(11.9),
-          AVATAR_INK,
-        );
-      }
+      avatar(ui, palette, covers, member.pic, member.name, index, rect);
       let badge = member.host.then(|| {
         ui.painter()
           .layout_no_wrap("Host".to_owned(), style::semibold(10.5), palette.on_accent)
@@ -850,6 +818,70 @@ fn member_row(
           palette.on_accent,
         );
       }
+    },
+  );
+}
+
+/// A round avatar in `rect`: the Spotify picture once the cover cache has it (a circle, radius =
+/// half the side, like the mock's avatars); until then, and for a member with none, the letters.
+fn avatar(
+  ui: &Ui,
+  palette: &Palette,
+  covers: &Covers,
+  pic: Option<&str>,
+  name: &str,
+  index: usize,
+  rect: Rect,
+) {
+  let pic = pic.filter(|url| covers.get(url, Size::Thumb).is_some());
+  if let Some(url) = pic {
+    widgets::paint_cover(
+      ui,
+      palette,
+      covers,
+      Some(url),
+      Size::Thumb,
+      rect,
+      AVATAR / 2.0,
+    );
+  } else {
+    ui.painter()
+      .circle_filled(rect.center(), AVATAR / 2.0, AVATARS[index % AVATARS.len()]);
+    ui.painter().text(
+      rect.center(),
+      Align2::CENTER_CENTER,
+      initial(name),
+      style::bold(11.9),
+      AVATAR_INK,
+    );
+  }
+}
+
+/// The join form's "Joining as <name>" line: the user's own avatar and the Spotify display name
+/// the join goes out under.
+fn joining_as(
+  ui: &mut Ui,
+  palette: &Palette,
+  covers: &Covers,
+  name: &str,
+  pic: Option<&str>,
+  width: f32,
+) {
+  ui.allocate_ui_with_layout(
+    vec2(width, MEMBER_HEIGHT),
+    Layout::left_to_right(Align::Center),
+    |ui| {
+      ui.spacing_mut().item_spacing.x = 12.0;
+      let (rect, _) = ui.allocate_exact_size(Vec2::splat(AVATAR), Sense::hover());
+      avatar(ui, palette, covers, pic, name, 0, rect);
+      ui.add(
+        Label::new(
+          RichText::new(format!("Joining as {name}"))
+            .font(style::regular(14.0))
+            .color(palette.text_2),
+        )
+        .truncate(),
+      );
     },
   );
 }
@@ -1002,7 +1034,6 @@ mod tests {
     State {
       code: code.into(),
       name: name.into(),
-      named: true,
       ..State::default()
     }
   }
@@ -1028,9 +1059,7 @@ mod tests {
 
   #[test]
   fn the_name_is_cut_at_the_engines_limit() {
-    let mut state = State::default();
-    state.seed_name(&"x".repeat(50));
-    assert_eq!(state.name.chars().count(), NAME_LIMIT);
+    assert_eq!(limit_name(&"x".repeat(50)).chars().count(), NAME_LIMIT);
   }
 
   #[test]
@@ -1043,18 +1072,11 @@ mod tests {
   }
 
   #[test]
-  fn the_join_button_carries_the_code_and_the_name_and_remembers_the_name() {
+  fn the_join_button_carries_the_code_and_the_typed_name_and_remembers_nothing() {
     let view = PartyView::default();
     assert_eq!(
       commands_for(Intent::Join, &view, &typed("ABC123", " Mo ")),
-      vec![
-        Command::PartyName("Mo".into()),
-        Command::DismissError,
-        Command::act(Action::JoinParty {
-          code: "ABC123".into(),
-          name: "Mo".into()
-        }),
-      ]
+      joined_as("Mo")
     );
     assert!(commands_for(Intent::Join, &view, &typed("AB", "Mo")).is_empty());
   }
@@ -1108,9 +1130,9 @@ mod tests {
     assert_eq!(host[1], Command::act(Action::StartParty));
     let mut state = typed("ABC123", "Mo");
     let join = state.press(Intent::Join, &view, at);
-    assert_eq!(join[1], Command::DismissError);
+    assert_eq!(join[0], Command::DismissError);
     assert!(
-      matches!(&join[2], Command::Act(action) if matches!(**action, Action::JoinParty { .. }))
+      matches!(&join[1], Command::Act(action) if matches!(**action, Action::JoinParty { .. }))
     );
   }
 
@@ -1228,58 +1250,66 @@ mod tests {
     assert_eq!(initial(""), "?");
   }
 
-  #[test]
-  fn the_name_field_starts_with_the_account_name_and_what_was_typed_or_remembered_wins() {
-    let mut empty = State::default();
-    empty.prefill(Some("  Nia Okafor "));
-    assert_eq!(empty.name, "Nia Okafor");
-    // Pre-filled is not remembered: the account's own name follows the account.
-    assert!(!empty.named);
-    // A remembered name wins, also over a different account name.
-    let mut remembered = State::default();
-    remembered.seed_name("Mo");
-    remembered.prefill(Some("Nia Okafor"));
-    assert_eq!(remembered.name, "Mo");
-    // A name the user typed and then cleared stays cleared.
-    let mut cleared = State {
-      named: true,
+  fn with_account(code: &str, account: Option<&str>, typed: &str) -> State {
+    let mut state = State {
+      code: code.into(),
+      name: typed.into(),
       ..State::default()
     };
-    cleared.prefill(Some("Nia Okafor"));
-    assert_eq!(cleared.name, "");
-    // A field already holding text is left alone.
-    assert_eq!(prefilled("Mo", false, Some("Nia")), None);
+    state.take_account(account);
+    state
+  }
+
+  fn join_of(state: &State) -> Vec<Command> {
+    commands_for(Intent::Join, &PartyView::default(), state)
+  }
+
+  fn joined_as(name: &str) -> Vec<Command> {
+    vec![
+      Command::DismissError,
+      Command::act(Action::JoinParty {
+        code: "ABC123".into(),
+        name: name.into(),
+      }),
+    ]
   }
 
   #[test]
-  fn an_account_with_only_an_id_pre_fills_nothing() {
-    // The engine gives no name when Spotify's answer is the account id.
-    let mut state = State::default();
-    state.prefill(None);
-    state.prefill(Some("   "));
-    assert_eq!(state.name, "");
-    assert_eq!(
-      prefilled("", false, Some("x".repeat(50).as_str())).map(|n| n.len()),
-      Some(NAME_LIMIT)
-    );
+  fn a_display_name_hides_the_name_field_and_the_join_goes_out_under_it() {
+    let state = with_account("ABC123", Some("  Nia Okafor "), "");
+    assert_eq!(state.account.as_deref(), Some("Nia Okafor"));
+    assert_eq!(join_of(&state), joined_as("Nia Okafor"));
   }
 
   #[test]
-  fn only_a_chosen_name_is_remembered_on_join() {
-    let view = PartyView::default();
-    let mut pre = State::default();
-    pre.code = "ABC123".into();
-    pre.prefill(Some("Nia"));
-    assert_eq!(
-      commands_for(Intent::Join, &view, &pre),
-      vec![
-        Command::DismissError,
-        Command::act(Action::JoinParty {
-          code: "ABC123".into(),
-          name: "Nia".into()
-        }),
-      ]
-    );
+  fn a_saved_old_party_name_is_ignored_by_the_join() {
+    // The legacy setting is no longer seeded into the page; even a typed leftover loses.
+    let state = with_account("ABC123", Some("Nia"), "Mo");
+    assert_eq!(join_of(&state), joined_as("Nia"));
+  }
+
+  #[test]
+  fn without_a_display_name_the_join_goes_out_under_what_is_typed() {
+    for account in [None, Some("   ")] {
+      let state = with_account("ABC123", account, " Mo ");
+      assert!(state.account.is_none());
+      assert_eq!(join_of(&state), joined_as("Mo"));
+    }
+  }
+
+  #[test]
+  fn an_empty_name_is_never_sent() {
+    assert!(join_of(&with_account("ABC123", None, "")).is_empty());
+    assert!(join_of(&with_account("ABC123", None, "   ")).is_empty());
+    assert!(join_of(&with_account("ABC123", Some(" "), "")).is_empty());
+    // And a display name does not rescue an incomplete code.
+    assert!(join_of(&with_account("AB", Some("Nia"), "")).is_empty());
+  }
+
+  #[test]
+  fn a_long_display_name_is_cut_at_the_engines_limit() {
+    let state = with_account("ABC123", Some(&"x".repeat(50)), "");
+    assert_eq!(state.join_name().chars().count(), NAME_LIMIT);
   }
 
   #[test]
