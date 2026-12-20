@@ -321,6 +321,14 @@ impl Library {
             self.matcher = Matcher::empty(LocalWhy::Unreadable);
           }
           Some(songs) => {
+            // The files go to the loudness measurer (it does nothing with Normalize volume off).
+            crate::infra::audio::measure::library_scanned(
+              songs
+                .iter()
+                .filter_map(|s| s.uri.as_deref())
+                .filter_map(|u| crate::infra::local::file_uri_to_path(u).ok())
+                .collect(),
+            );
             self.matcher = matcher.unwrap_or_else(|| Matcher::build(&songs));
             self.status.state = if songs.is_empty() {
               LocalState::Empty

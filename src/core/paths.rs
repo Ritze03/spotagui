@@ -7,10 +7,10 @@ use std::{
 
 const APP_DIR: &str = "spotatui";
 const FALLBACK_CONFIG_DIR: [&str; 1] = [".config"];
-#[cfg(any(feature = "spotify-session", test))]
+#[cfg(any(feature = "spotify-session", feature = "local-files", test))]
 const FALLBACK_CACHE_DIR: [&str; 1] = [".cache"];
 const FALLBACK_STATE_DIR: [&str; 2] = [".local", "state"];
-#[cfg(any(feature = "spotify-session", test))]
+#[cfg(any(feature = "spotify-session", feature = "local-files", test))]
 const XDG_CACHE_HOME_ENV: &str = "XDG_CACHE_HOME";
 const XDG_CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
 const XDG_STATE_HOME_ENV: &str = "XDG_STATE_HOME";
@@ -29,7 +29,7 @@ pub(crate) fn app_config_dir() -> Option<PathBuf> {
 /// Uses `$XDG_CACHE_HOME/spotatui` when XDG_CACHE_HOME is set to an absolute
 /// path, otherwise falls back to `$HOME/.cache/spotatui`.
 /// Unit tests always use a process-private temporary directory instead.
-#[cfg(any(feature = "spotify-session", test))]
+#[cfg(any(feature = "spotify-session", feature = "local-files", test))]
 pub(crate) fn app_cache_dir() -> Option<PathBuf> {
   app_dir(XDG_CACHE_HOME_ENV, &FALLBACK_CACHE_DIR)
 }
@@ -197,6 +197,13 @@ pub(crate) fn soloist_cache_dir() -> Option<PathBuf> {
 #[cfg(feature = "gui")]
 pub(crate) fn visualizer_config_path() -> Option<PathBuf> {
   app_config_dir().map(|dir| dir.join("visualizer.yml"))
+}
+
+/// The measured loudness of the user's own song files: `<cache dir>/loudness.json`. A cache,
+/// so deleting it only means the songs are measured again.
+#[cfg(feature = "local-files")]
+pub(crate) fn loudness_cache_path() -> Option<PathBuf> {
+  app_cache_dir().map(|dir| dir.join("loudness.json"))
 }
 
 /// Directory holding this run's log file.

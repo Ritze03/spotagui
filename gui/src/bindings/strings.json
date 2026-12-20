@@ -1276,7 +1276,7 @@
       "behavior_list_highlight_icon_name": "List Highlight Icon",
       "behavior_local_music_path_description": "The folder Local Files reads",
       "behavior_local_music_path_name": "Music Folder",
-      "behavior_normalize_volume_description": "Even out loudness between tracks, as Spotify does; local files follow their ReplayGain tags from the next song (Spotify applies on restart)",
+      "behavior_normalize_volume_description": "Even out loudness between tracks, as Spotify does; local files are measured in the background (Spotify applies on restart)",
       "behavior_normalize_volume_name": "Normalize Volume",
       "behavior_paused_icon_description": "Icon for paused state",
       "behavior_paused_icon_name": "Paused Icon",

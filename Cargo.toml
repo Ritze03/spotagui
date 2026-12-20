@@ -133,6 +133,8 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 httparse = { version = "1.10", optional = true }
 url = "2.5"
 percent-encoding = "2.3.2"
+# EBU R128 loudness meter (pure Rust, MIT) for songs without gain tags; behind `local-files`.
+ebur128 = { version = "0.1", optional = true }
 
 # librespot's TLS: native-tls on desktops, rustls on Android, where native-tls
 # would mean an OpenSSL build with the NDK. The two are mutually exclusive.
@@ -252,7 +254,7 @@ queue-download = ["audio-decode-queue", "dep:tempfile"]
 # every plain `cargo build`. It also carries `soloist`, so the release binaries
 # ship the Soloist engine.
 all-sources = ["local-files", "subsonic", "internet-radio", "youtube", "qobuz", "soloist"]
-local-files = ["audio-decode-queue", "queue", "dep:lofty"]
+local-files = ["audio-decode-queue", "queue", "dep:lofty", "dep:ebur128"]
 subsonic = ["dep:md-5", "audio-decode-queue", "queue", "queue-download", "dep:tempfile", "reqwest/stream"]
 internet-radio = ["audio-decode", "dep:stream-download", "dep:icy-metadata"]
 # YouTube via an external `yt-dlp` binary (no new crates): search with

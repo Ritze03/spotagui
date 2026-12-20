@@ -24,7 +24,13 @@ static NORMALIZE: AtomicBool = AtomicBool::new(false);
 
 /// Follows `behavior.normalize_volume`; read when the next song is staged.
 pub fn set_normalize(on: bool) {
-  NORMALIZE.store(on, Ordering::Relaxed);
+  let was = NORMALIZE.swap(on, Ordering::Relaxed);
+  #[cfg(feature = "local-files")]
+  if on && !was {
+    super::measure::measure_library_in_background();
+  }
+  #[cfg(not(feature = "local-files"))]
+  let _ = was;
 }
 
 pub fn normalize_on() -> bool {
@@ -52,10 +58,17 @@ fn parse_number(text: &str) -> Option<f32> {
 
 /// The linear gain for a song with `tags`: 1.0 when normalization is off, the file has no usable
 /// gain tag, or the numbers are malformed.
+#[cfg(test)]
 pub fn gain_for(tags: &LoudnessTags, normalize_on: bool) -> f32 {
   if !normalize_on {
     return 1.0;
   }
+  tag_gain(tags).unwrap_or(1.0)
+}
+
+/// The linear gain the tags give, `None` when they hold no usable gain (the song is then
+/// measured instead).
+pub fn tag_gain(tags: &LoudnessTags) -> Option<f32> {
   let replay = tags
     .track_gain
     .as_deref()
@@ -66,9 +79,7 @@ pub fn gain_for(tags: &LoudnessTags, normalize_on: bool) -> f32 {
     .as_deref()
     .and_then(|t| t.trim().parse::<i32>().ok())
     .map(|q| q as f32 / 256.0 + R128_TO_SPOTIFY_DB);
-  let Some(db) = replay.or(r128) else {
-    return 1.0;
-  };
+  let db = replay.or(r128)?;
   // Never more than +20 dB, whatever a tag claims.
   let mut gain = 10f32.powf(db.clamp(-60.0, 20.0) / 20.0);
   let peak = tags
@@ -80,48 +91,87 @@ pub fn gain_for(tags: &LoudnessTags, normalize_on: bool) -> f32 {
     Some(p) => gain = gain.min(1.0 / p),
     None => gain = gain.min(1.0),
   }
-  gain
+  Some(gain)
+}
+
+/// Spotify's target level the measured songs are brought to.
+pub const TARGET_LUFS: f64 = -14.0;
+
+/// The linear gain that brings a song measured at `lufs` (integrated, gated) with sample peak
+/// `peak` (linear, 1.0 = full scale) to [`TARGET_LUFS`], never past the point where its peak
+/// would clip and never more than +20 dB. A silent or non-finite measurement gives 1.0.
+pub fn gain_from_measure(lufs: f64, peak: f64) -> f32 {
+  if !lufs.is_finite() || !peak.is_finite() || peak <= 0.0 {
+    return 1.0;
+  }
+  let db = (TARGET_LUFS - lufs).clamp(-60.0, 20.0);
+  let gain = 10f64.powf(db / 20.0);
+  gain.min(1.0 / peak) as f32
 }
 
 /// The gain for the song at `path` under the current setting. Reads tags only when
 /// normalization is on.
 #[cfg(feature = "local-files")]
 pub fn file_gain(path: &std::path::Path) -> f32 {
-  file_gain_with(path, normalize_on())
+  if !normalize_on() {
+    return 1.0;
+  }
+  // A temp file is a download of a streaming source: tags only, nothing worth caching by path.
+  let store = (!path.starts_with(std::env::temp_dir())).then(super::measure::global_store);
+  let gain = file_gain_with(path, true, store, super::measure::PLAY_WAIT);
+  if gain.is_none() {
+    // Too slow to wait for: this song plays unchanged now, and is measured next at the front.
+    super::measure::measure_soon(path);
+  }
+  gain.unwrap_or(1.0)
 }
 
+/// `Some(gain)` when the song's gain is known (tags, the `store`, or measured within `budget`),
+/// `None` when measuring would take longer than `budget`. A song that cannot be decoded is
+/// `Some(1.0)`. Nothing is measured with `normalize` off or without a `store`.
 #[cfg(feature = "local-files")]
-fn file_gain_with(path: &std::path::Path, normalize: bool) -> f32 {
+pub(super) fn file_gain_with(
+  path: &std::path::Path,
+  normalize: bool,
+  store: Option<&super::measure::Store>,
+  budget: std::time::Duration,
+) -> Option<f32> {
   use lofty::config::ParseOptions;
   use lofty::file::TaggedFileExt;
   use lofty::probe::Probe;
   use lofty::tag::ItemKey;
 
   if !normalize {
-    return 1.0;
+    return Some(1.0);
   }
-  let Ok(tagged) =
+  if let Ok(tagged) =
     Probe::open(path).and_then(|p| p.options(ParseOptions::new().read_cover_art(false)).read())
-  else {
-    return 1.0;
-  };
-  let mut tags = LoudnessTags::default();
-  for tag in tagged.tags() {
-    let get = |key| tag.get_string(key).map(str::to_owned);
-    tags.track_gain = tags
-      .track_gain
-      .take()
-      .or_else(|| get(ItemKey::ReplayGainTrackGain));
-    tags.track_peak = tags
-      .track_peak
-      .take()
-      .or_else(|| get(ItemKey::ReplayGainTrackPeak));
-    tags.r128_track_gain = tags
-      .r128_track_gain
-      .take()
-      .or_else(|| get(ItemKey::R128TrackGain));
+  {
+    let mut tags = LoudnessTags::default();
+    for tag in tagged.tags() {
+      let get = |key| tag.get_string(key).map(str::to_owned);
+      tags.track_gain = tags
+        .track_gain
+        .take()
+        .or_else(|| get(ItemKey::ReplayGainTrackGain));
+      tags.track_peak = tags
+        .track_peak
+        .take()
+        .or_else(|| get(ItemKey::ReplayGainTrackPeak));
+      tags.r128_track_gain = tags
+        .r128_track_gain
+        .take()
+        .or_else(|| get(ItemKey::R128TrackGain));
+    }
+    // Tags win when present.
+    if let Some(gain) = tag_gain(&tags) {
+      return Some(gain);
+    }
   }
-  gain_for(&tags, true)
+  match store {
+    Some(store) => store.gain_of(path, budget),
+    None => Some(1.0),
+  }
 }
 
 /// Without tag reading every file plays unchanged.
@@ -216,6 +266,7 @@ mod tests {
     use super::super::*;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::time::Duration;
 
     fn dir() -> PathBuf {
       let base = std::env::var_os("TMPDIR")
@@ -252,7 +303,7 @@ mod tests {
     }
 
     fn db_change(path: &Path, normalize: bool) -> f32 {
-      let gain = file_gain_with(path, normalize);
+      let gain = file_gain_with(path, normalize, None, Duration::ZERO).unwrap();
       20.0 * (rms(path, gain) / rms(path, 1.0)).log10()
     }
 
@@ -326,7 +377,7 @@ mod tests {
       let Some(path) = make("plain.flac", &[]) else {
         return;
       };
-      assert_eq!(file_gain_with(&path, true), 1.0);
+      assert_eq!(file_gain_with(&path, true, None, Duration::ZERO), Some(1.0));
       assert!(db_change(&path, true).abs() < 0.05);
     }
 
@@ -336,7 +387,7 @@ mod tests {
       let Some(path) = make("r128.opus", &[("R128_TRACK_GAIN", "-2560")]) else {
         return;
       };
-      let gain = file_gain_with(&path, true);
+      let gain = file_gain_with(&path, true, None, Duration::ZERO).unwrap();
       assert!((20.0 * gain.log10() + 1.0).abs() < 0.05, "gain {gain}");
     }
   }
