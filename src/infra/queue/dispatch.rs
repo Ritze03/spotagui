@@ -495,6 +495,14 @@ async fn play_queued_spotify(app: &Arc<Mutex<App>>, track: &TrackInfo, uri: &str
         .as_ref()
         .is_some_and(|p| p.is_available())
   };
+  // Under Soloist the window's own queue starts the song as an ordinary start.
+  if !playable && {
+    let mut guard = app.lock().await;
+    let soloist = guard.soloist_engine_installed();
+    guard.queue_start_on_soloist(uri, soloist)
+  } {
+    return true;
+  }
   if !playable {
     set_status(
       app,

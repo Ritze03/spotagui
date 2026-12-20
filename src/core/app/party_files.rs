@@ -84,6 +84,12 @@ impl App {
           .is_some_and(|uri| uri.starts_with("file:")))
   }
 
+  /// Tests: the bench plays a song file (`None`: it stopped). The bench models no decoded player.
+  #[cfg(test)]
+  pub(crate) fn party_play_file_for_test(&mut self, now: Option<super::party::PartyNow>) {
+    self.party_seek.file_for_test = now;
+  }
+
   /// A guest lacks the host's song file `entry`: its player is silent for the song and it says
   /// once which song it is. Why not a Spotify song of the same name: it may be another recording.
   pub(crate) fn party_lacks(&mut self, entry: &str) {
@@ -91,7 +97,7 @@ impl App {
       return;
     }
     self.party_seek.lacked = Some(entry.to_string());
-    log::info!("[party] guest has no file for the host's song");
+    log::info!("[party] guest has no file for the host's song {entry}");
     if crate::core::plugin_api::playback_state(self).is_some_and(|p| p.is_playing) {
       self.dispatch(IoEvent::PausePlayback);
     }
@@ -111,7 +117,7 @@ impl App {
   pub(super) fn party_host_lacks(&mut self, entry: &str) {
     let (title, artist) = names_of(entry);
     let note = format!("The host doesn't have '{title}' by {artist}, so it was skipped");
-    log::info!("[party] host has no file for a guest's song");
+    log::info!("[party] host has no file for a guest's song {entry}");
     self.set_status_message(note.clone(), 6);
     self.party_seek.list.note = Some((clean_text(&note), Instant::now()));
   }

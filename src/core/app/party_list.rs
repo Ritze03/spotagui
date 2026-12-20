@@ -69,6 +69,20 @@ impl App {
   /// other members can use, and how many of them were queued by hand. `None` while the fetched
   /// queue still belongs to another song.
   fn party_upcoming(&self, now: &str) -> Option<(Vec<String>, usize)> {
+    // A song file plays with no mixed playlist around it: Spotify's queue belongs to the paused
+    // player, and what follows the file is the own queue. Why: the host's own adds and a guest's
+    // queued songs showed nowhere while a file played (the queue state names the paused song).
+    if self.active_decoded_source() && self.mixed_context().is_none() {
+      let mut next: Vec<String> = self
+        .native_queue
+        .iter()
+        .filter_map(|track| self.party_entry_of_track(track))
+        .filter_map(|uri| party_plan::wire_uri(&uri))
+        .collect();
+      next.truncate(party_plan::NEXT_MAX);
+      let queued = next.len();
+      return Some((next, queued));
+    }
     let state = self.queue.as_ref()?;
     let uri_of = |item: &PlayableInfo| match item {
       PlayableInfo::Track(track) => track.uri.clone().unwrap_or_default(),
@@ -297,7 +311,8 @@ impl App {
   /// The names of the host's songs arrived.
   pub(crate) fn party_learn_tracks(&mut self, tracks: Vec<TrackInfo>) {
     if matches!(&self.party_session, Some(s) if s.role == PartyRole::Host) {
-      // A guest's songs in the host's queue get their names.
+      // A guest's songs in the host's queue and in the list it picked get their names.
+      self.sorted_learn_tracks(&tracks);
       for track in tracks {
         for queued in self.native_queue.iter_mut() {
           if queued.uri == track.uri && queued.id.is_none() {

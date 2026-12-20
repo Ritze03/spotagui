@@ -298,6 +298,26 @@ impl App {
     self.sorted_start_at(at, false);
   }
 
+  /// Names for rows that were started by uri alone (a party guest's list at the host).
+  pub(super) fn sorted_learn_tracks(&mut self, named: &[TrackInfo]) {
+    let Some(session) = self.sorted.session.as_mut() else {
+      return;
+    };
+    let mut learned = false;
+    for row in std::sync::Arc::make_mut(&mut session.tracks) {
+      if row.id.is_some() {
+        continue;
+      }
+      if let Some(track) = named.iter().find(|track| track.uri == row.uri) {
+        *row = track.clone();
+        learned = true;
+      }
+    }
+    if learned {
+      self.display_revisions.bump(DisplayDomain::Queue);
+    }
+  }
+
   /// The list the window started plays, in the order it plays (for the tests).
   #[allow(dead_code)]
   pub fn sorted_order(&self) -> Option<Vec<String>> {

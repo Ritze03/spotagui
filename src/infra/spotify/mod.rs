@@ -13,7 +13,7 @@ mod listening;
 mod live_tests;
 pub mod lyrics;
 mod metadata;
-mod player;
+pub(crate) mod player;
 mod playlists;
 mod router;
 mod search;

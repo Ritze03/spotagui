@@ -330,12 +330,18 @@ impl App {
       self.set_status_message(self.strings().status.app.music_cannot_queue, 3);
       return false;
     }
+    // A song file plays under the window's own queue (the user's own file, or a party guest's
+    // at the host): a Spotify track waits in the own queue and starts when the file ends. Why:
+    // handed to Soloist's queue it waited unseen under the paused player, showed in no Queue
+    // tab, and played only after something else was started (a live party, the host's log).
+    let after_file = self.queue_delegation && self.active_decoded_source();
     // A Spotify track controlled on an external device has no native sink to
     // play through, so fall back to the Spotify Web-API queue.
     if matches!(
       crate::core::queue::queue_item_source(&uri),
       crate::core::queue::QueueItemSource::Spotify
     ) && self.spotify_external_device_active()
+      && !after_file
     {
       return self.try_dispatch(IoEvent::AddItemToQueue(uri));
     }

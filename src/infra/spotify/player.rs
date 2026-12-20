@@ -577,10 +577,10 @@ fn is_playing_on(cluster: &Cluster, device_id: &str) -> bool {
 }
 
 /// The `play` command for a Web API play body; `None` for a bare resume.
-fn play_command(body: Option<&Value>) -> Option<Value> {
+pub(crate) fn play_command(body: Option<&Value>) -> Option<Value> {
   let body = body.filter(|body| body.is_object())?;
   let offset = &body["offset"];
-  let skip_to = match (offset["uri"].as_str(), offset["position"].as_u64()) {
+  let mut skip_to = match (offset["uri"].as_str(), offset["position"].as_u64()) {
     (Some(uri), _) => json!({ "track_uri": uri }),
     (None, Some(position)) => json!({ "track_index": position }),
     (None, None) => json!({}),
@@ -615,17 +615,27 @@ fn play_command(body: Option<&Value>) -> Option<Value> {
       .map(|uri| json!({ "uri": uri }))
       .collect();
     // Why: Soloist drops a play whose context uri is empty (200, then "stopped", nothing
-    // plays). Spotify resolves a track uri as a one-track context, so the first track names the
-    // context while the explicit pages still define the list.
-    let first = body["uris"][0].as_str().unwrap_or_default();
-    let url = if first.is_empty() {
+    // plays). Spotify resolves a track uri as a one-track context, so the track the start is
+    // aimed at names the context while the explicit pages still define the list. Why not always
+    // the first track: Soloist resolves a context by its uri and not by our pages (issue #10), so
+    // a list named by its first song holds no row 46 and the start plays nothing (a party guest's
+    // picks from a 51-song list, `App::party_host_pick`). `skip_to` then names the track too.
+    let at = offset["position"]
+      .as_u64()
+      .and_then(|position| usize::try_from(position).ok())
+      .filter(|at| body["uris"][*at].is_string())
+      .unwrap_or(0);
+    let named = body["uris"][at].as_str().unwrap_or_default();
+    if at > 0 {
+      skip_to = json!({ "track_uri": named });
+    }
+    let url = if named.is_empty() {
       String::new()
     } else {
-      format!("context://{first}")
+      format!("context://{named}")
     };
-    json!({ "uri": first, "url": url, "metadata": {}, "pages": [{ "tracks": tracks }] })
+    json!({ "uri": named, "url": url, "metadata": {}, "pages": [{ "tracks": tracks }] })
   };
-  let mut skip_to = skip_to;
   if body["context_uri"].is_string() && skip_to["track_uri"].is_null() {
     let clicked = offset["position"]
       .as_u64()
@@ -1069,7 +1079,10 @@ mod tests {
       list["context"]["pages"][0]["tracks"][1]["uri"],
       "spotify:track:b"
     );
-    assert_eq!(list["options"]["skip_to"]["track_index"], 1);
+    assert_eq!(
+      list["options"]["skip_to"],
+      json!({ "track_uri": "spotify:track:b" })
+    );
 
     assert!(play_command(None).is_none(), "no body is a resume");
   }
@@ -1096,10 +1109,21 @@ mod tests {
     .unwrap();
     assert_eq!(
       list["context"],
-      json!({ "uri": "spotify:track:a", "url": "context://spotify:track:a", "metadata": {},
-        "pages": [{ "tracks": [{ "uri": "spotify:track:a" }, { "uri": "spotify:track:b" }] }] })
+      json!({ "uri": "spotify:track:b", "url": "context://spotify:track:b", "metadata": {},
+        "pages": [{ "tracks": [{ "uri": "spotify:track:a" }, { "uri": "spotify:track:b" }] }] }),
+      "the started song names the context: a player that resolves it finds the song there"
     );
-    assert_eq!(list["options"]["skip_to"], json!({ "track_index": 1 }));
+    assert_eq!(
+      list["options"]["skip_to"],
+      json!({ "track_uri": "spotify:track:b" })
+    );
+    let first = play_command(Some(&json!({
+      "uris": ["spotify:track:a", "spotify:track:b"],
+      "offset": { "position": 0 },
+    })))
+    .unwrap();
+    assert_eq!(first["context"]["uri"], "spotify:track:a");
+    assert_eq!(first["options"]["skip_to"], json!({ "track_index": 0 }));
   }
 
   #[test]

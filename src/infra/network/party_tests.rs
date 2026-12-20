@@ -150,6 +150,16 @@ impl Relay {
     Self { url, room, cut }
   }
 
+  /// Another relay at `url` (a local copy of the real one, `wrangler dev --local`): nothing of
+  /// its wire is seen here.
+  fn external(url: &str) -> Self {
+    Self {
+      url: url.to_string(),
+      room: Arc::default(),
+      cut: tokio::sync::broadcast::channel(8).0,
+    }
+  }
+
   fn room(&self) -> std::sync::MutexGuard<'_, Room> {
     self.room.lock().unwrap()
   }
@@ -275,6 +285,43 @@ struct Player {
   repeats_one: bool,
   /// Starts that really happened: the song and the place.
   starts: Vec<(String, u64)>,
+  /// Soloist resolves a context by its uri, not by the pages sent with it (see `soloist_list`).
+  soloist: bool,
+  /// Starts such a player dropped: the song to skip to is not in what it resolved.
+  dropped: usize,
+}
+
+/// What Spotify's autoplay goes on with after a one-song context.
+const AUTOPLAY: u32 = 999;
+
+/// What Soloist makes of a list with no context, from the connect command the engine really
+/// sends: the context's uri is a track, so it holds that one song (and autoplay after it), and
+/// the start is dropped when its `skip_to` names nothing in there. A model, not Soloist: the
+/// rule is what issue #10 and a live party's log showed.
+#[cfg(feature = "spotify-session")]
+fn soloist_list(uris: &[String], offset: Option<usize>) -> Option<Vec<String>> {
+  let mut body = serde_json::json!({ "uris": uris });
+  if let Some(offset) = offset {
+    body["offset"] = serde_json::json!({ "position": offset });
+  }
+  let command = crate::infra::spotify::player::play_command(Some(&body)).unwrap();
+  let only = command["context"]["uri"].as_str().unwrap();
+  let skip_to = &command["options"]["skip_to"];
+  let found = match (
+    skip_to["track_uri"].as_str(),
+    skip_to["track_index"].as_u64(),
+  ) {
+    (Some(uri), _) => uri == only,
+    (None, Some(index)) => index == 0,
+    (None, None) => true,
+  };
+  found.then(|| vec![only.to_string(), song(AUTOPLAY)])
+}
+
+/// A build with no Spotify session has no connect command to look at.
+#[cfg(not(feature = "spotify-session"))]
+fn soloist_list(uris: &[String], offset: Option<usize>) -> Option<Vec<String>> {
+  Some(vec![uris[offset.unwrap_or(0)].clone(), song(AUTOPLAY)])
 }
 
 impl Player {
@@ -318,6 +365,8 @@ struct Member {
   seen: Option<String>,
   /// The songs of this member's playlists by uri: what reading one answers.
   playlists: HashMap<String, Vec<String>>,
+  /// The picks this member's app sent (`IoEvent::PartyPick`).
+  picks: usize,
 }
 
 impl Member {
@@ -337,6 +386,7 @@ impl Member {
       player: Player::default(),
       seen: None,
       playlists: HashMap::new(),
+      picks: 0,
     }
   }
 
@@ -347,11 +397,12 @@ impl Member {
   }
 
   async fn join(relay: &Relay, name: &str) -> Self {
+    Self::join_code(relay, "ABC123", name).await
+  }
+
+  async fn join_code(relay: &Relay, code: &str, name: &str) -> Self {
     let mut member = Self::new(relay);
-    member
-      .network
-      .join_party("ABC123".into(), name.into())
-      .await;
+    member.network.join_party(code.into(), name.into()).await;
     member
   }
 
@@ -403,6 +454,8 @@ impl Member {
       self.seen = Some(uri);
     }
     app.flush_user_queue();
+    // The driver's tick: a list the app keeps in order goes on before the song ends.
+    app.sorted_tick();
     if *app.party_status() == sync::PartyStatus::Hosting && app.party_share_due() {
       app.dispatch(IoEvent::SyncPlayback);
     }
@@ -438,8 +491,43 @@ impl Member {
     let mut busy = !events.is_empty();
     for event in events {
       match event {
-        IoEvent::StartPlayback(None, Some(uris), offset) => {
-          let start = self.app.lock().await.party_start_for(&uris);
+        IoEvent::StartPlayback(None, Some(asked), asked_offset) => {
+          let file = asked[0].starts_with("file:");
+          let (mut uris, mut offset) = (asked.clone(), asked_offset);
+          // A list started inside its playlist plays there.
+          let ordered = self
+            .app
+            .lock()
+            .await
+            .ordered_start_context(&asked)
+            .is_some();
+          if self.player.soloist && !file && !ordered {
+            let Some(list) = soloist_list(&asked, asked_offset) else {
+              self.player.dropped += 1;
+              self.player.playing = false;
+              continue;
+            };
+            (uris, offset) = (list, None);
+          }
+          {
+            // A song file plays through the app's own player: it owns the sound until a
+            // Spotify start takes it back (`Network::start_playback` in the engine).
+            let mut app = self.app.lock().await;
+            if file {
+              app.claim_decoded_sink(crate::core::source::Source::Local);
+              app.party_play_file_for_test(Some(crate::core::app::PartyNow {
+                uri: Some(uris[offset.unwrap_or(0)].clone()),
+                title: Some("Song".into()),
+                duration_ms: Some(200_000),
+                position_ms: 0,
+                is_playing: true,
+              }));
+            } else {
+              app.release_decoded_sink_claim();
+              app.party_play_file_for_test(None);
+            }
+          }
+          let start = self.app.lock().await.party_start_for(&asked);
           self.player.at = offset.unwrap_or(0);
           self.player.list = uris;
           self.player.queued_now = None;
@@ -485,6 +573,7 @@ impl Member {
           self.app.lock().await.party_learn_tracks(named.collect());
         }
         IoEvent::PartyPick(mut pick) => {
+          self.picks += 1;
           if pick.list.is_empty() {
             let read = pick
               .context
@@ -541,8 +630,18 @@ fn track_info(uri: &str) -> TrackInfo {
   crate::core::test_helpers::queued_track(uri, &format!("Song {uri}"))
 }
 
+thread_local! {
+  /// This test talks to a relay over a real network: quiet means quiet for longer.
+  static LIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Lets everything settle: every member runs until no one has anything left to do.
 async fn settle(members: &mut [&mut Member]) {
+  let pause = if LIVE.with(std::cell::Cell::get) {
+    Duration::from_millis(60)
+  } else {
+    Duration::from_millis(4)
+  };
   let mut quiet = 0;
   while quiet < 5 {
     let mut busy = false;
@@ -550,7 +649,7 @@ async fn settle(members: &mut [&mut Member]) {
       busy |= member.step().await;
     }
     quiet = if busy { 0 } else { quiet + 1 };
-    tokio::time::sleep(Duration::from_millis(4)).await;
+    tokio::time::sleep(pause).await;
   }
 }
 
@@ -574,12 +673,25 @@ async fn host_plays(members: &mut [&mut Member], uris: Vec<String>, offset: usiz
 
 async fn room_of_three(mode: sync::ControlMode) -> (Relay, Member, Member, Member) {
   let relay = Relay::start().await;
-  let mut host = Member::host(&relay, mode).await;
-  settle(&mut [&mut host]).await;
-  let mut ana = Member::join(&relay, "Ana").await;
-  let mut ben = Member::join(&relay, "Ben").await;
-  settle(&mut [&mut host, &mut ana, &mut ben]).await;
+  let (host, ana, ben) = three_at(&relay, mode).await;
   (relay, host, ana, ben)
+}
+
+/// A host and two guests in a new room of `relay`, joined with the code the relay gave.
+async fn three_at(relay: &Relay, mode: sync::ControlMode) -> (Member, Member, Member) {
+  let mut host = Member::host(relay, mode).await;
+  settle(&mut [&mut host]).await;
+  let code = host
+    .app
+    .lock()
+    .await
+    .party_session()
+    .map(|session| session.code.clone())
+    .unwrap_or_default();
+  let mut ana = Member::join_code(relay, &code, "Ana").await;
+  let mut ben = Member::join_code(relay, &code, "Ben").await;
+  settle(&mut [&mut host, &mut ana, &mut ben]).await;
+  (host, ana, ben)
 }
 
 // ---- following ----
@@ -1562,4 +1674,237 @@ async fn an_older_host_without_profiles_is_followed_and_never_sent_a_hello() {
     .wire
     .iter()
     .all(|raw| !raw.contains("\"hello\"")));
+}
+
+// ---- a stuck room and the queue while a song file plays (a live party, row 146) ----
+
+/// Ana picks row 46 of a 51-song list at a Soloist host; then half a minute with no input.
+async fn a_later_row_pick(members: &mut [&mut Member]) {
+  for member in members.iter_mut() {
+    member.player.soloist = true;
+  }
+  // The host plays a sorted playlist, kept in its order by the sorted session.
+  members[0]
+    .app
+    .lock()
+    .await
+    .sorted_play(crate::core::app::SortedStart {
+      context: Some("spotify:playlist:5555555555555555555555".into()),
+      tracks: songs(1..4).iter().map(|uri| track_info(uri)).collect(),
+      offset: 0,
+      sort: Some("title".into()),
+      controlled: false,
+    });
+  settle(members).await;
+  round(members).await;
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(1)));
+  }
+  members[1]
+    .apply(Action::PlayUris {
+      uris: songs(100..151),
+      offset: Some(46),
+    })
+    .await;
+  settle(members).await;
+  round(members).await;
+
+  assert_eq!(
+    members[0].player.dropped, 0,
+    "the host's player took the start"
+  );
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(146)));
+  }
+  let picks = |members: &[&mut Member]| members.iter().map(|m| m.picks).sum::<usize>();
+  assert_eq!(picks(members), 1);
+  let starts: Vec<usize> = members.iter().map(|m| m.player.starts.len()).collect();
+
+  // Half a minute of the room with no input: no pick goes out, nobody starts anything again.
+  for _ in 0..15 {
+    if LIVE.with(std::cell::Cell::get) {
+      tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    for member in members.iter_mut() {
+      member.play_on(2_000);
+    }
+    round(members).await;
+  }
+  assert_eq!(picks(members), 1);
+  let after: Vec<usize> = members.iter().map(|m| m.player.starts.len()).collect();
+  assert_eq!(after, starts);
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(146)));
+  }
+
+  // The guest's Next and Previous are skips, never picks; they walk the list it picked from.
+  members[1].apply(Action::NextTrack).await;
+  settle(members).await;
+  round(members).await;
+  assert_eq!(picks(members), 1);
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(147)));
+  }
+  assert_eq!(members[2].next().await, [song(148), song(149), song(150)]);
+  members[1].apply(Action::PreviousTrack).await;
+  settle(members).await;
+  round(members).await;
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(146)));
+  }
+
+  // The song ends at the host: the list goes on, not Spotify's autoplay.
+  members[0].player.position_ms = SONG_MS - 200;
+  settle(members).await;
+  round(members).await;
+  assert_eq!(members[0].player.dropped, 0);
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(147)));
+  }
+  assert_eq!(picks(members), 1);
+}
+
+#[tokio::test]
+async fn a_guests_pick_from_a_later_row_plays_at_a_soloist_host_and_nothing_picks_again_by_itself()
+{
+  let (relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::SharedControl).await;
+  a_later_row_pick(&mut [&mut host, &mut ana, &mut ben]).await;
+  let wire_picks = relay
+    .room()
+    .wire
+    .iter()
+    .filter(|message| message.contains("play_track"))
+    .count();
+  assert_eq!(wire_picks, 1);
+}
+
+/// The host plays its own copy of `ENTRY`; Ana has it too.
+async fn on_a_song_file(members: &mut [&mut Member]) {
+  members[0].player.soloist = true;
+  folder(&*members[0], vec![song_file("host")]).await;
+  folder(&*members[1], vec![song_file("ana")]).await;
+  host_plays(members, songs(1..3), 0).await;
+  members[0]
+    .apply(Action::PlayUris {
+      uris: vec!["file:///host/song.mp3".into()],
+      offset: Some(0),
+    })
+    .await;
+  settle(members).await;
+  round(members).await;
+  assert_eq!(members[1].player.list, ["file:///ana/song.mp3"]);
+}
+
+/// The song file at the host ends: the queue router takes the own queue's head (the engine's
+/// `advance_native_queue`) and, under Soloist, starts it as an ordinary start.
+async fn host_file_ends(members: &mut [&mut Member]) {
+  {
+    let mut app = members[0].app.lock().await;
+    let head = app.native_queue.remove(0).uri.unwrap();
+    assert!(app.queue_start_on_soloist(&head, true));
+  }
+  settle(members).await;
+  round(members).await;
+}
+
+async fn host_queue(member: &Member) -> Vec<Option<String>> {
+  member
+    .app
+    .lock()
+    .await
+    .native_queue
+    .iter()
+    .map(|t| t.uri.clone())
+    .collect()
+}
+
+async fn the_host_queues_while_its_file_plays(members: &mut [&mut Member]) {
+  on_a_song_file(members).await;
+  members[0]
+    .apply(Action::QueueTrack(track_info(&song(20))))
+    .await;
+  settle(members).await;
+  round(members).await;
+
+  assert_eq!(
+    host_queue(&*members[0]).await,
+    [Some(song(20))],
+    "in the host's own queue"
+  );
+  assert!(
+    members[0].player.queue.is_empty(),
+    "not in the paused player's queue"
+  );
+  assert_eq!(members[1].next().await, [song(20)]);
+  assert_eq!(members[2].next().await, [song(20)]);
+
+  host_file_ends(members).await;
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(20)));
+  }
+}
+
+async fn a_guest_queues_while_the_hosts_file_plays(members: &mut [&mut Member]) {
+  on_a_song_file(members).await;
+  members[1]
+    .apply(Action::QueueTrack(track_info(&song(21))))
+    .await;
+  assert_eq!(
+    members[1].app.lock().await.status_message(),
+    Some("Sent to the host's queue")
+  );
+  settle(members).await;
+  round(members).await;
+
+  assert_eq!(host_queue(&*members[0]).await, [Some(song(21))]);
+  assert_eq!(members[1].next().await, [song(21)]);
+  assert_eq!(members[2].next().await, [song(21)]);
+
+  host_file_ends(members).await;
+  for member in members.iter() {
+    assert_eq!(member.song(), Some(song(21)));
+  }
+}
+
+#[tokio::test]
+async fn the_hosts_add_to_queue_while_a_song_file_plays_is_shown_to_everyone_and_plays_next() {
+  let (_relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::SharedControl).await;
+  the_host_queues_while_its_file_plays(&mut [&mut host, &mut ana, &mut ben]).await;
+}
+
+#[tokio::test]
+async fn a_guests_add_to_queue_while_the_host_plays_a_song_file_reaches_the_hosts_queue() {
+  let (_relay, mut host, mut ana, mut ben) = room_of_three(sync::ControlMode::SharedControl).await;
+  a_guest_queues_while_the_hosts_file_plays(&mut [&mut host, &mut ana, &mut ben]).await;
+}
+
+/// The same three cases against a local copy of the real relay (`worker-relay/`, run with
+/// `wrangler dev --local`), never the deployed one. Run by hand:
+/// `SPOTAGUI_PARTY_RELAY=ws://127.0.0.1:<port>/ws cargo test ... -- --ignored live_relay`.
+/// The relay lets one address create and join 10 times an hour: this uses 3 and 6.
+#[tokio::test]
+#[ignore = "needs a local relay (SPOTAGUI_PARTY_RELAY)"]
+async fn the_live_relay_cases_hold_against_a_local_copy_of_the_relay() {
+  let Ok(url) = std::env::var("SPOTAGUI_PARTY_RELAY") else {
+    return;
+  };
+  assert!(
+    url.starts_with("ws://127.0.0.1:") || url.starts_with("ws://localhost:"),
+    "a local relay only: {url}"
+  );
+  LIVE.with(|live| live.set(true));
+  let relay = Relay::external(&url);
+  let mode = sync::ControlMode::SharedControl;
+  let (mut host, mut ana, mut ben) = three_at(&relay, mode.clone()).await;
+  assert_eq!(
+    host.app.lock().await.party_session().unwrap().guests.len(),
+    2
+  );
+  a_later_row_pick(&mut [&mut host, &mut ana, &mut ben]).await;
+  drop((host, ana, ben));
+  let (mut host, mut ana, mut ben) = three_at(&relay, mode.clone()).await;
+  the_host_queues_while_its_file_plays(&mut [&mut host, &mut ana, &mut ben]).await;
+  drop((host, ana, ben));
+  let (mut host, mut ana, mut ben) = three_at(&relay, mode.clone()).await;
+  a_guest_queues_while_the_hosts_file_plays(&mut [&mut host, &mut ana, &mut ben]).await;
 }

@@ -278,4 +278,35 @@ mod tests {
     assert!(off.is_off() && !off.has_files());
     assert!(!off.same_as(&Matcher::default()));
   }
+
+  /// Two people's real song files (`<dir>/host`, `<dir>/guest`): every guest song's entry, as a
+  /// party sends it, is looked up in the host's scan. Run by hand with a folder of tagged test
+  /// files: `SPOTAGUI_PARTY_FILES=<dir> cargo test ... -- --ignored two_peoples_copies`. A guest
+  /// file named `e.*` is another artist's song of the same title and must find nothing.
+  #[test]
+  #[ignore = "needs a folder of test files (SPOTAGUI_PARTY_FILES)"]
+  fn two_peoples_copies_of_real_files_find_each_other() {
+    use crate::infra::local::LocalSource;
+    let Ok(dir) = std::env::var("SPOTAGUI_PARTY_FILES") else {
+      return;
+    };
+    let scan = |side: &str| {
+      LocalSource::new(format!("{dir}/{side}"))
+        .all_tracks(&|| false, &|_, _| {})
+        .unwrap()
+    };
+    let (host, guest) = (scan("host"), scan("guest"));
+    let matcher = Matcher::build(&host);
+    for song in &guest {
+      let entry = crate::egui_ui::model::playlist_uri_of(song).unwrap();
+      let file = matcher.resolve(&entry).file;
+      let name = song.uri.clone().unwrap_or_default();
+      eprintln!("{name} -> {entry} -> {file:?}");
+      if name.rsplit('/').next().is_some_and(|n| n.starts_with("e.")) {
+        assert_eq!(file, None, "{name}");
+      } else {
+        assert!(file.is_some(), "{name}: {entry}");
+      }
+    }
+  }
 }

@@ -20,7 +20,7 @@ Before, the window sorted the rows itself (`table.rs:order`) but handed the *pla
 
 **The engine keeps it.** A list of Spotify tracks from a table (a sorted or filtered playlist or album, the Liked Songs, an artist's top tracks, the search page's songs) is sent as `Call::PlaySorted(SortedStart { context, tracks, offset, sort })` to `App::sorted_play` (`core/app/sorted_play.rs`). The session holds the exact list and:
 
-- starts it as before (`start_playback_uris_in_context`: the context, our order as its pages, `sorting.criteria` only as a hint; `start_playback_uris` for a list with no context), so a player that follows our list plays on gaplessly;
+- starts it as before (`start_playback_uris_in_context`: the context, our order as its pages, `sorting.criteria` only as a hint; `start_playback_uris` for a list with no context, which the started song names, see [Party sync](party-sync.md)), so a player that follows our list plays on gaplessly;
 - at each song's end (150 ms plus one tick before it, as the mixed session) compares the next song the player itself reports for the song that plays (`App::queue`, the "Up next" read that is refreshed on every change: `player_next_of`) with the list's next; when they differ or the player's next is unknown it starts the list's next itself, before the end, so the player's own pick is never heard. A player that agrees is left alone;
 - Next and Previous (shuffle off) start the list's neighbour (`sorted_transport`, called from `App::next_track` / `previous_track` / `force_previous_track` right after the mixed session's hook); Previous past 3 s is the player's restart;
 - a wrong song that still starts at a natural end (the boundary was missed) is replaced at once (fallback);

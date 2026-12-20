@@ -12,7 +12,7 @@
 //! `,`, `/` or `&`. The matcher compares artists as a set of names split on all of those (see
 //! [`artist_key`]), on both sides, so any joiner finds the same file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// What joins several artists in the artist part of a built uri.
 pub const ARTIST_JOINER: &str = ", ";
@@ -199,6 +199,20 @@ fn artist_key<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
   parts.join("\u{1}")
 }
 
+/// The comparable form of "<artist> - <title>", the name an untagged file often has.
+fn artist_title(artist: &str, title: &str) -> String {
+  normalise(&format!("{} - {}", artist.trim(), title.trim()))
+}
+
+/// Whether two artist keys ([`artist_key`]) share at least one name.
+fn artists_overlap(a: &str, b: &str) -> bool {
+  !a.is_empty()
+    && !b.is_empty()
+    && a
+      .split('\u{1}')
+      .any(|name| b.split('\u{1}').any(|other| other == name))
+}
+
 /// One scanned file to match against.
 #[derive(Debug, Clone, Copy)]
 pub struct Candidate<'a> {
@@ -232,12 +246,22 @@ impl LocalIndex {
     let mut items = Vec::with_capacity(candidates.len());
     let mut by_title: HashMap<String, Vec<usize>> = HashMap::new();
     for (at, candidate) in candidates.iter().enumerate() {
-      let forms = title_forms(candidate.title, candidate.file_name);
+      let mut forms = title_forms(candidate.title, candidate.file_name);
+      let main = forms.first().cloned().unwrap_or_default();
+      // A tagged file is also found by "<artist> - <title>": the title another member's untagged
+      // copy (named so) goes out with.
+      let artist = join_artists(candidate.artists);
+      if !artist.is_empty() && !candidate.title.trim().is_empty() {
+        let form = artist_title(&artist, candidate.title);
+        if !forms.contains(&form) {
+          forms.push(form);
+        }
+      }
       items.push(Indexed {
         artist: artist_key(candidate.artists.iter().map(String::as_str)),
         album: normalise(candidate.album),
         seconds: candidate.duration_ms / 1000,
-        title: forms.first().cloned().unwrap_or_default(),
+        title: main,
       });
       for form in forms {
         by_title.entry(form).or_default().push(at);
@@ -256,6 +280,12 @@ impl LocalIndex {
   /// 3. The entry has no artist: title and length as in tier 2.
   /// 4. Title alone, when the entry's length is unknown (0).
   ///
+  /// For two people's copies of one song (a party) three tiers sit between them: after 1, title
+  /// and album equal with the artists only sharing a name ("A" and "A, B"), whatever the length;
+  /// after 2, title and a shared artist within the length tolerance; then an untagged file named
+  /// "<artist> - <title>" for an entry with that artist and title, within the tolerance. A tagged
+  /// file is also found by "<artist> - <title>", the title an untagged copy's entry carries.
+  ///
   /// The title matches the file's title, its file name, or the file name without the extension, in
   /// any case and spacing.
   ///
@@ -269,11 +299,25 @@ impl LocalIndex {
   /// equal tags name the song, and for the weaker tiers the length is what keeps another song of
   /// the same name away (a live version, a cover by the same artist).
   pub fn find(&self, entry: &LocalEntry) -> Option<usize> {
-    let mut hits: Vec<usize> = title_forms(&entry.title, "")
+    // An untagged copy named "<artist> - <title>" is found by that title too (see the tiers).
+    let named = (!entry.artist.trim().is_empty() && !entry.title.trim().is_empty())
+      .then(|| artist_title(&entry.artist, &entry.title));
+    let titled: HashSet<usize> = title_forms(&entry.title, "")
       .iter()
       .filter_map(|form| self.by_title.get(form))
       .flatten()
       .copied()
+      .collect();
+    let mut hits: Vec<usize> = titled
+      .iter()
+      .copied()
+      .chain(
+        named
+          .iter()
+          .filter_map(|form| self.by_title.get(form))
+          .flatten()
+          .copied(),
+      )
       .collect();
     hits.sort_unstable();
     hits.dedup();
@@ -287,25 +331,40 @@ impl LocalIndex {
         DURATION_SLACK_SECONDS.max(item.seconds.max(entry.seconds) * DURATION_SLACK_PERCENT / 100);
       entry.seconds == 0 || item.seconds.abs_diff(entry.seconds) <= slack
     };
-    type Tier<'t> = Box<dyn Fn(&Indexed) -> bool + 't>;
+    // Two copies of one song from two people's folders: one tag may name a featured artist the
+    // other leaves out ("A" and "A, B"), so in these tiers the artists only have to share a name,
+    // and the title has to be the song's own (not only the "<artist> - <title>" form).
+    let shares =
+      |at: usize, item: &Indexed| titled.contains(&at) && artists_overlap(&item.artist, &artist);
+    type Tier<'t> = Box<dyn Fn(usize, &Indexed) -> bool + 't>;
     let mut tiers: Vec<Tier<'_>> = Vec::new();
     if !album.is_empty() {
-      tiers.push(Box::new(|item| {
+      tiers.push(Box::new(|_, item| {
         item.artist == artist && item.album == album
       }));
+      tiers.push(Box::new(|at, item| shares(at, item) && item.album == album));
     }
-    tiers.push(Box::new(|item| item.artist == artist && duration_ok(item)));
+    tiers.push(Box::new(|_, item| {
+      item.artist == artist && duration_ok(item)
+    }));
+    tiers.push(Box::new(|at, item| shares(at, item) && duration_ok(item)));
+    // An untagged copy named "<artist> - <title>".
+    if let Some(named) = &named {
+      tiers.push(Box::new(move |_, item| {
+        item.artist.is_empty() && &item.title == named && duration_ok(item)
+      }));
+    }
     if artist.is_empty() {
-      tiers.push(Box::new(duration_ok));
+      tiers.push(Box::new(|_, item| duration_ok(item)));
     }
     if entry.seconds == 0 {
-      tiers.push(Box::new(|_| true));
+      tiers.push(Box::new(|_, _| true));
     }
     for tier in tiers {
       let found: Vec<usize> = hits
         .iter()
         .copied()
-        .filter(|&at| tier(&self.items[at]))
+        .filter(|&at| tier(at, &self.items[at]))
         .collect();
       match found.as_slice() {
         [] => continue,
@@ -538,6 +597,69 @@ mod tests {
       find_match(&entry("X", "Other", "Song", 0), &files),
       Some(0),
       "an unknown length is not a guard"
+    );
+  }
+
+  #[test]
+  fn a_copy_that_names_one_more_artist_matches_by_title_album_and_a_shared_artist() {
+    // Two people's copies of one song: one tag names the featured artist, the other does not,
+    // and their lengths (bitrate estimates) are far apart.
+    let host = artists(&["Lil Peep"]);
+    let files = [file("2008", &host, "2008", 104_000)];
+    assert_eq!(
+      find_match(&entry("Lil Peep, Lil Tracy", "2008", "2008", 160), &files),
+      Some(0)
+    );
+    let other = artists(&["Somebody Else"]);
+    let files = [file("2008", &other, "2008", 104_000)];
+    assert_eq!(
+      find_match(&entry("Lil Peep", "2008", "2008", 104), &files),
+      None,
+      "no shared artist: another song of that name"
+    );
+  }
+
+  #[test]
+  fn a_shared_artist_without_the_album_still_needs_a_near_length() {
+    let host = artists(&["Lil Peep", "Lil Tracy"]);
+    let files = [file("Song", &host, "Mixtape", 200_000)];
+    assert_eq!(
+      find_match(&entry("Lil Peep", "Single", "Song", 205), &files),
+      Some(0)
+    );
+    assert_eq!(
+      find_match(&entry("Lil Peep", "Single", "Song", 300), &files),
+      None,
+      "a far length with another album is another recording"
+    );
+  }
+
+  #[test]
+  fn an_untagged_copy_named_artist_dash_title_matches_a_tagged_one_both_ways() {
+    let none: Vec<String> = Vec::new();
+    let untagged = [Candidate {
+      title: "Lil Peep - 2008",
+      artists: &none,
+      album: "",
+      duration_ms: 104_000,
+      file_name: "Lil Peep - 2008.mp3",
+    }];
+    assert_eq!(
+      find_match(&entry("Lil Peep", "2008", "2008", 105), &untagged),
+      Some(0),
+      "a tagged entry finds the untagged file"
+    );
+    assert_eq!(
+      find_match(&entry("Lil Peep", "2008", "2008", 200), &untagged),
+      None,
+      "the length still guards the file-name form"
+    );
+    let a = artists(&["Lil Peep"]);
+    let tagged = [file("2008", &a, "2008", 104_000)];
+    assert_eq!(
+      find_match(&entry("", "", "Lil Peep - 2008", 104), &tagged),
+      Some(0),
+      "an untagged entry finds the tagged file"
     );
   }
 

@@ -206,6 +206,35 @@ impl App {
     self.queue_push_pending = true;
   }
 
+  /// The own queue's Spotify song `uri` is due (it was taken off the queue) while no librespot
+  /// player exists to play it in the queue slot: the window under Soloist, after a song file
+  /// ended. It starts as an ordinary start of that one song; the own queue's next is handed to
+  /// the player after it. `false` (nothing done) outside the window's own queue or without
+  /// Soloist, where the queue slot's old path answers.
+  ///
+  /// Why: the queue slot needs librespot, so under Soloist a song queued while a file played was
+  /// skipped with "Native streaming isn't connected" at the file's end.
+  #[cfg_attr(not(feature = "streaming"), allow(dead_code))]
+  pub(crate) fn queue_start_on_soloist(&mut self, uri: &str, soloist: bool) -> bool {
+    if !self.queue_delegation || !soloist {
+      return false;
+    }
+    log::info!("queued {uri} starts on Soloist (no queue slot without librespot)");
+    self.queue_start_muted_until = Some(Instant::now() + START_MUTE);
+    let pending = self.context_switch.take();
+    let own = self.mixed_enter_own();
+    self.dispatch(IoEvent::StartPlayback(
+      None,
+      Some(vec![uri.to_owned()]),
+      None,
+    ));
+    self.mixed_leave_own(own);
+    self.context_switch = pending;
+    self.queue_pushed.clear();
+    self.queue_push_pending = true;
+    true
+  }
+
   /// A fetched Spotify queue is stored: compares its queue group with the handed head. An entry
   /// that is not ours (a phone added it) goes to the end of the own queue and the push that
   /// follows takes it out of Spotify's queue; a vanished head is handed again. Bounded, and
@@ -323,6 +352,27 @@ mod tests {
 
   fn spotify(uri: &str) -> TrackInfo {
     queued_track(uri, uri)
+  }
+
+  #[test]
+  fn a_queued_song_after_a_file_starts_as_a_plain_start_under_soloist_only() {
+    let (mut app, rx) = app_with_queue();
+    assert!(!app.queue_start_on_soloist("spotify:track:a", false));
+    assert!(
+      rx.try_recv().is_err(),
+      "librespot keeps its queue slot path"
+    );
+    assert!(app.queue_start_on_soloist("spotify:track:a", true));
+    assert!(matches!(
+      rx.try_recv(),
+      Ok(IoEvent::StartPlayback(None, Some(uris), None)) if uris == ["spotify:track:a"]
+    ));
+    let (mut app, rx) = session_free_app();
+    assert!(
+      !app.queue_start_on_soloist("spotify:track:a", true),
+      "without the own queue nothing changes"
+    );
+    assert!(rx.try_recv().is_err());
   }
 
   #[test]

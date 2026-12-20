@@ -117,6 +117,11 @@ impl App {
   /// What plays here, from the most exact source: Soloist's own push, then librespot, then the
   /// poll, which can name the previous song for seconds.
   pub(crate) fn party_now(&self) -> PartyNow {
+    // The bench has no decoded player: a song file it plays is reported here.
+    #[cfg(test)]
+    if let Some(now) = &self.party_seek.file_for_test {
+      return now.clone();
+    }
     let canonical = |uri: String| {
       if uri.starts_with("file:") {
         return Some(uri);
@@ -495,7 +500,39 @@ impl App {
       self.party_set_provider(info.name.clone(), by, &[uri], None);
       return;
     };
-    self.start_playback_uris(list.clone(), Some(at));
+    // The list is kept in its order by the sorted session, as one the host's window starts. Why:
+    // Soloist resolves a list with no context as the one song that names it
+    // (`infra/spotify/player.rs:play_command`), so left to the player the room would stop, or go
+    // on with songs of Spotify's own, after the pick.
+    let tracks: Vec<TrackInfo> = list
+      .iter()
+      .map(|uri| {
+        self
+          .recent_played_track(uri)
+          .or_else(|| self.loaded_track(uri))
+          .unwrap_or_else(|| super::party_list::unnamed_track(uri))
+      })
+      .collect();
+    let unnamed: Vec<String> = tracks[at..]
+      .iter()
+      .chain(&tracks[..at])
+      .filter(|track| track.id.is_none())
+      .filter_map(|track| {
+        let id = track.uri.as_deref()?.strip_prefix("spotify:track:")?;
+        Some(id.to_string())
+      })
+      .collect();
+    self.sorted_play(super::SortedStart {
+      context: None,
+      tracks,
+      offset: at,
+      sort: None,
+      controlled: false,
+    });
+    // The Queue tab's rows show by name once they are read (50 a request).
+    for ids in unnamed.chunks(50) {
+      self.dispatch_without_spinner(IoEvent::GetPartyTracks(ids.to_vec()));
+    }
     self.party_set_provider(info.name.clone(), by, &list, None);
   }
 
@@ -912,6 +949,9 @@ pub(crate) struct PartyFollowState {
   /// plus the least latency. A window, not an all-time minimum: one early wrong timestamp or a
   /// clock step ages out instead of making every later state look old.
   clock_seen: std::collections::VecDeque<i64>,
+  /// Tests: the song file that plays here (the bench models no decoded player).
+  #[cfg(test)]
+  pub(super) file_for_test: Option<PartyNow>,
 }
 
 impl PartyFollowState {
