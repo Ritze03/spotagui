@@ -156,7 +156,7 @@ Tests: `local_tree.rs` (nesting, songs beside subfolders, same names, odd names,
 
 ## Normalize volume for decoded songs
 
-With `behavior.normalize_volume` on, a decoded song (Local files, and any other source that stages a file) is played with a gain that brings it to Spotify's level, about -14 LUFS (`infra/audio/loudness.rs`). The gain is a rodio `amplify` in `LocalPlayer`'s source chain (`stage_file_with_gain`), apart from the volume slider; the flag is read when a song is staged, so a toggle takes effect at the next song and a level never changes mid-song.
+With `behavior.normalize_volume` on, a decoded song (Local files, and any other source that stages a file) is played with a gain that brings it to Spotify's level, about -14 LUFS (`infra/audio/loudness.rs`). The gain is a rodio `amplify` in `LocalPlayer`'s source chain (`stage_file`, the stage number taken before the measuring), apart from the volume slider; the flag is read when a song is staged, so a toggle takes effect at the next song and a level never changes mid-song.
 
 - **Tags win.** `REPLAYGAIN_TRACK_GAIN` gets +4 dB (ReplayGain 2.0 is relative to -18 LUFS), `R128_TRACK_GAIN` (Q7.8) +9 dB (relative to -23 LUFS). A known `REPLAYGAIN_TRACK_PEAK` caps the gain so peak x gain <= 1; with no peak the tag gain never boosts.
 - **Otherwise the song is measured** (`infra/audio/measure.rs`, feature `local-files`, the pure-Rust `ebur128` crate, MIT): integrated loudness with gating plus sample peak, the gain `-14 - LUFS` capped at +20 dB and by the peak. Results are cached in `<cache dir>/loudness.json` keyed by path + size + mtime (a missing or broken file is an empty cache; a song that cannot be decoded is remembered as unmeasurable and plays unchanged, logged by extension only).

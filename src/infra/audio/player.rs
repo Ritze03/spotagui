@@ -206,7 +206,19 @@ fn reopen_due(attempts: u8, since_last: Option<Duration>) -> bool {
 pub struct PreparedStream(Box<dyn rodio::Source + Send>);
 
 /// The decoder of `path` with the loudness `gain` in its chain (the stage of
-/// [`LocalPlayer::stage_file_with_gain`], without a device).
+/// [`LocalPlayer::stage_file`], without a device).
+/// Takes the next stage number, then runs `measure` (slow), then `then(stage, measure's result)`.
+/// The order is the point: a staging that overlaps a later one finds its number stale in `then`.
+fn staged_after<M, T>(
+  begin: impl FnOnce() -> u64,
+  measure: impl FnOnce() -> M,
+  then: impl FnOnce(u64, M) -> T,
+) -> T {
+  let stage = begin();
+  let measured = measure();
+  then(stage, measured)
+}
+
 pub(super) fn open_with_gain(
   path: &Path,
   gain: f32,
@@ -488,13 +500,17 @@ impl LocalPlayer {
     allow(dead_code)
   )]
   pub fn stage_file(&self, path: &Path) -> Result<()> {
-    self.stage_file_with_gain(path, super::loudness::file_gain(path))
+    // The stage number comes first: the gain can take a while (a song is measured), and a stage
+    // that started meanwhile must win. Nothing is stopped yet, so the previous song keeps playing.
+    staged_after(
+      || self.begin_stage(),
+      || super::loudness::file_gain(path),
+      |stage, gain| self.stage_file_at(stage, path, gain),
+    )
   }
 
-  /// [`stage_file`](Self::stage_file) with a loudness `gain` (linear, 1.0 = unchanged) applied
-  /// to this track only, in the source chain: the sink volume is not touched.
-  pub fn stage_file_with_gain(&self, path: &Path, gain: f32) -> Result<()> {
-    let stage = self.begin_stage();
+  /// The staging of `stage`: gives up (before clearing anything) when a later stage started.
+  fn stage_file_at(&self, stage: u64, path: &Path, gain: f32) -> Result<()> {
     let sink = self.live_player()?;
     // Stop whatever is currently playing *before* any fallible step (open or
     // decode), so a failure here can never leave the previous track audible. A
@@ -784,6 +800,28 @@ fn default_output_key() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn a_staging_takes_its_number_before_measuring_so_an_overlapping_later_one_wins() {
+    let generation = AtomicU64::new(0);
+    // The first staging is "measuring" when a second one runs through completely.
+    let begin = || generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let (first, second) = staged_after(
+      begin,
+      || staged_after(begin, || (), |stage, ()| stage),
+      |stage, second_stage| (stage, second_stage),
+    );
+    assert!(
+      first < second,
+      "first {first} must be older than second {second}"
+    );
+    assert_ne!(
+      generation.load(Ordering::SeqCst),
+      first,
+      "the first one is stale after measuring"
+    );
+    assert_eq!(generation.load(Ordering::SeqCst), second);
+  }
+
   use super::*;
 
   #[test]

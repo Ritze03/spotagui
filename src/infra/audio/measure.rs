@@ -44,7 +44,20 @@ pub enum MeasureError {
 
 /// Decode `path` and measure it. Stops with `TooSlow` after `deadline` and with `Cancelled` when
 /// `cancel` says so, checked about every 4096 frames.
+///
+/// A decoder that panics on a broken file is a `Failed` file, not a dead background thread.
 pub fn measure_file(
+  path: &Path,
+  deadline: Option<Instant>,
+  cancel: &dyn Fn() -> bool,
+) -> Result<Measured, MeasureError> {
+  std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    measure_inner(path, deadline, cancel)
+  }))
+  .unwrap_or(Err(MeasureError::Failed))
+}
+
+fn measure_inner(
   path: &Path,
   deadline: Option<Instant>,
   cancel: &dyn Fn() -> bool,
