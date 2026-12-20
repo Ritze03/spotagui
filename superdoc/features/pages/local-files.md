@@ -153,3 +153,10 @@ Tests: `local_tree.rs` (nesting, songs beside subfolders, same names, odd names,
 - The playlist meta store (`App::record_playlist_page_meta`) holds one playlist; a read of another one (a prefetch, a late page of the playlist just left) no longer replaces it while that playlist is the open table, which used to drop the open table's local entries until the next read.
 - `now/playing.rs:known` no longer walks the Local files list for a Spotify uri, and a file's lookup is memoised per snapshot (the list of a whole library was walked every frame the playing song was drawn).
 - Left, with the reason: `MAX_SCAN_DEPTH` 8 still drops deeper folders silently; the 12 s refusal window (above); the mixed-playback findings (gap on librespot, a failed start file, 403/404 reads retried every 30 s, a stale order read, `reading` never cleared) were fixed in row 125 (above).
+
+## Normalize volume for decoded songs
+
+With `behavior.normalize_volume` on, a decoded song (Local files, and any other source that stages a tagged file) is played with a gain from its loudness tags (`infra/audio/loudness.rs:gain_for`, applied by `LocalPlayer::stage_file_with_gain` as a rodio `amplify` in the source chain, apart from the volume slider). `REPLAYGAIN_TRACK_GAIN` gets +4 dB, `R128_TRACK_GAIN` (Q7.8, as Opus/Ogg carry it) +9 dB. A known `REPLAYGAIN_TRACK_PEAK` caps the gain so peak x gain <= 1; with no peak the gain never boosts. An untagged file plays unchanged. The flag is read when a song is staged, so a toggle takes effect at the next song.
+
+Why: Spotify's normalization (librespot, Soloist) targets about -14 LUFS; ReplayGain 2.0 tags are relative to -18 LUFS and R128 to -23 LUFS, so the offsets put a tagged song at Spotify's level. Why tags only: loudness analysis would mean decoding the whole song before it starts (known limit; a streaming R128 meter run in the background is the option, roughly 150 lines). Opus is not decodable in this build, so its header gain is unused.
+

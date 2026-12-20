@@ -450,6 +450,8 @@ pub(super) async fn boot(
     user_config.path_to_config.replace(path);
   }
   let song_counter_answer = user_config.load_config()?;
+  #[cfg(feature = "audio-decode")]
+  crate::infra::audio::loudness::set_normalize(user_config.behavior.normalize_volume);
   let system_language = if options.subcommand.is_some() {
     crate::core::i18n::Language::En
   } else {

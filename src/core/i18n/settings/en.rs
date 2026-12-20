@@ -73,7 +73,7 @@ pub const EN: SettingsStrings = SettingsStrings {
   behavior_streaming_autoplay_name: "Autoplay",
   behavior_streaming_autoplay_description: "Play related songs when a list ends (applies on restart)",
   behavior_normalize_volume_name: "Normalize Volume",
-  behavior_normalize_volume_description: "Even out loudness between tracks, as Spotify does (applies on restart)",
+  behavior_normalize_volume_description: "Even out loudness between tracks, as Spotify does; local files follow their ReplayGain tags from the next song (Spotify applies on restart)",
   behavior_startup_behavior_name: "Startup Behavior",
   behavior_startup_behavior_description: "Playback state when spotatui starts. Continue resumes your last session (including a saved non-Spotify track) exactly as it was; Play always starts; Pause always pauses.",
   behavior_player_bar_visualizer_name: "Player Bar Visualizer",

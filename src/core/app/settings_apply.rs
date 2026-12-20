@@ -343,6 +343,8 @@ impl App {
         "behavior.normalize_volume" => {
           if let SettingValue::Bool(v) = &setting.value {
             self.user_config.behavior.normalize_volume = *v;
+            #[cfg(feature = "audio-decode")]
+            crate::infra::audio::loudness::set_normalize(*v);
           }
         }
         #[cfg(feature = "soloist")]

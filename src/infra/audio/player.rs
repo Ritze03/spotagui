@@ -63,7 +63,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use rodio::{Decoder, Player};
+use rodio::{Decoder, Player, Source as _};
 
 use super::volume_gain;
 
@@ -204,6 +204,22 @@ fn reopen_due(attempts: u8, since_last: Option<Duration>) -> bool {
 /// A decoded stream, ready for [`LocalPlayer::play_prepared`].
 #[cfg(any(feature = "internet-radio", feature = "qobuz"))]
 pub struct PreparedStream(Box<dyn rodio::Source + Send>);
+
+/// The decoder of `path` with the loudness `gain` in its chain (the stage of
+/// [`LocalPlayer::stage_file_with_gain`], without a device).
+pub(super) fn open_with_gain(
+  path: &Path,
+  gain: f32,
+) -> Result<impl rodio::Source + Send + 'static> {
+  let file =
+    std::fs::File::open(path).with_context(|| format!("opening audio file {}", path.display()))?;
+  // On decode error the caller returns with the sink already empty (no old track playing).
+  // The decode is long enough for the tick to have reopened the device, or for a later stage
+  // to have taken the sink; `append_for_stage` refuses both.
+  let decoder = Decoder::new(BufReader::new(file))
+    .with_context(|| format!("decoding audio file {}", path.display()))?;
+  Ok(decoder.amplify(gain))
+}
 
 impl LocalPlayer {
   /// Open the default audio output device and return a ready player.
@@ -472,6 +488,12 @@ impl LocalPlayer {
     allow(dead_code)
   )]
   pub fn stage_file(&self, path: &Path) -> Result<()> {
+    self.stage_file_with_gain(path, super::loudness::file_gain(path))
+  }
+
+  /// [`stage_file`](Self::stage_file) with a loudness `gain` (linear, 1.0 = unchanged) applied
+  /// to this track only, in the source chain: the sink volume is not touched.
+  pub fn stage_file_with_gain(&self, path: &Path, gain: f32) -> Result<()> {
     let stage = self.begin_stage();
     let sink = self.live_player()?;
     // Stop whatever is currently playing *before* any fallible step (open or
@@ -482,15 +504,7 @@ impl LocalPlayer {
     // instead of dead-ending on a stale, still-playing track.
     self.clear_for_stage(stage, &sink)?;
 
-    let file = std::fs::File::open(path)
-      .with_context(|| format!("opening audio file {}", path.display()))?;
-
-    // On decode error we return with the sink already empty (no old track
-    // playing); on success we append the new source below. The decode is
-    // long enough for the tick to have reopened the device, or for a later
-    // stage to have taken the sink; `append_for_stage` refuses both.
-    let decoder = Decoder::new(BufReader::new(file))
-      .with_context(|| format!("decoding audio file {}", path.display()))?;
+    let decoder = open_with_gain(path, gain)?;
 
     self.append_for_stage(stage, &sink, decoder)
   }
