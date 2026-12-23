@@ -644,15 +644,30 @@ pub fn save_command(view: &CollectionView) -> Option<Command> {
 const QUEUE_ALL: usize = 100;
 
 fn queue_all(view: &CollectionView) -> Vec<Command> {
-  (0..view.len().min(QUEUE_ALL))
+  let mut commands: Vec<Command> = (0..view.len().min(QUEUE_ALL))
     .filter_map(|index| table::queue(view, index))
-    .collect()
+    .collect();
+  commands.extend(cut_notice(view, commands.len()));
+  commands
+}
+
+/// Says that not the whole list was added, and how much was.
+fn cut_notice(view: &CollectionView, added: usize) -> Option<Command> {
+  let all = view.len().max(view.total as usize);
+  (added > 0 && all > QUEUE_ALL.min(view.len()))
+    .then(|| Command::Notice(Box::new(Notice::plain(format!("Added the first {added}")))))
 }
 
 /// The "more" menu's "Play next": the same loaded tracks, in front of the queue in page order.
-fn play_next_all(view: &CollectionView) -> Option<Command> {
+fn play_next_all(view: &CollectionView) -> Vec<Command> {
   let rows: Vec<usize> = (0..view.len().min(QUEUE_ALL)).collect();
-  table::queue_next(view, &rows)
+  let mut commands: Vec<Command> = table::queue_next(view, &rows).into_iter().collect();
+  let added = match commands.first() {
+    Some(Command::Call(crate::egui_ui::link::Call::QueueNext(tracks))) => tracks.len(),
+    _ => 0,
+  };
+  commands.extend(cut_notice(view, added));
+  commands
 }
 
 /// The engine's request for the next page, when the table shows its last rows and this length
@@ -2306,6 +2321,27 @@ mod tests {
       [Command::Call(Call::PlaySorted(_)), Command::Call(Call::SortedRest(rest))]
         if rest.list == "liked"
     ));
+  }
+
+  #[test]
+  fn adding_a_long_list_says_how_many_were_added() {
+    let notice = |commands: &[Command]| match commands.last() {
+      Some(Command::Notice(notice)) => Some(notice.text.clone()),
+      _ => None,
+    };
+    let mut view = view_of(Kind::Playlist, "p", 250);
+    for commands in [queue_all(&view), play_next_all(&view)] {
+      assert_eq!(notice(&commands).as_deref(), Some("Added the first 100"));
+    }
+    // Not all of it is loaded yet.
+    view.tracks.truncate(50);
+    assert_eq!(
+      notice(&queue_all(&view)).as_deref(),
+      Some("Added the first 50")
+    );
+    let short = view_of(Kind::Playlist, "p", 100);
+    assert_eq!(notice(&queue_all(&short)), None);
+    assert_eq!(notice(&play_next_all(&short)), None);
   }
 
   fn local_view(rows: usize) -> CollectionView {
