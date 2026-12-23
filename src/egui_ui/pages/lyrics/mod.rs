@@ -591,7 +591,8 @@ fn lines(
     if let Some(k) = asked {
       commands.push(state.clicked(&lyrics.lines[k], env.offset_ms, at));
     }
-    corner_button(ui, area, inset, palette, state, env, commands);
+    let by_words = lyrics.words.iter().any(|line| !line.is_empty());
+    corner_button(ui, area, inset, palette, state, (env, by_words), commands);
   }
   if let Some(wait) = Held::expires_in(state.held, at) {
     ctx.request_repaint_after(wait + Duration::from_millis(5));
@@ -645,12 +646,13 @@ fn corner_button(
   inset: f32,
   palette: &Palette,
   state: &mut State,
-  env: &Env,
+  (env, by_words): (&Env, bool),
   commands: &mut Vec<Command>,
 ) {
   let props = sync::Props {
     follow: state.follow,
     offset_ms: env.offset_ms,
+    by_words,
   };
   let mut corner = ui.new_child(
     UiBuilder::new()

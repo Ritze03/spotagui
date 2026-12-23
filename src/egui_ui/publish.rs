@@ -1430,6 +1430,12 @@ pub fn pairing_of(waiting_for_pairing: bool, logged_in: bool, running: bool) -> 
   }
 }
 
+/// A settings text shared with the terminal client, with the name this window's device carries in
+/// Spotify's device menu in place of the terminal client's.
+pub fn own_device_text(text: &str, device: &str) -> String {
+  text.replace("spotatui", device)
+}
+
 /// The engine's texts for the Soloist setup: the web GUI's offer and pairing dialogs, in the
 /// language the engine runs in.
 pub fn soloist_texts(strings: &crate::core::i18n::Strings, device: &str) -> SoloistTexts {
@@ -1494,11 +1500,14 @@ pub fn prefs_view(app: &App) -> PrefsView {
 pub fn settings_view(app: &App) -> SettingsView {
   let items = app.behavior_setting_items();
   let strings = app.strings();
-  let rows: Vec<SettingRow> = SOLOIST_ROWS
+  let mut rows: Vec<SettingRow> = SOLOIST_ROWS
     .iter()
     .filter_map(|id| row_of(app, &items, id))
     .collect();
   let device = app.user_config.behavior.streaming_device_name.clone();
+  for row in &mut rows {
+    row.description = own_device_text(&row.description, &device);
+  }
   let installed = rows.iter().any(|row| {
     row.id == "behavior.soloist_path"
       && matches!(&row.value, RowValue::Text(path) if !path.is_empty() && std::path::Path::new(path).is_file())
@@ -3748,6 +3757,22 @@ mod library_hold_tests {
     publisher.publish(&app, now());
     assert_eq!(shared.snapshot().library.custom[3].card.name, "Mine");
     assert_eq!(top(&shared), dropped_order());
+  }
+
+  #[test]
+  fn the_quality_row_names_this_windows_device_and_no_other_spotatui_is_left() {
+    use crate::core::i18n::Language;
+    for language in [Language::En, Language::ZhHans, Language::ZhHant] {
+      let text = language
+        .strings()
+        .settings
+        .behavior_soloist_audio_quality_description;
+      let own = own_device_text(text, "spotagui");
+      assert!(
+        own.contains("spotagui") && !own.contains("spotatui"),
+        "{own}"
+      );
+    }
   }
 }
 

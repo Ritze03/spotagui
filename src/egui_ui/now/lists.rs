@@ -34,7 +34,14 @@ const QUEUE: &str = "queue";
 const EDGE: f32 = 36.0;
 const EDGE_SPEED: f32 = 14.0;
 
-const HISTORY_TIP: &str = "Play it · middle click adds it to the queue";
+/// A history row's tooltip: a click plays in the small layout and selects in the normal one.
+fn history_tip(multi: bool) -> &'static str {
+  if multi {
+    "Double click plays it · middle click adds it to the queue"
+  } else {
+    "Play it · middle click adds it to the queue"
+  }
+}
 
 /// A queue row's click: jump to it.
 pub fn play_queue_item(row: &TrackRow, position: usize) -> Option<Command> {
@@ -908,7 +915,7 @@ pub fn history(
         &row,
         Trailing::AddToQueue,
         selected,
-        HISTORY_TIP,
+        history_tip(rows.multi),
       );
       over_row |= result.response.contains_pointer();
       rows.pointer(ui, i, &row, &result);

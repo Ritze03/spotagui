@@ -30,7 +30,7 @@ The lyrics page: only the lyrics of the playing track over its blurred, drifting
 
 ## Known limits
 
-- Only line-synced lyrics; plain text is shown unmoving.
+- Plain text without times is shown unmoving. The sync menu's last line says "word-synced" or "line-synced" (`sync::Props::source`).
 - Episodes have no lyrics page.
 - Offline development: `SPOTAGUI_OFFLINE_LYRICS` selects the state (`src/egui_ui/offline.rs`).
 

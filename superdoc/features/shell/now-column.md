@@ -20,7 +20,7 @@ The left column of the normal layout (`src/egui_ui/now/`): the big cover of the 
 | Gesture | Queue row | History row |
 | --- | --- | --- |
 | Click on the cover | plays the entry now (`RowOut::cover_clicked`, see below); the cover shows a play glyph on a dark scrim while the pointer is on the row | not offered |
-| Click (double click; one tap in the small layout) | the same play (`play_entry`); a plain click only selects, see [selection](selection.md) | `Action::PlayUris { uris: [uri], offset: None }` (`play_history_item`) |
+| Click (double click; one tap in the small layout) | the same play (`play_entry`); a plain click only selects, see [selection](selection.md); the tooltip says which click plays (`history_tip`) | `Action::PlayUris { uris: [uri], offset: None }` (`play_history_item`) |
 | Trailing button | remove (`remove_entry`), a close icon, shown on hover (always shown in the small layout: `Trailing::RemoveShown`), on every row that can be edited (see below); the other rows keep the empty slot (`Trailing::Blank`, `queue_trailing`) so nothing shifts | add to queue (`middle_click_command`), shown on hover |
 | Middle click | removes the entry, or every selected entry when the row is one of several selected (`select::middle_targets`, `remove_entries`: last row first); nothing on a row that cannot be edited | `Action::QueueTrack(track)` when the row has a track, else `Action::AddToQueue(uri)` (`middle_click_command`); on a selected row of several selected rows, every selected row in list order (`select::middle_targets`) |
 | Delete, Ctrl+C, Ctrl+X over the list | Delete and Ctrl+X remove the selected entries, Ctrl+C and Ctrl+X copy their links (`lists::keyed`, [selection](selection.md)) | none |
