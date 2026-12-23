@@ -639,6 +639,7 @@ pub(super) async fn prepare_frontend(boot: Boot) -> FrontendHandles {
   let cloned_app = Arc::clone(&app);
   info!("spawning spotify network event handler");
   tokio::spawn(async move {
+    let _watch = super::pump::DeathWatch(super::pump::died());
     let mut network = Network::new(spotify, &app);
 
     // The saved-device startup decision moved into
