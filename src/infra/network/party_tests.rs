@@ -1757,6 +1757,11 @@ async fn a_later_row_pick(members: &mut [&mut Member]) {
   members[0].player.position_ms = SONG_MS - 200;
   settle(members).await;
   round(members).await;
+  // The picked list has no context: its next song is in every player's queue already.
+  for member in members.iter_mut() {
+    member.play_on(300);
+  }
+  round(members).await;
   assert_eq!(members[0].player.dropped, 0);
   for member in members.iter() {
     assert_eq!(member.song(), Some(song(147)));
