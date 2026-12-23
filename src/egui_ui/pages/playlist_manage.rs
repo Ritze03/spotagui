@@ -9,13 +9,17 @@
 //!
 //! Ownership: only a playlist the user created (`LibraryView::owned`) can be renamed, described
 //! or deleted. Any other one in the library (followed, collaborative) offers "Remove from library".
-//! Deleting one's own playlist is, on Spotify, the same call as leaving a followed one: the
-//! engine's `Action::UnfollowPlaylist`.
+//! Deleting one's own playlist is, on Spotify, the same call as leaving a followed one
+//! (`Call::DeletePlaylist`), and the window forgets it only once Spotify has done it.
+//!
+//! The description editor always starts from what Spotify holds: the engine keeps no description
+//! of a user's own playlist, so the dialog asks for it (`Call::ReadDescription`) and takes no
+//! typing and no Save before the answer. *Why:* it used to open empty, and Save then wiped a text
+//! the window had never read.
 
-use super::name_dialog::{Answer, NameDialog};
-use crate::core::action::Action;
+use super::name_dialog::{clean_to, Answer, NameDialog, MAX_DESCRIPTION};
 use crate::egui_ui::link::{Call, Command};
-use crate::egui_ui::model::{Cached, Card, CardKind, Collections, Kind, LibraryView, Snapshot};
+use crate::egui_ui::model::{Card, CardKind, LibraryView, Snapshot};
 use crate::egui_ui::style::{self, Palette};
 use crate::egui_ui::widgets::{prefs, Icon};
 use eframe::egui::epaint::Shadow;
@@ -29,9 +33,6 @@ use std::sync::Arc;
 pub struct Playlist {
   pub uri: String,
   pub name: String,
-  /// What it says about itself when the window knows (an opened page does; the library list
-  /// has no description), else empty.
-  pub description: String,
   pub owned: bool,
 }
 
@@ -112,35 +113,18 @@ pub fn ask(ctx: &Context, ask: Ask) {
 #[derive(Clone)]
 struct Known {
   library: Arc<LibraryView>,
-  collections: Arc<Collections>,
-  cached: Arc<Vec<Cached>>,
   /// The Spotify context playing now (for the card menu's "Switch context").
   playing: Option<String>,
 }
 
-/// Once a frame, before the rows: makes the library and the opened pages reachable for
+/// Once a frame, before the rows: makes the library reachable for
 /// [`playlist_of`].
 pub fn share(ctx: &Context, view: &Snapshot) {
   let known = Known {
     library: Arc::clone(&view.library),
-    collections: Arc::clone(&view.collections),
-    cached: Arc::clone(&view.cached),
     playing: view.playback.context_uri.clone(),
   };
   ctx.data_mut(|data| data.insert_temp(known_id(), known));
-}
-
-impl Known {
-  fn description(&self, uri: &str) -> String {
-    self
-      .collections
-      .playlist
-      .iter()
-      .chain(self.cached.iter().map(|held| &held.view))
-      .find(|view| view.kind == Kind::Playlist && view.key == uri)
-      .map(|view| view.description.clone())
-      .unwrap_or_default()
-  }
 }
 
 /// The playlist a card stands for, as the dialogs need it, or `None` for a card that is not a
@@ -162,7 +146,6 @@ pub fn playlist_of(ctx: &Context, card: &Card) -> Option<Playlist> {
   Some(Playlist {
     uri: card.uri.clone(),
     name: card.name.clone(),
-    description: known.description(&card.uri),
     owned: known.library.owned.contains(&card.uri),
   })
 }
@@ -180,17 +163,10 @@ pub fn page_items(ctx: &Context, playlist: &Playlist, mut row: impl FnMut(Item) 
   clicked
 }
 
-/// What the dialogs did in a frame.
-#[derive(Debug, Default, PartialEq)]
-pub struct Done {
-  pub commands: Vec<Command>,
-  /// A playlist was deleted (or left): the shell takes its pages out of the history.
-  pub deleted: Option<String>,
-}
-
 enum Active {
   Rename(String, String, NameDialog),
-  Describe(String, String, NameDialog),
+  /// The playlist, the description Spotify holds (once it is read) and the editor.
+  Describe(String, Option<String>, NameDialog),
   Delete(Playlist),
 }
 
@@ -212,13 +188,30 @@ impl Dialogs {
     self.active = Some(Active::Delete(playlist));
   }
 
-  /// Takes a pending request and draws the open dialog for one frame.
-  pub fn show(&mut self, ctx: &Context, palette: &Palette) -> Done {
+  /// The description of `playlist` arrived: an editor waiting for it takes it as its text, or
+  /// says that it could not be read and stays without a Save.
+  pub fn description_read(&mut self, playlist: &str, text: Result<String, String>) {
+    if let Some(Active::Describe(uri, held @ None, dialog)) = self.active.as_mut() {
+      if uri == playlist {
+        match text {
+          Ok(text) => {
+            *dialog = NameDialog::description(&text);
+            *held = Some(text);
+          }
+          Err(why) => dialog.wait = Some(format!("Could not read the description: {why}")),
+        }
+      }
+    }
+  }
+
+  /// Takes a pending request and draws the open dialog for one frame; returns what to send.
+  pub fn show(&mut self, ctx: &Context, palette: &Palette) -> Vec<Command> {
     let asked: Option<Ask> = ctx.data_mut(|data| {
       let asked = data.get_temp(request_id());
       data.remove::<Ask>(request_id());
       asked
     });
+    let mut commands = Vec::new();
     if let Some(asked) = asked {
       self.active = Some(match asked {
         Ask::Rename(p) => Active::Rename(
@@ -227,14 +220,18 @@ impl Dialogs {
           NameDialog::new("Rename playlist", "Rename", "Playlist name", &p.name),
         ),
         Ask::Describe(p) => {
-          Active::Describe(p.uri, p.name, NameDialog::description(&p.description))
+          commands.push(Command::Call(Call::ReadDescription {
+            playlist: p.uri.clone(),
+          }));
+          let mut dialog = NameDialog::description("");
+          dialog.wait = Some("Reading the description\u{2026}".to_owned());
+          Active::Describe(p.uri, None, dialog)
         }
         Ask::Delete(p) => Active::Delete(p),
       });
     }
-    let mut done = Done::default();
     let Some(active) = self.active.as_mut() else {
-      return done;
+      return commands;
     };
     let close = match active {
       Active::Rename(uri, old, dialog) => match dialog.show(ctx, palette) {
@@ -242,7 +239,7 @@ impl Dialogs {
         Answer::Cancel => true,
         Answer::Confirm(name) => {
           if name != *old {
-            done.commands.push(Command::Call(Call::RenamePlaylist {
+            commands.push(Command::Call(Call::RenamePlaylist {
               playlist: uri.clone(),
               name,
             }));
@@ -250,15 +247,20 @@ impl Dialogs {
           true
         }
       },
-      Active::Describe(uri, name, dialog) => match dialog.show(ctx, palette) {
+      Active::Describe(uri, held, dialog) => match dialog.show(ctx, palette) {
         Answer::Open => false,
         Answer::Cancel => true,
         Answer::Confirm(description) => {
-          done.commands.push(Command::Call(Call::DescribePlaylist {
-            playlist: uri.clone(),
-            name: name.clone(),
-            description,
-          }));
+          // Compared as the editor cleans a text, so opening it and pressing Save sends nothing.
+          let same = held
+            .as_ref()
+            .is_none_or(|held| clean_to(held, MAX_DESCRIPTION).unwrap_or_default() == description);
+          if !same {
+            commands.push(Command::Call(Call::DescribePlaylist {
+              playlist: uri.clone(),
+              description,
+            }));
+          }
           true
         }
       },
@@ -266,8 +268,10 @@ impl Dialogs {
         Verdict::Open => false,
         Verdict::Cancel => true,
         Verdict::Delete => {
-          done.commands = delete_commands(&playlist.uri);
-          done.deleted = Some(playlist.uri.clone());
+          commands.push(Command::Call(Call::DeletePlaylist {
+            playlist: playlist.uri.clone(),
+            name: playlist.name.clone(),
+          }));
           true
         }
       },
@@ -275,18 +279,8 @@ impl Dialogs {
     if close {
       self.active = None;
     }
-    done
+    commands
   }
-}
-
-/// What deleting sends: the engine's unfollow, and the window's own records going.
-pub fn delete_commands(uri: &str) -> Vec<Command> {
-  vec![
-    Command::act(Action::UnfollowPlaylist(uri.to_owned())),
-    Command::Call(Call::ForgetPlaylist {
-      uri: uri.to_owned(),
-    }),
-  ]
 }
 
 /// What the confirmation says after a frame.
@@ -385,7 +379,6 @@ mod tests {
     Playlist {
       uri: "spotify:playlist:p".into(),
       name: "Night Drive".into(),
-      description: "slow".into(),
       owned,
     }
   }
@@ -419,25 +412,12 @@ mod tests {
     assert_eq!(decide_delete(false, true), Verdict::Cancel);
   }
 
-  #[test]
-  fn deleting_unfollows_it_on_the_engine_and_makes_the_window_forget_it() {
-    assert_eq!(
-      delete_commands("spotify:playlist:p"),
-      vec![
-        Command::act(Action::UnfollowPlaylist("spotify:playlist:p".into())),
-        Command::Call(Call::ForgetPlaylist {
-          uri: "spotify:playlist:p".into()
-        }),
-      ]
-    );
-  }
-
   fn frame(
     ctx: &Context,
     palette: &Palette,
     dialogs: &mut Dialogs,
     events: Vec<egui::Event>,
-  ) -> Done {
+  ) -> Vec<Command> {
     let input = egui::RawInput {
       screen_rect: Some(egui::Rect::from_min_size(
         egui::pos2(0.0, 0.0),
@@ -446,7 +426,7 @@ mod tests {
       events,
       ..Default::default()
     };
-    let mut done = Done::default();
+    let mut done = Vec::new();
     let mut output = ctx.run_ui(input, |ui| {
       let _ = ui;
       done = dialogs.show(ui.ctx(), palette);
@@ -478,7 +458,7 @@ mod tests {
       vec![key(egui::Key::Enter, true), key(egui::Key::Enter, false)],
     );
     assert!(dialogs.is_open(), "Enter leaves the question open");
-    assert_eq!(done, Done::default());
+    assert!(done.is_empty());
     frame(
       &ctx,
       &palette,
@@ -486,6 +466,94 @@ mod tests {
       vec![key(egui::Key::Escape, true), key(egui::Key::Escape, false)],
     );
     assert!(!dialogs.is_open(), "Escape cancels");
+  }
+
+  /// The editor of "Night Drive", open after its request went out.
+  fn describing() -> (Context, Dialogs) {
+    let ctx = Context::default();
+    style::install(&ctx);
+    let mut dialogs = Dialogs::default();
+    ask(&ctx, Ask::Describe(playlist(true)));
+    let sent = frame(&ctx, &Palette::NEUTRAL, &mut dialogs, vec![]);
+    let read = Command::Call(Call::ReadDescription {
+      playlist: "spotify:playlist:p".into(),
+    });
+    assert_eq!(sent, vec![read], "Spotify is asked what it holds");
+    // The field takes the focus one frame later.
+    frame(&ctx, &Palette::NEUTRAL, &mut dialogs, vec![]);
+    (ctx, dialogs)
+  }
+
+  fn press(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key {
+      key,
+      physical_key: Some(key),
+      pressed: true,
+      repeat: false,
+      modifiers,
+    }
+  }
+
+  fn text_of(dialogs: &Dialogs) -> &str {
+    match dialogs.active.as_ref() {
+      Some(Active::Describe(_, _, dialog)) => &dialog.text,
+      _ => panic!("the editor is open"),
+    }
+  }
+
+  #[test]
+  fn a_description_that_is_not_read_yet_cannot_be_typed_over_or_saved() {
+    let (ctx, mut dialogs) = describing();
+    let attempt = |dialogs: &mut Dialogs| {
+      let typed = frame(
+        &ctx,
+        &Palette::NEUTRAL,
+        dialogs,
+        vec![egui::Event::Text("x".into())],
+      );
+      let enter = vec![press(egui::Key::Enter, egui::Modifiers::NONE)];
+      let saved = frame(&ctx, &Palette::NEUTRAL, dialogs, enter);
+      assert!(typed.is_empty() && saved.is_empty(), "nothing is sent");
+      assert_eq!(text_of(dialogs), "");
+    };
+    attempt(&mut dialogs);
+    dialogs.description_read("spotify:playlist:p", Err("no connection".into()));
+    attempt(&mut dialogs);
+    assert!(dialogs.is_open(), "it says why, until it is closed");
+  }
+
+  #[test]
+  fn the_description_editor_opens_with_the_real_text_and_saves_only_a_change_an_empty_one_too() {
+    let real = "  Songs for the road, 1999 - 2004 ";
+    let open = || {
+      let (ctx, mut dialogs) = describing();
+      dialogs.description_read("spotify:playlist:other", Ok("not mine".into()));
+      dialogs.description_read("spotify:playlist:p", Ok(real.into()));
+      frame(&ctx, &Palette::NEUTRAL, &mut dialogs, vec![]);
+      frame(&ctx, &Palette::NEUTRAL, &mut dialogs, vec![]);
+      assert_eq!(text_of(&dialogs), real);
+      (ctx, dialogs)
+    };
+    let enter = || vec![press(egui::Key::Enter, egui::Modifiers::NONE)];
+    let (ctx, mut dialogs) = open();
+    let sent = frame(&ctx, &Palette::NEUTRAL, &mut dialogs, enter());
+    assert!(sent.is_empty(), "unchanged");
+    assert!(!dialogs.is_open());
+    // Emptied on purpose: the empty text is saved.
+    let (ctx, mut dialogs) = open();
+    let wipe = vec![
+      press(egui::Key::A, egui::Modifiers::COMMAND),
+      press(egui::Key::Backspace, egui::Modifiers::NONE),
+    ];
+    frame(&ctx, &Palette::NEUTRAL, &mut dialogs, wipe);
+    let sent = frame(&ctx, &Palette::NEUTRAL, &mut dialogs, enter());
+    assert_eq!(
+      sent,
+      vec![Command::Call(Call::DescribePlaylist {
+        playlist: "spotify:playlist:p".into(),
+        description: String::new(),
+      })]
+    );
   }
 
   #[test]

@@ -358,7 +358,13 @@ pub fn show_view(app: &App) -> Option<CollectionView> {
 pub fn liked_view(app: &App) -> Option<CollectionView> {
   let pages = &app.library().saved_tracks.pages;
   let total = pages.first()?.total;
-  let (tracks, _, has_more) = app.saved_tracks_prefix();
+  let (mut tracks, _, has_more) = app.saved_tracks_prefix();
+  // Every saved page marks its songs as liked, so a song without the mark was taken out since:
+  // the pages are only read again when the page is opened.
+  let held = tracks.len();
+  let liked = app.liked_song_ids_set();
+  tracks.retain(|track| track.id.as_ref().is_none_or(|id| liked.contains(id)));
+  let total = total.saturating_sub((held - tracks.len()) as u32);
   Some(CollectionView {
     kind: Kind::Liked,
     key: "liked".to_owned(),

@@ -31,6 +31,8 @@ use tokio::sync::Mutex;
 mod local_library;
 #[path = "mixed_read.rs"]
 mod mixed_read;
+#[path = "playlist_edits.rs"]
+mod playlist_edits;
 #[path = "smart_dj.rs"]
 mod smart_dj;
 
@@ -417,6 +419,7 @@ async fn serve_until_quit(
   dj_pages: Arc<egui_ui::cache::Pages>,
 ) -> Stop {
   let (dj_tx, mut dj_rx) = tokio::sync::mpsc::unbounded_channel::<smart_dj::Event>();
+  let pages = Arc::clone(&dj_pages);
   let mut dj = smart_dj::Dj::new(dj_pages, dj_tx);
   dj.seed(&mut *app.lock().await);
   // The Local files list: scanned off the loop, whatever the Spotify session is doing.
@@ -473,6 +476,10 @@ async fn serve_until_quit(
   let (lookups_tx, mut lookups) = tokio::sync::mpsc::unbounded_channel::<(String, Lookup)>();
   let mut member_seen: Option<(String, usize)> = None;
   let (member_tx, mut member_rx) = tokio::sync::mpsc::unbounded_channel::<MemberEvent>();
+  // The edits of playlists and liked songs leave one at a time, beside the pump.
+  let (edits_tx, jobs) = tokio::sync::mpsc::unbounded_channel();
+  let (edited_tx, mut edited) = tokio::sync::mpsc::unbounded_channel();
+  tokio::spawn(playlist_edits::work(jobs, edited_tx));
   let (credits_tx, mut credits) =
     tokio::sync::mpsc::unbounded_channel::<(String, Option<egui_ui::publish::Credits>)>();
   // Soloist's pushes (track, state, context, options, device) show at once, not at the next tick.
@@ -595,8 +602,17 @@ async fn serve_until_quit(
         }
       }
       Some(event) = member_rx.recv() => {
+        let app = app.lock().await;
+        member_event(shared, event);
+        publisher.publish(&app, Instant::now());
+      }
+      Some(done) = edited.recv() => {
         let mut app = app.lock().await;
-        member_event(&mut app, shared, event);
+        playlist_edits::settle(&mut app, shared, publisher, &pages, done);
+        app.note_display_changes();
+        // The list is read whole again: its content teaches the marks afresh.
+        member_seen = None;
+        mixed_read::kick(&mut app, &local.matcher(), &mixed_tx);
         publisher.publish(&app, Instant::now());
       }
       Some((uri, found)) = credits.recv() => {
@@ -747,26 +763,12 @@ async fn serve_until_quit(
           load(&mut app, what);
           publisher.publish(&app, Instant::now());
         }
-        Some(Inbound::Call(egui_ui::link::Call::RemoveFromPlaylist { playlist, name, uris })) => {
-          let tx = member_tx.clone();
-          tokio::spawn(async move {
-            let done = remove_uris(&playlist, &uris).await;
-            let _ = tx.send(MemberEvent::Removed { playlist, name, uris, done });
-          });
-        }
-        Some(Inbound::Call(egui_ui::link::Call::RemoveAt { playlist, items })) => {
-          let tx = member_tx.clone();
-          tokio::spawn(async move {
-            let done = remove_at(&playlist, &items).await;
-            let uris = items.into_iter().map(|(uri, _)| uri).collect();
-            let _ = tx.send(MemberEvent::RemovedAt { playlist, uris, done });
-          });
-        }
-        Some(Inbound::Call(egui_ui::link::Call::ForgetPlaylist { uri })) => {
-          shared.membership.forget(&uri);
-          publisher.forget_playlist(&uri);
-          let app = app.lock().await;
-          publisher.publish(&app, Instant::now());
+        Some(Inbound::Call(call))
+          if call.edits().is_some()
+            || matches!(call, egui_ui::link::Call::ReadDescription { .. }) =>
+        {
+          let mut app = app.lock().await;
+          let _ = edits_tx.send(playlist_edits::start(&mut app, call));
         }
         Some(Inbound::Call(call)) => {
           let mut app = app.lock().await;
@@ -794,22 +796,10 @@ async fn serve_until_quit(
   }
 }
 
-/// What the membership reads and removals report back.
+/// What the membership reads report back.
 enum MemberEvent {
   /// The whole content of a playlist as bare uris, or why it could not be read.
   Read(String, Result<Vec<String>, Outcome>),
-  Removed {
-    playlist: String,
-    name: String,
-    uris: Vec<String>,
-    done: Result<(), String>,
-  },
-  /// A removal by position (`Call::RemoveAt`) was answered.
-  RemovedAt {
-    playlist: String,
-    uris: Vec<String>,
-    done: Result<(), String>,
-  },
 }
 
 /// Every uri of a playlist through the request funnel (one list read, no track lookups).
@@ -870,126 +860,18 @@ async fn read_album_uris(uri: &str) -> Result<Vec<String>, Outcome> {
   }
 }
 
-/// `DELETE playlists/{id}/items` for each uri (all its occurrences).
-async fn remove_uris(playlist: &str, uris: &[String]) -> Result<(), String> {
-  let id = playlist
-    .strip_prefix("spotify:playlist:")
-    .unwrap_or(playlist);
-  let items: Vec<_> = uris
-    .iter()
-    .map(|uri| serde_json::json!({ "uri": uri }))
-    .collect();
-  log::debug!(
-    "[playlist] remove {}: count={}",
-    &id[id.len().saturating_sub(8)..],
-    items.len()
-  );
-  spotify_api_request_json_for(
-    reqwest::Method::DELETE,
-    &format!("playlists/{id}/items"),
-    &[],
-    Some(serde_json::json!({ "items": items })),
-  )
-  .await
-  .map(|_| ())
-  .map_err(|e| format!("{e:#}"))
-}
-
-/// `DELETE playlists/{id}/items` for rows given by uri and position, in one request. The position
-/// is what tells two copies of one entry apart, and the service skips a position that holds
-/// another entry (`infra/spotify/playlists.rs:removal_positions`).
-async fn remove_at(playlist: &str, items: &[(String, usize)]) -> Result<(), String> {
-  let id = playlist
-    .strip_prefix("spotify:playlist:")
-    .unwrap_or(playlist);
-  let items: Vec<_> = items
-    .iter()
-    .map(|(uri, position)| serde_json::json!({ "uri": uri, "positions": [position] }))
-    .collect();
-  log::debug!(
-    "[playlist] remove at {}: count={}",
-    &id[id.len().saturating_sub(8)..],
-    items.len()
-  );
-  spotify_api_request_json_for(
-    reqwest::Method::DELETE,
-    &format!("playlists/{id}/items"),
-    &[],
-    Some(serde_json::json!({ "items": items })),
-  )
-  .await
-  .map(|_| ())
-  .map_err(|e| format!("{e:#}"))
-}
-
-/// Applies a membership read or a removal's answer: the record, the toast, the open table.
-fn member_event(app: &mut App, shared: &Arc<egui_ui::link::Shared>, event: MemberEvent) {
+/// Applies a membership read to the record.
+fn member_event(shared: &Arc<egui_ui::link::Shared>, event: MemberEvent) {
   let now = Instant::now();
-  match event {
-    MemberEvent::Read(uri, Ok(uris)) => {
+  let MemberEvent::Read(uri, read) = event;
+  match read {
+    // Read while an edit is under way: it may lack it, so the window's own marks stay.
+    Ok(_) if shared.editing(&uri) => shared.membership.done(&uri, &Outcome::Read, now),
+    Ok(uris) => {
       shared.membership.set(&uri, uris.iter().map(String::as_str));
       shared.membership.done(&uri, &Outcome::Read, now);
     }
-    MemberEvent::Read(uri, Err(outcome)) => shared.membership.done(&uri, &outcome, now),
-    MemberEvent::Removed {
-      playlist,
-      name,
-      uris,
-      done,
-    } => match done {
-      Ok(()) => {
-        shared
-          .membership
-          .removed(&playlist, uris.iter().map(String::as_str));
-        app.mixed_playlist_edited(&playlist);
-        app.set_status_message(format!("Removed from {name}"), 4);
-        let id = playlist
-          .strip_prefix("spotify:playlist:")
-          .unwrap_or(&playlist);
-        if let Ok(id) = rspotify::model::PlaylistId::from_id(id.to_owned()) {
-          app.reload_playlist_tracks(id);
-        }
-      }
-      Err(e) => {
-        // The window dropped the marks when it sent the removal: the playlist still holds them.
-        shared
-          .membership
-          .added(&playlist, uris.iter().map(String::as_str));
-        app.set_error_status_message(format!("Could not remove from {name}: {e}"), 6);
-      }
-    },
-    MemberEvent::RemovedAt {
-      playlist,
-      uris,
-      done,
-    } => {
-      let name = app
-        .all_playlists()
-        .iter()
-        .find(|held| held.uri == playlist)
-        .map_or_else(|| "the playlist".to_owned(), |held| held.name.clone());
-      match done {
-        Ok(()) => {
-          app.mixed_playlist_edited(&playlist);
-          app.set_status_message(format!("Removed from {name}"), 4)
-        }
-        Err(e) => {
-          // The window dropped the marks when it sent the removal: the playlist still holds them.
-          shared
-            .membership
-            .added(&playlist, uris.iter().map(String::as_str));
-          app.set_error_status_message(format!("Could not remove from {name}: {e}"), 6);
-        }
-      }
-      // Either way the open list is read again: a removal moved every later row, and a refusal
-      // takes the rows the window already dropped back.
-      let id = playlist
-        .strip_prefix("spotify:playlist:")
-        .unwrap_or(&playlist);
-      if let Ok(id) = rspotify::model::PlaylistId::from_id(id.to_owned()) {
-        app.reload_playlist_tracks(id);
-      }
-    }
+    Err(outcome) => shared.membership.done(&uri, &outcome, now),
   }
   shared.wake();
 }

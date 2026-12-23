@@ -243,21 +243,14 @@ impl State {
     }
   }
 
-  /// The playlist dialogs (rename, description, delete): their commands go out, and a deleted
-  /// playlist leaves the history, the open page stepping back to the page before it.
-  fn manage_playlists(
-    &mut self,
-    ctx: &Context,
-    palette: &style::Palette,
-    view: &Snapshot,
-    at: Instant,
-    out: &mut Vec<Command>,
-  ) {
-    let done = self.manage.show(ctx, palette);
-    out.extend(done.commands);
-    if let Some(uri) = done.deleted {
-      out.extend(self.content.pages.forget_playlist(&uri, view, at));
-    }
+  /// The playlist dialogs (rename, description, delete): their commands go out.
+  fn manage_playlists(&mut self, ctx: &Context, palette: &style::Palette, out: &mut Vec<Command>) {
+    out.extend(self.manage.show(ctx, palette));
+  }
+
+  /// The description a dialog waits for arrived (or could not be read).
+  pub fn description_read(&mut self, playlist: &str, text: Result<String, String>) {
+    self.manage.description_read(playlist, text);
   }
 
   /// The Track info dialog: its request for details goes out, and a chosen artist or album opens.
@@ -556,7 +549,7 @@ pub fn show(
       });
     state.finish_small(view, at, ui.ctx(), &mut commands);
     state.show_toast(ui.ctx(), palette, view, 0.0, toast::BAR_GAP, &mut commands);
-    state.manage_playlists(ui.ctx(), palette, view, at, &mut commands);
+    state.manage_playlists(ui.ctx(), palette, &mut commands);
     state.track_info(ui.ctx(), palette, view, covers, at, &mut commands);
     state.typing = ui.ctx().text_edit_focused();
     return commands;
@@ -687,7 +680,7 @@ pub fn show(
     state.run(cmd, view, at, ui.ctx(), &mut commands);
   }
   state.open_asked(view, at, ui.ctx(), &mut commands);
-  state.manage_playlists(ui.ctx(), palette, view, at, &mut commands);
+  state.manage_playlists(ui.ctx(), palette, &mut commands);
   state.track_info(ui.ctx(), palette, view, covers, at, &mut commands);
   if state.cheat && cheat::show(ui.ctx(), palette) {
     state.cheat = false;
@@ -932,7 +925,6 @@ mod tests {
       .open_delete_for_test(crate::egui_ui::pages::playlist_manage::Playlist {
         uri: "spotify:playlist:x".into(),
         name: "X".into(),
-        description: String::new(),
         owned: true,
       });
     run(&mut state, &view, Cmd::Escape);

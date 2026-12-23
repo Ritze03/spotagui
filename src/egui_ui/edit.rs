@@ -2,6 +2,12 @@
 //! rows already in place and the new name already on its title, so nothing flickers while the
 //! request is on its way. The engine's own reload replaces them. The same edits are the offline
 //! echo. Pure functions on the model, tested without a window.
+//!
+//! **Rows and places.** The table shows only the songs of a playlist: an episode, or an item
+//! Spotify no longer resolves, has no row but keeps its place in Spotify's list. Every index in a
+//! [`Call`] is such a place, never a row. [`gap_place`] turns a gap between rows into a place, and
+//! the echo turns places back into rows ([`rows_before`]) and shifts the held places, so the next
+//! edit is right before the reload.
 
 use super::cache::Membership;
 use super::link::{Call, Command};
@@ -34,16 +40,57 @@ pub fn move_block<T>(items: &mut Vec<T>, from: usize, count: usize, insert_befor
   }
 }
 
-/// The rows of an open playlist after a move; the positions stay 0..n as the list is whole.
-pub fn apply_move(view: &mut CollectionView, from: usize, count: usize, insert_before: usize) {
-  move_block(&mut view.tracks, from, count, insert_before);
-  // The local entries travel with their rows.
-  if view.locals.len() == view.tracks.len() {
-    move_block(&mut view.locals, from, count, insert_before);
+/// The place in Spotify's list of the gap before row `gap` (`0..=rows`; the row count is the gap
+/// after the last row). A page with no places has every item as a row.
+pub fn gap_place(view: &CollectionView, gap: usize) -> usize {
+  match view.positions.as_ref() {
+    None => gap,
+    Some(places) => places
+      .get(gap)
+      .copied()
+      .unwrap_or_else(|| places.last().map_or(0, |last| last + 1)),
   }
 }
 
-/// The rows of an open playlist after an insert at `at`.
+/// How many rows sit before the place `place`: the inverse of [`gap_place`].
+fn rows_before(view: &CollectionView, place: usize) -> usize {
+  match view.positions.as_ref() {
+    None => place.min(view.tracks.len()),
+    Some(places) => places.iter().filter(|held| **held < place).count(),
+  }
+}
+
+/// The rows of an open playlist after `count` items from place `from` went to the gap at place
+/// `insert_before`; hidden items keep their places among them.
+pub fn apply_move(view: &mut CollectionView, from: usize, count: usize, insert_before: usize) {
+  if insert_before >= from && insert_before <= from + count {
+    return;
+  }
+  let first = rows_before(view, from);
+  let rows = rows_before(view, from + count) - first;
+  let gap = rows_before(view, insert_before);
+  move_block(&mut view.tracks, first, rows, gap);
+  // The local entries travel with their rows.
+  if view.locals.len() == view.tracks.len() {
+    move_block(&mut view.locals, first, rows, gap);
+  }
+  if let Some(places) = view.positions.as_mut() {
+    move_block(places, first, rows, gap);
+    for place in places {
+      *place = match *place {
+        p if (from..from + count).contains(&p) && insert_before > from => {
+          p + (insert_before - from - count)
+        }
+        p if (from..from + count).contains(&p) => p - (from - insert_before),
+        p if p >= from + count && p < insert_before => p - count,
+        p if p >= insert_before && p < from => p + count,
+        p => p,
+      };
+    }
+  }
+}
+
+/// The rows of an open playlist after an insert before the place `at`.
 #[cfg(test)]
 pub fn apply_insert(view: &mut CollectionView, at: usize, tracks: &[TrackInfo]) {
   let entries: Vec<_> = tracks.iter().map(|track| (track.clone(), None)).collect();
@@ -56,13 +103,15 @@ pub fn apply_insert_entries(
   at: usize,
   entries: &[(TrackInfo, Option<LocalRow>)],
 ) {
-  let at = at.min(view.tracks.len());
+  let row = rows_before(view, at);
   for (n, (track, local)) in entries.iter().enumerate() {
-    view.insert_row(at + n, track.clone(), local.clone());
+    view.insert_row(row + n, track.clone(), local.clone());
   }
-  if let Some(positions) = view.positions.as_mut() {
-    let len = view.tracks.len();
-    *positions = (0..len).collect();
+  if let Some(places) = view.positions.as_mut() {
+    for place in places.iter_mut().filter(|place| **place >= at) {
+      *place += entries.len();
+    }
+    places.splice(row..row, at..at + entries.len());
   }
   view.total = view
     .total
@@ -269,7 +318,13 @@ pub fn optimistic(
       }
       if let Some(entries) = entries_for(snapshot, uris, &lookup) {
         on_playlist(snapshot, playlist, |view| {
-          apply_insert_entries(view, *position, &entries)
+          let end = gap_place(view, view.tracks.len());
+          let at = position.unwrap_or(end);
+          // A list still paging in may not reach the place yet: the reload shows the rows.
+          if view.has_more && (position.is_none() || at > end) {
+            return;
+          }
+          apply_insert_entries(view, at, &entries)
         });
       }
     }
@@ -286,8 +341,11 @@ pub fn optimistic(
     } => on_playlist(snapshot, playlist, |view| {
       view.description = description.clone();
     }),
-    Call::ForgetPlaylist { uri } => forget_playlist(snapshot, uri),
-    Call::TrackDetails { .. }
+    Call::SetLiked { uris, liked } => set_liked(snapshot, uris, *liked),
+    // Deleting shows nothing before Spotify has done it (`runtime/playlist_edits.rs`).
+    Call::DeletePlaylist { .. }
+    | Call::ReadDescription { .. }
+    | Call::TrackDetails { .. }
     | Call::SmartDj(_)
     | Call::QueueNext(_)
     | Call::SwitchContext { .. }
@@ -355,21 +413,61 @@ pub fn optimistic(
         .collect();
       drop_rows(view, gone);
     }),
-    Call::ReloadPlaylist { .. } => {}
   }
 }
 
-/// Takes the rows `gone` (indexes, any order) out of an open playlist; the positions stay 0..n
-/// as the list is whole.
+/// The hearts of `uris`, and for a song that is no longer liked its row on the Liked Songs page.
+fn set_liked(snapshot: &mut Snapshot, uris: &[String], liked: bool) {
+  let ids: Vec<&str> = uris
+    .iter()
+    .filter_map(|uri| uri.strip_prefix("spotify:track:"))
+    .collect();
+  let hearts = Arc::make_mut(&mut snapshot.liked);
+  for id in &ids {
+    if liked {
+      hearts.insert((*id).to_owned());
+    } else {
+      hearts.remove(*id);
+    }
+  }
+  if liked {
+    return;
+  }
+  let edit = |view: &mut CollectionView| {
+    let gone: Vec<usize> = (0..view.tracks.len())
+      .filter(|&at| {
+        view.tracks[at]
+          .uri
+          .as_ref()
+          .is_some_and(|uri| uris.contains(uri))
+      })
+      .collect();
+    drop_rows(view, gone);
+  };
+  if let Some(held) = Arc::make_mut(&mut snapshot.collections).liked.as_mut() {
+    edit(Arc::make_mut(held));
+  }
+  for held in Arc::make_mut(&mut snapshot.cached)
+    .iter_mut()
+    .filter(|held| held.view.kind == Kind::Liked)
+  {
+    edit(Arc::make_mut(&mut held.view));
+  }
+}
+
+/// Takes the rows `gone` (indexes, any order) out of a list; the places after each close up.
 fn drop_rows(view: &mut CollectionView, mut gone: Vec<usize>) {
   gone.sort_unstable();
   gone.dedup();
   for at in gone.into_iter().rev() {
     view.remove_row(at);
     view.total = view.total.saturating_sub(1);
-  }
-  if let Some(positions) = view.positions.as_mut() {
-    *positions = (0..view.tracks.len()).collect();
+    if let Some(places) = view.positions.as_mut().filter(|places| at < places.len()) {
+      let place = places.remove(at);
+      for later in places.iter_mut().filter(|later| **later > place) {
+        *later -= 1;
+      }
+    }
   }
 }
 
@@ -383,41 +481,124 @@ fn row_at(view: &CollectionView, uri: &str, position: usize) -> Option<usize> {
   at.filter(|&at| view.playlist_uri(at).as_deref() == Some(uri))
 }
 
-/// The row a removal by position takes off the open playlist at once (the engine's reload,
-/// which follows, is slow on a long list and would leave the row on screen meanwhile). Only a
-/// row that is at that position and is that track goes, so a stale click changes nothing.
-pub fn optimistic_action(
-  snapshot: &mut Snapshot,
-  action: &Action,
-  lookup: impl Fn(&Snapshot, &str) -> Option<TrackInfo>,
-) {
-  if let Action::AddTrackToPlaylist { playlist, track } = action {
-    // The track lands at the end. Only a page that holds the whole list can show that at once;
-    // a list still paging in gets it with the engine's reload. An unknown track waits for it too.
-    let entries = holds_playlist(snapshot, playlist)
-      .then(|| entries_for(snapshot, std::slice::from_ref(track), &lookup))
-      .flatten();
-    if let Some(entries) = entries {
-      on_playlist(snapshot, playlist, |view| {
-        if !view.has_more {
-          let end = view.tracks.len();
-          apply_insert_entries(view, end, &entries);
-        }
-      });
+/// The window's own edit an engine action stands for: an add is an insert at the end, a removal
+/// one by entry and place.
+fn as_call(action: &Action) -> Option<Call> {
+  match action {
+    Action::AddTrackToPlaylist { playlist, track } => Some(Call::AddTracksAt {
+      playlist: playlist.clone(),
+      uris: vec![track.clone()],
+      position: None,
+    }),
+    Action::RemoveTrackFromPlaylist {
+      playlist,
+      track,
+      position,
+    } => Some(Call::RemoveAt {
+      playlist: playlist.clone(),
+      items: vec![(track.clone(), *position)],
+    }),
+    _ => None,
+  }
+}
+
+/// Every edit of a Spotify playlist leaves as a [`Call`], and the rows of one selection as one:
+/// the regions send an add or a removal per song. *Why here:* every route passes, the calls go to
+/// the one ordered worker (`runtime/playlist_edits.rs`), and 50 songs are one request instead of
+/// 50 on the engine's own queue, where the next play or skip would wait behind them.
+pub fn batched(commands: Vec<Command>) -> Vec<Command> {
+  let mut out: Vec<Command> = Vec::with_capacity(commands.len());
+  for command in commands {
+    let call = match &command {
+      Command::Act(action) => as_call(action),
+      _ => None,
+    };
+    let call = call.filter(|call| {
+      call
+        .edits()
+        .is_some_and(|list| list.starts_with("spotify:playlist:"))
+    });
+    let Some(call) = call else {
+      out.push(command);
+      continue;
+    };
+    match (out.last_mut(), &call) {
+      (
+        Some(Command::Call(Call::AddTracksAt {
+          playlist: held,
+          uris,
+          position: None,
+        })),
+        Call::AddTracksAt {
+          playlist,
+          uris: new,
+          ..
+        },
+      ) if held == playlist => uris.extend(new.iter().cloned()),
+      // Only last place first: then each place is about the list as it is before all of them.
+      (
+        Some(Command::Call(Call::RemoveAt {
+          playlist: held,
+          items,
+        })),
+        Call::RemoveAt {
+          playlist,
+          items: new,
+        },
+      ) if held == playlist && items.last().map(|(_, at)| *at) > new.first().map(|(_, at)| *at) => {
+        items.extend(new.iter().cloned())
+      }
+      _ => out.push(Command::Call(call)),
     }
   }
-  if let Action::RemoveTrackFromPlaylist {
-    playlist,
-    track,
-    position,
-  } = action
-  {
-    on_playlist(snapshot, playlist, |view| {
-      if let Some(at) = row_at(view, track, *position) {
-        drop_rows(view, vec![at]);
-      }
-    });
+  out
+}
+
+/// What the message line says once Spotify took `call`; `count` is how many songs it was about.
+pub fn done_text(call: &Call, count: usize, name: &str) -> Option<String> {
+  let songs = |count: usize| match count {
+    1 => "1 song".to_owned(),
+    n => format!("{n} songs"),
+  };
+  match call {
+    Call::AddTracksAt { .. } if count == 1 => Some(format!("Added to {name}")),
+    Call::AddTracksAt { .. } => Some(format!("Added {} to {name}", songs(count))),
+    Call::RemoveAt { items, .. } if count < items.len() => Some(format!(
+      "Only {count} of {} were removed from {name}: the playlist had changed",
+      songs(items.len())
+    )),
+    Call::RemoveAt { .. } | Call::RemoveFromPlaylist { .. } if count <= 1 => {
+      Some(format!("Removed from {name}"))
+    }
+    Call::RemoveAt { .. } | Call::RemoveFromPlaylist { .. } => {
+      Some(format!("Removed {} from {name}", songs(count)))
+    }
+    Call::SetLiked { liked: false, .. } if count == 1 => {
+      Some("Removed from Liked Songs".to_owned())
+    }
+    Call::SetLiked { liked: false, .. } => {
+      Some(format!("Removed {} from Liked Songs", songs(count)))
+    }
+    _ => None,
   }
+}
+
+/// What the message line says when Spotify refused `call` with `error`.
+pub fn refused_text(call: &Call, name: &str, error: &str) -> String {
+  let what = match call {
+    Call::AddTracksAt { uris, .. } if uris.iter().any(|uri| is_local_uri(uri)) => {
+      return format!("Spotify did not accept the local song. {error}")
+    }
+    Call::AddTracksAt { .. } => format!("add to {name}"),
+    Call::MovePlaylistItems { .. } => format!("move in {name}"),
+    Call::RenamePlaylist { .. } => "rename the playlist".to_owned(),
+    Call::DescribePlaylist { .. } => format!("save the description of {name}"),
+    Call::DeletePlaylist { .. } => format!("remove {name}"),
+    Call::SetLiked { liked: true, .. } => "add to Liked Songs".to_owned(),
+    Call::SetLiked { .. } => "remove from Liked Songs".to_owned(),
+    _ => format!("remove from {name}"),
+  };
+  format!("Could not {what}: {error}")
 }
 
 /// Tells the membership record (the "Add to playlist" check marks) about an add or a removal the
@@ -503,81 +684,6 @@ pub fn removal_commands(playlist: &str, items: &[(String, usize)]) -> Vec<Comman
     .collect()
 }
 
-/// How long after an add an error toast still counts as its refusal.
-const ADD_WINDOW: std::time::Duration = std::time::Duration::from_secs(12);
-
-/// An add to a playlist that has been sent and not answered.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PendingAdd {
-  pub playlist: String,
-  /// The add carries a local entry.
-  pub local: bool,
-  /// What the toast said when the add was sent (not counted as its answer).
-  pub before: Option<(String, bool)>,
-  pub at: std::time::Instant,
-  /// The error that settled it as refused.
-  pub error: String,
-}
-
-impl PendingAdd {
-  /// The pending add `command` makes, if it is an add.
-  pub fn of(
-    command: &Command,
-    status: &super::model::StatusView,
-    at: std::time::Instant,
-  ) -> Option<PendingAdd> {
-    let (playlist, local) = match command {
-      Command::Call(Call::AddTracksAt { playlist, uris, .. }) => {
-        (playlist, uris.iter().any(|uri| is_local_uri(uri)))
-      }
-      Command::Act(action) => match &**action {
-        Action::AddTrackToPlaylist { playlist, track } => (playlist, is_local_uri(track)),
-        _ => return None,
-      },
-      _ => return None,
-    };
-    Some(PendingAdd {
-      playlist: playlist.clone(),
-      local,
-      before: super::toast::current(status),
-      at,
-      error: String::new(),
-    })
-  }
-}
-
-/// Looks at the toast for each pending add: a new error text settles it as refused (returned), a
-/// new message that is no error settles it as done, and one older than [`ADD_WINDOW`] is dropped.
-pub fn settle_adds(
-  pending: &mut Vec<PendingAdd>,
-  status: &super::model::StatusView,
-  now: std::time::Instant,
-) -> Vec<PendingAdd> {
-  let current = super::toast::current(status);
-  let mut failed = Vec::new();
-  pending.retain_mut(|add| {
-    if now.saturating_duration_since(add.at) >= ADD_WINDOW {
-      return false;
-    }
-    match &current {
-      Some(shown) if add.before.as_ref() != Some(shown) => {
-        if shown.1 {
-          add.error = shown.0.clone();
-          failed.push(add.clone());
-        }
-        false
-      }
-      _ => true,
-    }
-  });
-  failed
-}
-
-/// What the window says when Spotify did not take a local song.
-pub fn refused_text(error: &str) -> String {
-  format!("Spotify did not accept the local song, so nothing was added. {error}")
-}
-
 /// The last guard on a command that leaves the window: a uri that is no Spotify track and no
 /// local entry (`file://` above all: it names a file on this computer, which a Spotify playlist
 /// cannot hold) is never sent into a playlist. The routes that build uris all go through
@@ -659,9 +765,107 @@ fn on_playlist(snapshot: &mut Snapshot, playlist: &str, mut edit: impl FnMut(&mu
   }
 }
 
+/// [`optimistic`] for an engine action, the way the window turns it into a call first.
+#[cfg(test)]
+fn optimistic_action(
+  snapshot: &mut Snapshot,
+  action: &Action,
+  lookup: impl Fn(&Snapshot, &str) -> Option<TrackInfo>,
+) {
+  if let Some(call) = as_call(action) {
+    optimistic(snapshot, &call, lookup);
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// Rows "a b c" at Spotify's places 0, 2 and 5 (an episode and two dead songs are hidden).
+  fn with_hidden() -> CollectionView {
+    let track = |title: &str| crate::egui_ui::demo::track(title, "x", 1);
+    CollectionView {
+      kind: Kind::Playlist,
+      key: "spotify:playlist:p".into(),
+      tracks: ["a", "b", "c"].map(track).to_vec(),
+      positions: Some(vec![0, 2, 5]),
+      total: 3,
+      editable: true,
+      ..CollectionView::default()
+    }
+  }
+
+  #[test]
+  fn an_edit_shifts_the_places_of_the_later_rows_so_the_next_edit_still_hits_its_row() {
+    let mut snapshot = Snapshot::default();
+    Arc::make_mut(&mut snapshot.collections).playlist = Some(Arc::new(with_hidden()));
+    let new = crate::egui_ui::demo::track("new", "x", 1);
+    let add = |position| Call::AddTracksAt {
+      playlist: "spotify:playlist:p".into(),
+      uris: vec![new.uri.clone().unwrap()],
+      position,
+    };
+    let state = |snapshot: &Snapshot| {
+      let view = snapshot.collections.playlist.clone().unwrap();
+      let names: Vec<_> = view.tracks.iter().map(|t| t.name.clone()).collect();
+      (names.join(" "), view.positions.clone().unwrap())
+    };
+    let known = |_: &Snapshot, _: &str| Some(new.clone());
+    optimistic(&mut snapshot, &add(Some(2)), known);
+    assert_eq!(state(&snapshot), ("a new b c".into(), vec![0, 2, 3, 6]));
+    let b = with_hidden().tracks[1].uri.clone().unwrap();
+    let remove = Call::RemoveAt {
+      playlist: "spotify:playlist:p".into(),
+      items: vec![(b, 3)],
+    };
+    optimistic(&mut snapshot, &remove, known);
+    assert_eq!(state(&snapshot), ("a new c".into(), vec![0, 2, 5]));
+    optimistic(&mut snapshot, &add(None), known);
+    assert_eq!(state(&snapshot), ("a new c new".into(), vec![0, 2, 5, 6]));
+  }
+
+  #[test]
+  fn the_edits_of_a_selection_leave_as_one_call_and_single_ones_in_order() {
+    let p = "spotify:playlist:p";
+    let add = |playlist: &str, track: &str| {
+      Command::act(Action::AddTrackToPlaylist {
+        playlist: playlist.into(),
+        track: track.into(),
+      })
+    };
+    let remove = |position| {
+      Command::act(Action::RemoveTrackFromPlaylist {
+        playlist: p.into(),
+        track: "t".into(),
+        position,
+      })
+    };
+    let adds = |playlist: &str, uris: &[&str]| {
+      Command::Call(Call::AddTracksAt {
+        playlist: playlist.into(),
+        uris: names(uris),
+        position: None,
+      })
+    };
+    let removes = |places: &[usize]| {
+      Command::Call(Call::RemoveAt {
+        playlist: p.into(),
+        items: places.iter().map(|&at| ("t".to_owned(), at)).collect(),
+      })
+    };
+    let q = "spotify:playlist:q";
+    assert_eq!(
+      batched(vec![add(p, "x"), add(p, "y"), add(q, "x"), add(p, "z")]),
+      [adds(p, &["x", "y"]), adds(q, &["x"]), adds(p, &["z"])]
+    );
+    // Ascending places are about the list after the one before: they stay apart.
+    assert_eq!(
+      batched(vec![remove(7), remove(4), remove(4), remove(5)]),
+      [removes(&[7, 4]), removes(&[4]), removes(&[5])]
+    );
+    let other = vec![add("youtube:playlist:y", "x")];
+    assert_eq!(batched(other.clone()), other, "not Spotify's: the engine's");
+  }
 
   fn names(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| (*item).to_owned()).collect()
@@ -823,7 +1027,6 @@ mod tests {
     Arc::make_mut(&mut snapshot.collections).playlist = Some(Arc::new(view));
     let call = Call::DescribePlaylist {
       playlist: "p".into(),
-      name: "P".into(),
       description: "new".into(),
     };
     optimistic(&mut snapshot, &call, |_, _| None);
@@ -1207,7 +1410,7 @@ mod move_tests {
     let twin = Call::AddTracksAt {
       playlist: "p".into(),
       uris: vec![ENTRY.into()],
-      position: 3,
+      position: Some(3),
     };
     optimistic(&mut snapshot, &twin, |_, _| None);
     assert_eq!(held(&snapshot).tracks.len(), 4, "the entry is added again");
@@ -1238,7 +1441,7 @@ mod move_tests {
     let call = Call::AddTracksAt {
       playlist: "p".into(),
       uris: vec![entry.clone()],
-      position: 1,
+      position: Some(1),
     };
     optimistic(&mut snapshot, &call, |_, _| None);
     let view = held(&snapshot);
@@ -1356,7 +1559,7 @@ mod move_tests {
         "spotify:local:X:Y:Nowhere:9".into(),
         known[1].clone(),
       ],
-      position: 3,
+      position: Some(3),
     };
     optimistic(&mut snapshot, &call, |_, _| None);
     let view = held(&snapshot);
@@ -1387,7 +1590,7 @@ mod move_tests {
     let call = Call::AddTracksAt {
       playlist: "not open".into(),
       uris: vec!["spotify:track:abc".into()],
-      position: 0,
+      position: Some(0),
     };
     optimistic(&mut snapshot, &call, &lookup);
     let action = Action::AddTrackToPlaylist {
@@ -1440,7 +1643,7 @@ mod move_tests {
       Command::Call(Call::AddTracksAt {
         playlist: "p".into(),
         uris: uris.iter().map(|uri| (*uri).to_owned()).collect(),
-        position: 0,
+        position: Some(0),
       })
     };
     assert_eq!(
@@ -1466,67 +1669,6 @@ mod move_tests {
     );
     // Anything else passes untouched.
     assert!(vet(Command::act(Action::TogglePlayback)).is_some());
-  }
-
-  fn status(
-    message: Option<&str>,
-    is_error: bool,
-    api_error: &str,
-  ) -> super::super::model::StatusView {
-    super::super::model::StatusView {
-      message: message.map(str::to_owned),
-      is_error,
-      api_error: api_error.to_owned(),
-      ..Default::default()
-    }
-  }
-
-  #[test]
-  fn a_refused_add_is_settled_by_a_new_error_and_a_done_one_by_a_new_message() {
-    let t0 = std::time::Instant::now();
-    let add = Command::act(Action::AddTrackToPlaylist {
-      playlist: "p".into(),
-      track: ENTRY.into(),
-    });
-    let mut pending: Vec<PendingAdd> = PendingAdd::of(&add, &status(None, false, ""), t0)
-      .into_iter()
-      .collect();
-    assert!(pending[0].local);
-    // Nothing yet.
-    assert!(settle_adds(&mut pending, &status(None, false, ""), t0).is_empty());
-    assert_eq!(pending.len(), 1);
-    // The engine's refusal: an error the add was sent without.
-    let failed = settle_adds(&mut pending, &status(None, false, "Spotify said no"), t0);
-    assert_eq!(failed.len(), 1);
-    assert_eq!(failed[0].error, "Spotify said no");
-    assert!(pending.is_empty());
-    assert!(refused_text("Spotify said no").starts_with("Spotify did not accept the local song"));
-    // A success message ends the wait without a failure.
-    let mut pending: Vec<PendingAdd> = PendingAdd::of(&add, &status(None, false, ""), t0)
-      .into_iter()
-      .collect();
-    assert!(settle_adds(&mut pending, &status(Some("Added"), false, ""), t0).is_empty());
-    assert!(pending.is_empty());
-    // An error that was already on screen when the add left is not its answer, and the wait ends.
-    let old = status(None, false, "old trouble");
-    let mut pending: Vec<PendingAdd> = PendingAdd::of(&add, &old, t0).into_iter().collect();
-    assert!(settle_adds(&mut pending, &old, t0).is_empty());
-    assert_eq!(pending.len(), 1);
-    assert!(settle_adds(&mut pending, &old, t0 + ADD_WINDOW).is_empty());
-    assert!(pending.is_empty(), "too old to be an answer");
-  }
-
-  #[test]
-  fn only_adds_are_waited_for_and_a_plain_spotify_add_has_no_local_notice() {
-    let quiet = status(None, false, "");
-    let t0 = std::time::Instant::now();
-    assert!(PendingAdd::of(&Command::act(Action::TogglePlayback), &quiet, t0).is_none());
-    let spotify = Command::Call(Call::AddTracksAt {
-      playlist: "p".into(),
-      uris: vec!["spotify:track:t".into()],
-      position: 0,
-    });
-    assert!(!PendingAdd::of(&spotify, &quiet, t0).unwrap().local);
   }
 
   #[test]

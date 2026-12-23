@@ -1374,7 +1374,8 @@ fn table_gap(props: &table::Props, gap: Option<usize>) -> Option<usize> {
 
 /// What dropping `tracks` on the table of the own playlist `view` does. In the playlist's own
 /// order a drag out of the same table moves its rows to the line, and tracks from elsewhere go in
-/// at the line (those it already holds are not added silently: a notice offers "Add anyway").
+/// at the line, which `edit::gap_place` turns into a place of Spotify's list (those it already
+/// holds are not added silently: a notice offers "Add anyway").
 /// Sorted or filtered, the rows have no place of their own: a hint says so and nothing is sent.
 pub fn drop_commands(
   view: &CollectionView,
@@ -1406,11 +1407,14 @@ pub fn drop_commands(
     .iter()
     .cloned()
     .partition(|uri| held.contains(uri.as_str()));
+  // The last line of a whole list is Spotify's end, which hidden items may put further down.
+  let end = gap >= view.tracks.len() && !view.has_more;
+  let position = (!end).then(|| edit::gap_place(view, gap));
   let add = |uris: Vec<String>| {
     Command::Call(Call::AddTracksAt {
       playlist: view.key.clone(),
       uris,
-      position: gap,
+      position,
     })
   };
   let mut out = Vec::new();
@@ -1566,7 +1570,6 @@ fn popups(
               let playlist = super::playlist_manage::Playlist {
                 uri: view.key.clone(),
                 name: view.title.clone(),
-                description: view.description.clone(),
                 owned: snapshot.library.owned.contains(&view.key),
               };
               let ctx = ui.ctx().clone();
@@ -1829,6 +1832,23 @@ mod tests {
     assert_eq!(state.picker_song, song);
   }
 
+  #[test]
+  fn a_drop_among_hidden_items_names_spotifys_place_and_the_last_line_its_end() {
+    let mut view = own_playlist();
+    view.tracks.truncate(3);
+    view.positions = Some(vec![0, 2, 3]);
+    let other = dnd::Tracks::one("spotify:track:elsewhere", "Else", None);
+    let place = |view: &CollectionView, gap| match drop_commands(view, &other, Some(gap)).as_slice()
+    {
+      [Command::Call(Call::AddTracksAt { position, .. })] => *position,
+      other => panic!("{other:?}"),
+    };
+    assert_eq!(place(&view, 1), Some(2));
+    assert_eq!(place(&view, 3), None);
+    view.has_more = true;
+    assert_eq!(place(&view, 3), Some(4), "more rows follow this one");
+  }
+
   fn dragged(view: &CollectionView, rows: &[usize], own: bool) -> dnd::Tracks {
     let uris = rows
       .iter()
@@ -1870,7 +1890,7 @@ mod tests {
       vec![Command::Call(Call::AddTracksAt {
         playlist: view.key.clone(),
         uris: vec!["spotify:track:elsewhere".into()],
-        position: 2,
+        position: Some(2),
       })]
     );
   }

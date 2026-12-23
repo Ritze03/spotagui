@@ -5,6 +5,7 @@
 
 use super::demo;
 use super::engine_choice;
+use super::link::Call;
 use super::model::{
   ChoiceOption, CollectionView, Kind, LocalState, LocalStatus, LyricsState, LyricsView, NowPlaying,
   Pairing, PartyPhase, PartyView, Phase, PlaybackEngine, Position, PrefsView, Question, RowButton,
@@ -607,14 +608,14 @@ pub fn echo_search_page(
   }
 }
 
-pub fn echo_call(snapshot: &mut Snapshot, call: &super::link::Call, now: Instant) {
+pub fn echo_call(snapshot: &mut Snapshot, call: &Call, now: Instant) {
   // A list played in its shown order starts at its row, as `PlayUris` does.
-  if let super::link::Call::PlaySorted(play) = call {
+  if let Call::PlaySorted(play) = call {
     if let Some(track) = play.tracks.get(play.offset) {
       start(snapshot, track, now);
     }
   }
-  if let super::link::Call::SmartDj(cmd) = call {
+  if let Call::SmartDj(cmd) = call {
     use super::smartdj::{DjCmd, Stage};
     let off = snapshot.smart_dj.stage == Stage::Off;
     let on = match cmd {
@@ -623,25 +624,60 @@ pub fn echo_call(snapshot: &mut Snapshot, call: &super::link::Call, now: Instant
     };
     snapshot.smart_dj = Arc::new(dj_scenario(if on { "on" } else { "off" }));
   }
-  if let super::link::Call::QueueNext(tracks) = call {
+  if let Call::QueueNext(tracks) = call {
     let queue = Arc::make_mut(&mut snapshot.queue);
     queue.native.splice(0..0, tracks.iter().cloned());
   }
   match call {
-    super::link::Call::SwitchContext { uri, name } => {
+    Call::SwitchContext { uri, name } => {
       Arc::make_mut(&mut snapshot.queue).switch = Some((uri.clone(), name.clone()));
     }
-    super::link::Call::CancelContextSwitch => {
+    Call::CancelContextSwitch => {
       Arc::make_mut(&mut snapshot.queue).switch = None;
     }
     _ => {}
   }
-  if let super::link::Call::TrackDetails { uri } = call {
+  if let Call::TrackDetails { uri } = call {
     let info = Arc::make_mut(&mut snapshot.info);
     info.details.retain(|held| held.uri != *uri);
     info.details.push(demo::details(uri));
   }
+  // The name as it was before the edit, and the message the engine's answer would bring.
+  let (count, name) = match call {
+    Call::AddTracksAt { playlist, uris, .. } => (uris.len(), playlist_name(snapshot, playlist)),
+    Call::RemoveAt { playlist, items } => (items.len(), playlist_name(snapshot, playlist)),
+    Call::RemoveFromPlaylist { uris, name, .. } => (uris.len(), name.clone()),
+    Call::SetLiked { uris, .. } => (uris.len(), String::new()),
+    _ => (0, String::new()),
+  };
+  if let Some(text) = super::edit::done_text(call, count, &name) {
+    Arc::make_mut(&mut snapshot.status).message = Some(text);
+  }
+  if let Call::DeletePlaylist { playlist, .. } = call {
+    super::edit::forget_playlist(snapshot, playlist);
+  }
   super::edit::optimistic(snapshot, call, super::now::playing::known);
+}
+
+fn playlist_name(snapshot: &Snapshot, uri: &str) -> String {
+  snapshot
+    .library
+    .playlist_cards()
+    .into_iter()
+    .find(|card| card.uri == uri)
+    .map_or_else(|| "playlist".to_owned(), |card| card.name.clone())
+}
+
+/// What the window's own copy of a playlist says its description is.
+pub fn description(snapshot: &Snapshot, playlist: &str) -> Result<String, String> {
+  snapshot
+    .collections
+    .playlist
+    .iter()
+    .chain(snapshot.cached.iter().map(|held| &held.view))
+    .find(|view| view.kind == Kind::Playlist && view.key == playlist)
+    .map(|view| view.description.clone())
+    .ok_or_else(|| "not known without a connection".to_owned())
 }
 
 /// Applies what `action` would have done to the snapshot, as far as the echo knows.
@@ -665,33 +701,6 @@ pub fn echo(snapshot: &mut Snapshot, action: &Action, now: Instant) {
       let liked = Arc::make_mut(&mut snapshot.liked);
       if !liked.remove(&id) {
         liked.insert(id);
-      }
-    }
-    // The engine answers with its own toast; offline there is only this stand-in.
-    Action::AddTrackToPlaylist { .. } => {
-      Arc::make_mut(&mut snapshot.status).message = Some("Added to playlist".to_owned());
-    }
-    Action::RemoveTrackFromPlaylist {
-      playlist, position, ..
-    } => {
-      // Offline the page is a snapshot read from disk, which has no engine to change it.
-      let cached = Arc::make_mut(&mut snapshot.cached);
-      for held in cached
-        .iter_mut()
-        .filter(|c| c.view.kind == Kind::Playlist && &c.view.key == playlist)
-      {
-        let view = Arc::make_mut(&mut held.view);
-        let at = view
-          .positions
-          .as_ref()
-          .and_then(|p| p.iter().position(|x| x == position));
-        if let Some(at) = at.filter(|&at| at < view.tracks.len()) {
-          view.tracks.remove(at);
-          if let Some(positions) = view.positions.as_mut() {
-            positions.remove(at);
-          }
-          view.total = view.total.saturating_sub(1);
-        }
       }
     }
     Action::ToggleShuffle => {

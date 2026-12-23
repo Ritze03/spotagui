@@ -669,11 +669,13 @@ impl Publisher {
       self.pages.store(&PageKey::History, &**view);
     }
     let (library, home, fresh) = self.catalogue(app, &changes);
-    let liked = changes
-      .marks
-      .then(|| collections::liked_ids(app))
-      .filter(|ids| *ids != *self.shared.snapshot().liked)
-      .map(Arc::new);
+    // `liked_songs` too: the answer to a like moves it even when it changed no mark, and takes
+    // back what the window showed.
+    let liked = ((changes.marks || changes.liked_songs)
+      && !self.shared.editing(super::link::LIKED_LIST))
+    .then(|| collections::liked_ids(app))
+    .filter(|ids| *ids != *self.shared.snapshot().liked)
+    .map(Arc::new);
     // The liked marks bump the search revision too; hits that came out the same publish nothing.
     let search = changes
       .search
@@ -877,6 +879,14 @@ impl Publisher {
         }
         continue;
       };
+      // The window shows an edit that is not answered yet: the engine's rows are older. The answer
+      // makes the engine publish the list again (`runtime/playlist_edits.rs`).
+      if self.shared.editing(&view.key) {
+        continue;
+      }
+      if let Some(text) = self.shared.description(&view.key) {
+        view.description = text;
+      }
       if kind == Kind::Playlist {
         collections::resolve_locals(&mut view, app, &self.matcher);
         self.mosaics_moved |= collections::dress_playlist(&mut view, &mut self.mosaics);

@@ -11,7 +11,7 @@ mod collections;
 mod content;
 pub mod demo;
 mod dirs;
-mod edit;
+pub mod edit;
 pub mod engine_choice;
 mod glyphs;
 mod icon;
@@ -281,16 +281,7 @@ struct Window {
   page_write: remember::Debounce<nav::Page>,
   /// The probe measures and leaves no trace.
   probe: bool,
-  /// Renames sent and not yet settled: the playlist, its old name and when it was asked. An
-  /// error toast soon after puts the old name back.
-  renames: std::cell::RefCell<Vec<(String, String, Instant)>>,
-  /// Adds to a playlist sent and not yet answered: an error toast soon after takes the row the
-  /// window showed back (`edit::PendingAdd`).
-  adds: std::cell::RefCell<Vec<edit::PendingAdd>>,
 }
-
-/// How long after a rename request an error toast still counts as its failure.
-const RENAME_WINDOW: Duration = Duration::from_secs(15);
 
 /// How long the size or the page must stay as it is before it is saved, and the least time
 /// between two saves.
@@ -369,8 +360,6 @@ impl Window {
         REMEMBER_GAP,
       ),
       probe,
-      renames: Default::default(),
-      adds: Default::default(),
       repaints: trace::RepaintTrace::new(Instant::now()),
       first_frame: FirstFrame {
         probe,
@@ -381,52 +370,18 @@ impl Window {
     }
   }
 
-  /// A rename the engine refused (an error toast within [`RENAME_WINDOW`] of the request) puts the
-  /// old name back; one that is old enough has settled with the engine's refreshed list.
-  fn settle_renames(&self, view: &model::Snapshot) {
-    let mut renames = self.renames.borrow_mut();
-    if renames.is_empty() {
-      return;
-    }
-    let failed = view.status.is_error || !view.status.api_error.is_empty();
-    for (playlist, old, at) in renames.drain(..).collect::<Vec<_>>() {
-      if at.elapsed() >= RENAME_WINDOW {
-        continue;
-      }
-      if failed {
-        let call = Call::RenamePlaylist {
-          playlist,
-          name: old,
-        };
-        self
-          .link
-          .shared
-          .update(|snapshot| edit::optimistic(snapshot, &call, now::playing::known));
-      } else {
-        renames.push((playlist, old, at));
-      }
-    }
-  }
-
-  /// An add the engine refused (an error toast soon after the request) takes back the row the
-  /// window showed at once: the playlist is read again. A refused local song also gets a notice
-  /// that says so in plain words, because whether Spotify takes such entries at all is untested.
-  fn settle_adds(&mut self, ctx: &egui::Context, view: &model::Snapshot) {
-    if self.adds.borrow().is_empty() {
-      return;
-    }
-    let failed = edit::settle_adds(&mut self.adds.borrow_mut(), &view.status, Instant::now());
-    for add in failed {
-      if !self.offline {
-        let _ = self.link.inbox.send(Inbound::Call(Call::ReloadPlaylist {
-          playlist: add.playlist.clone(),
-        }));
-      }
-      if add.local {
-        self
-          .shell
-          .raise_notice(ctx, toast::Notice::plain(edit::refused_text(&add.error)));
-        ctx.request_repaint();
+  /// What the engine's side answered since the last frame.
+  fn take_answers(&mut self, ctx: &egui::Context, view: &model::Snapshot) {
+    for answer in self.link.shared.take_answers() {
+      match answer {
+        link::Answer::Description { playlist, text } => {
+          self.shell.description_read(&playlist, text);
+        }
+        link::Answer::Deleted { playlist } => {
+          let pages = &mut self.shell.content.pages;
+          let commands = pages.forget_playlist(&playlist, view, Instant::now());
+          self.dispatch(ctx, commands);
+        }
       }
     }
   }
@@ -514,16 +469,9 @@ impl Window {
   }
 
   fn dispatch(&self, ctx: &egui::Context, commands: Vec<Command>) {
-    for command in commands {
-      // The last guard: nothing that is not a Spotify track or a local entry goes into a playlist.
-      let Some(command) = edit::vet(command) else {
-        continue;
-      };
-      if !self.offline {
-        let status = self.link.shared.snapshot().status;
-        let pending = edit::PendingAdd::of(&command, &status, Instant::now());
-        self.adds.borrow_mut().extend(pending);
-      }
+    // The last guard: nothing that is not a Spotify track or a local entry goes into a playlist.
+    let vetted = commands.into_iter().filter_map(edit::vet).collect();
+    for command in edit::batched(vetted) {
       edit::note_membership(
         &self.link.shared.membership,
         self.link.shared.snapshot().collections.playlist.as_deref(),
@@ -708,27 +656,25 @@ impl Window {
             .link
             .shared
             .update(|snapshot| offline::echo_call(snapshot, &call, now));
+          // No engine to answer: the window's own copy is all there is.
+          let shared = &self.link.shared;
+          match call {
+            Call::ReadDescription { playlist } => {
+              let text = offline::description(&shared.snapshot(), &playlist);
+              shared.answer(link::Answer::Description { playlist, text });
+            }
+            Call::DeletePlaylist { playlist, .. } => {
+              shared.answer(link::Answer::Deleted { playlist });
+            }
+            _ => {}
+          }
         }
         Command::Call(call) => {
-          if let Call::RenamePlaylist { playlist, .. } = &call {
-            let old = self
-              .link
-              .shared
-              .snapshot()
-              .library
-              .playlist_cards()
-              .into_iter()
-              .find(|card| &card.uri == playlist)
-              .map(|card| card.name.clone());
-            if let Some(old) = old {
-              self
-                .renames
-                .borrow_mut()
-                .push((playlist.clone(), old, Instant::now()));
-            }
+          // The rows and the name are shown as the edit leaves them at once. The engine's older
+          // content is held back until the answer, which has the list read again.
+          if let Some(list) = call.edits() {
+            self.link.shared.edit_sent(list);
           }
-          // The rows and the name are shown as the edit leaves them at once; the engine's own
-          // reload replaces them when it answers.
           self
             .link
             .shared
@@ -752,15 +698,6 @@ impl Window {
                 .update(|settings| settings.keep_librespot = true);
             }
           }
-          if matches!(
-            &*action,
-            Action::RemoveTrackFromPlaylist { .. } | Action::AddTrackToPlaylist { .. }
-          ) {
-            self
-              .link
-              .shared
-              .update(|snapshot| edit::optimistic_action(snapshot, &action, now::playing::known));
-          }
           let _ = self.link.inbox.send(Inbound::Action(action));
         }
         Command::Answer { seq, yes } => self.link.questions.answer(seq, yes),
@@ -781,8 +718,7 @@ impl eframe::App for Window {
     }
     let view = self.link.shared.snapshot();
     link::set_snapping(ui.ctx(), self.change.frame(view.item_changed, now));
-    self.settle_renames(&view);
-    self.settle_adds(ui.ctx(), &view);
+    self.take_answers(ui.ctx(), &view);
     // The cover of the opened album, artist or playlist tints the page; Home and Library are no
     // collection, so they have none.
     let opened = pages::opened_cover(self.shell.content.pages.nav.current(), &view);
@@ -974,7 +910,7 @@ mod window_tests {
     let insert = Command::Call(Call::AddTracksAt {
       playlist: "spotify:playlist:p".into(),
       uris: vec![file.into(), entry.into()],
-      position: 0,
+      position: Some(0),
     });
     window.dispatch(&ctx, vec![add(file), add(entry), insert]);
     let mut sent = Vec::new();
@@ -984,15 +920,18 @@ mod window_tests {
     assert_eq!(sent.len(), 2, "the file add never left: {sent:?}");
     assert!(matches!(
       &sent[0],
-      Inbound::Action(action) if matches!(&**action, Action::AddTrackToPlaylist { track, .. } if track == entry)
+      Inbound::Call(Call::AddTracksAt { uris, position: None, .. }) if uris == &[entry.to_owned()]
     ));
     assert!(matches!(
       &sent[1],
       Inbound::Call(Call::AddTracksAt { uris, .. }) if uris == &[entry.to_owned()]
     ));
-    // Both adds wait for the engine's answer, so a refusal can take the shown row back.
-    assert_eq!(window.adds.borrow().len(), 2);
-    assert!(window.adds.borrow().iter().all(|add| add.local));
+    // Both adds wait for their answers: the engine's older rows are not shown over them.
+    let list = "spotify:playlist:p";
+    assert!(window.link.shared.editing(list));
+    assert!(!window.link.shared.edit_answered(list), "one is left");
+    assert!(window.link.shared.edit_answered(list));
+    assert!(!window.link.shared.editing(list));
   }
 
   /// What leaves `Window::dispatch` for the three adds of a file, a local entry and an insert,
@@ -1030,7 +969,7 @@ mod window_tests {
     let insert = Command::Call(Call::AddTracksAt {
       playlist: "spotify:playlist:p".into(),
       uris: vec![entry.into()],
-      position: 0,
+      position: Some(0),
     });
     let spotify = add("spotify:track:t");
     window.dispatch(&ctx, vec![add(entry), insert, spotify]);

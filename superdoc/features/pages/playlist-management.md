@@ -14,17 +14,17 @@ Rename a playlist, edit its description, delete it (or remove a followed one fro
 
 ## Dialogs
 
-- **Rename** opens `NameDialog` prefilled with the name (Enter or Rename confirms; Escape or Cancel closes); an unchanged name sends nothing. It sends `Call::RenamePlaylist` (engine: `App::rename_playlist(playlist, name, None)`).
-- **Edit description** is the same dialog prefilled with the current description (the page knows it; a tile does not, so it starts empty there) and sends `Call::DescribePlaylist`, which `run_call` turns into `App::rename_playlist(playlist, current_name, Some(description))`; an empty text clears the description.
+- **Rename** opens `NameDialog` prefilled with the name (Enter or Rename confirms; Escape or Cancel closes); an unchanged name sends nothing. It sends `Call::RenamePlaylist`, which changes the name alone.
+- **Edit description** is the same dialog, prefilled with what Spotify holds. The engine keeps no description of a user's own playlist, so opening it sends `Call::ReadDescription` (`GET playlists/{id}`) and the dialog says "Reading the description" with no field and a dead Save until the answer comes (`link::Answer::Description` → `Dialogs::description_read`); a failed read says why and never offers a Save. *Why:* it used to open empty for every own playlist, and Save then wiped the real text. Saving an unchanged text sends nothing; a text the user empties is sent as empty (`Call::DescribePlaylist`, the description alone). What was read or saved is kept for the session (`Shared::description`) and shown under the page's title, which the engine's own view leaves blank.
 - **Delete** asks first, in a small modal: "Delete <name>?" with Cancel and a red Delete. *Why:* it is the one action here that is hard to undo (Spotify keeps a deleted playlist for a while). **Enter does not confirm it** (a reflex Enter after opening the menu must not delete a playlist); Escape or Cancel closes it, only a click on Delete goes on. A followed playlist's dialog says "Remove <name> from your library?" with a Remove pill.
 - Escape over a dialog closes the dialog only; `shell.rs:State::run` counts `Dialogs::is_open` as taking the Escape, so the page behind it is not also left.
 
 ## After a delete
 
-Confirming sends `Action::UnfollowPlaylist(uri)` (the engine's one call for both delete and leave; it forgets the pin and refetches the list), then the window forgets the playlist everywhere it holds it (`Dialogs::show` returns `Done.deleted`, `shell.rs:manage_playlists` runs it):
+Confirming sends `Call::DeletePlaylist` (Spotify's one call for both delete and leave). Nothing changes on screen until Spotify has done it; a refusal says "Could not remove <name>: ..." and the playlist, its page and the window's records of it stay. *Why:* the window used to forget the playlist at the click, so a failed delete looked done until the next start. On success `runtime/playlist_edits.rs:settle` drops the pin and the playlist from the engine's lists, asks for the list again, and the window forgets it everywhere:
 
-- `pages::Pages::forget_playlist` → `nav.rs:History::forget_playlist`: every history entry for that playlist is dropped and the open page steps back to the page before it (to Home when nothing is left); a page of another kind is untouched.
-- `Call::ForgetPlaylist` (the runtime special-cases it, `runtime/egui.rs`) → `Publisher::forget_playlist`: the recents time, the mosaic and the page-cache snapshot of that playlist, and `Membership::forget`; `edit::forget_playlist` takes it out of the window's snapshot at once (Library tree, `editable`, `owned`, `played`, Home's shelf, the open page, `cached`), so nothing flashes before the engine's refreshed list arrives (and the offline demo behaves the same).
+- `pages::Pages::forget_playlist` → `nav.rs:History::forget_playlist`: (`link::Answer::Deleted`, taken by `Window::take_answers`) every history entry for that playlist is dropped and the open page steps back to the page before it (to Home when nothing is left); a page of another kind is untouched.
+- `Publisher::forget_playlist`: the recents time, the mosaic and the page-cache snapshot of that playlist, and `Membership::forget`; `edit::forget_playlist` takes it out of the window's snapshot at once (Library tree, `editable`, `owned`, `played`, Home's shelf, the open page, `cached`), so nothing flashes before the engine's refreshed list arrives (and the offline demo behaves the same).
 
 ## Icons
 
@@ -32,11 +32,11 @@ The window has no pencil or bin glyph and icons are never drawn here: Rename use
 
 ## Tests
 
-`playlist_manage.rs`: the entries of an own and of a followed playlist, a card's ownership lookup (`a_card_knows_whether_the_user_owns_it_and_what_the_open_page_says_about_it`), delete unfollows on the engine and makes the window forget it, Enter does not confirm and Escape closes. `nav.rs`: forgetting a playlist drops its entries and the open page steps back. `edit.rs`: `a_forgotten_playlist_leaves_the_library_the_shelf_and_the_open_page`. `cache/recents.rs`: a forgotten playlist has no time. `shell.rs`: `escape_over_a_playlist_dialog_does_not_also_leave_the_page`.
+`playlist_manage.rs`: the entries of an own and of a followed playlist, a card's ownership lookup (`a_card_knows_whether_the_user_owns_it_and_what_the_open_page_says_about_it`), the description editor (nothing to type or save before the read or after a failed one, the real text, unchanged sends nothing, emptied sends empty), Enter does not confirm and Escape closes. `runtime/playlist_edits.rs`: a refused delete forgets nothing, a refused rename puts the old name back. `nav.rs`: forgetting a playlist drops its entries and the open page steps back. `edit.rs`: `a_forgotten_playlist_leaves_the_library_the_shelf_and_the_open_page`. `cache/recents.rs`: a forgotten playlist has no time. `shell.rs`: `escape_over_a_playlist_dialog_does_not_also_leave_the_page`.
 
 ## Not verified on the real engine
 
-`rename_playlist` and `UnfollowPlaylist` are the engine's existing calls; the window was only run against the offline echo.
+The window was only run against the offline echo; the requests are the ones the engine already made. Clearing a description relies on Spotify taking an empty text as "none".
 
 ## Related
 
