@@ -282,6 +282,18 @@ fn check_start_file(path: &std::path::Path) -> std::io::Result<()> {
   std::fs::File::open(path).map(drop)
 }
 
+/// Where a party guest's copy of the host's song file starts, and whether it plays: a start of
+/// the party's ([`App::party_start_for`]), else the beginning. Why: started at 0 and playing, it
+/// sounded from its start until the host's next state corrected it, also while the host paused.
+fn start_point(app: &App, queue: &[String]) -> ResumePoint {
+  app
+    .party_start_for(queue)
+    .map_or_else(ResumePoint::default, |start| ResumePoint {
+      position_ms: start.position_ms.into(),
+      paused: start.paused,
+    })
+}
+
 /// Begin playing a queue of local files, taking over the playback session and
 /// starting at `start_idx` (clamped into range). Subsequent skips and
 /// auto-advance reuse [`play_index`] against the queue published here.
@@ -388,8 +400,15 @@ async fn start_local_queue(app: &Arc<Mutex<App>>, queue: Vec<String>, start_idx:
 
   // Decoder construction is blocking file I/O — keep it off the async executor.
   let decode_player = Arc::clone(&player);
-  let result =
-    tokio::task::spawn_blocking(move || decode_player.stage_file_with(&path, gain)).await;
+  let start = start_point(&*app.lock().await, &queue);
+  let result = tokio::task::spawn_blocking(move || {
+    decode_player.stage_file_with(&path, gain)?;
+    if start.position_ms > 0 {
+      let _ = decode_player.seek(Duration::from_millis(start.position_ms));
+    }
+    anyhow::Ok(())
+  })
+  .await;
 
   match result {
     Ok(Ok(())) => {
@@ -399,7 +418,9 @@ async fn start_local_queue(app: &Arc<Mutex<App>>, queue: Vec<String>, start_idx:
       let mut app = app.lock().await;
       // The volume first, then the sound: the player may still hold the last session's level.
       player.set_volume(app.runtime_state.volume_percent);
-      player.resume();
+      if !start.paused {
+        player.resume();
+      }
       let display_name = info.display_name(app.strings()).to_owned();
       let mut state = LocalPlaybackState {
         player,
@@ -853,6 +874,18 @@ mod tests {
     assert!(check_start_file(&wav).is_ok());
     assert!(check_start_file(&dir.path().join("gone.wav")).is_err());
     assert!(check_start_file(dir.path()).is_err());
+  }
+
+  #[tokio::test]
+  async fn a_party_guests_copy_starts_at_the_hosts_place_and_paused_when_the_host_is() {
+    let app = app_with_music_root(std::path::Path::new("/music"));
+    let mut app = app.lock().await;
+    let queue = vec!["file:///music/song.wav".to_string()];
+    let own = start_point(&app, &queue);
+    assert_eq!((own.position_ms, own.paused), (0, false));
+    app.party_start(queue.clone(), 61_000, false);
+    let hosts = start_point(&app, &queue);
+    assert_eq!((hosts.position_ms, hosts.paused), (61_000, true));
   }
 
   #[tokio::test]
