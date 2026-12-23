@@ -32,6 +32,32 @@ pub(super) struct DiscordPresenceState {
   last_track: Option<DiscordTrackInfo>,
   last_is_playing: Option<bool>,
   last_progress_ms: u128,
+  /// The user's switch at the last tick (`None`: before the first).
+  switch: Option<bool>,
+}
+
+/// Follows the user's Discord switch: off drops the manager, which clears what is shared; on
+/// calls `start` once per change and shares the playing track afresh.
+///
+/// Why a drop and not a clear: a clear can fail on a broken connection, and the activity must be
+/// gone in that case too.
+#[cfg(feature = "discord-rpc")]
+pub(super) fn follow_discord_switch(
+  manager: &mut Option<discord_rpc::DiscordRpcManager>,
+  state: &mut DiscordPresenceState,
+  on: bool,
+  start: impl FnOnce() -> Option<discord_rpc::DiscordRpcManager>,
+) {
+  let before = state.switch.replace(on);
+  if (!on && manager.take().is_some()) || (on && before == Some(false)) {
+    *state = DiscordPresenceState {
+      switch: Some(on),
+      ..Default::default()
+    };
+  }
+  if on && before == Some(false) {
+    *manager = start();
+  }
 }
 
 #[cfg(all(feature = "mpris", target_os = "linux"))]
@@ -326,6 +352,43 @@ mod tests {
       crate::core::user_config::UserConfig::new(),
       Some(SystemTime::now()),
     )
+  }
+
+  #[cfg(feature = "discord-rpc")]
+  #[test]
+  fn the_discord_switch_stops_and_starts_the_sharing_at_once() {
+    use discord_rpc::{DiscordRpcCommand, DiscordRpcManager};
+    use std::sync::mpsc::TryRecvError;
+    let mut app = app();
+    app.current_playback_context = Some(crate::core::test_helpers::playing_with_art("a", "u"));
+    let (first, shared) = DiscordRpcManager::for_test();
+    let mut manager = Some(first);
+    let mut state = DiscordPresenceState::default();
+    let never = || panic!("nothing to start");
+
+    follow_discord_switch(&mut manager, &mut state, true, never);
+    update_discord_presence(manager.as_ref().unwrap(), &mut state, &app);
+    assert!(matches!(
+      shared.try_recv(),
+      Ok(DiscordRpcCommand::SetActivity(_))
+    ));
+
+    follow_discord_switch(&mut manager, &mut state, false, never);
+    assert!(manager.is_none());
+    assert!(matches!(shared.try_recv(), Err(TryRecvError::Disconnected)));
+    follow_discord_switch(&mut manager, &mut state, false, never);
+
+    let (second, shared) = DiscordRpcManager::for_test();
+    follow_discord_switch(&mut manager, &mut state, true, || Some(second));
+    update_discord_presence(manager.as_ref().unwrap(), &mut state, &app);
+    assert!(
+      matches!(shared.try_recv(), Ok(DiscordRpcCommand::SetActivity(_))),
+      "the playing song is shared at once"
+    );
+    // One that could not start is not tried again every tick.
+    follow_discord_switch(&mut manager, &mut state, false, never);
+    follow_discord_switch(&mut manager, &mut state, true, || None);
+    follow_discord_switch(&mut manager, &mut state, true, never);
   }
 
   #[test]

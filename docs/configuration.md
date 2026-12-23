@@ -247,7 +247,7 @@ behavior:
   discord_rpc_client_id: "your_client_id"
 ```
 
-`SPOTATUI_DISCORD_APP_ID` also overrides the app id. Turn it off in Settings or with `enable_discord_rpc: false`.
+`SPOTATUI_DISCORD_APP_ID` also overrides the app id. Turn it off in Settings (it stops at once) or with `enable_discord_rpc: false`.
 
 ## Global song counter
 

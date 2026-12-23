@@ -42,9 +42,6 @@ type DiscordRpcHandle = Option<discord_rpc::DiscordRpcManager>;
 #[cfg(not(feature = "discord-rpc"))]
 type DiscordRpcHandle = Option<()>;
 
-#[cfg(feature = "discord-rpc")]
-const DEFAULT_DISCORD_CLIENT_ID: &str = "1464235043462447166";
-
 #[cfg(all(feature = "macos-media", target_os = "macos"))]
 #[derive(Default, PartialEq)]
 struct MacosMetadata {
@@ -67,11 +64,7 @@ struct WindowsMetadata {
 
 #[cfg(feature = "discord-rpc")]
 fn resolve_discord_app_id(user_config: &UserConfig) -> Option<String> {
-  std::env::var("SPOTATUI_DISCORD_APP_ID")
-    .ok()
-    .filter(|value| !value.trim().is_empty())
-    .or_else(|| user_config.behavior.discord_rpc_client_id.clone())
-    .or_else(|| Some(DEFAULT_DISCORD_CLIENT_ID.to_string()))
+  Some(discord_rpc::app_id(&user_config.behavior))
 }
 
 #[cfg(all(feature = "macos-media", target_os = "macos"))]

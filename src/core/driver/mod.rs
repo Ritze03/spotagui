@@ -313,6 +313,16 @@ impl Driver {
     }
 
     #[cfg(feature = "discord-rpc")]
+    {
+      let behavior = &app.user_config.behavior;
+      presence::follow_discord_switch(
+        &mut self.discord_rpc_manager,
+        &mut self.discord_presence,
+        behavior.enable_discord_rpc,
+        || discord_rpc::DiscordRpcManager::new(discord_rpc::app_id(behavior)).ok(),
+      );
+    }
+    #[cfg(feature = "discord-rpc")]
     if let Some(ref manager) = self.discord_rpc_manager {
       presence::update_discord_presence(manager, &mut self.discord_presence, app);
     }

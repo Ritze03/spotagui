@@ -1,11 +1,24 @@
 use anyhow::Result;
 use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const REPO_URL: &str = "https://github.com/LargeModGames/spotatui";
 const REPO_TAGLINE: &str = "Open-source on GitHub";
+
+const DEFAULT_CLIENT_ID: &str = "1464235043462447166";
+
+/// The Discord application the activity is shown under: the environment's, the config's, ours.
+pub fn app_id(behavior: &crate::core::user_config::BehaviorConfig) -> String {
+  std::env::var("SPOTATUI_DISCORD_APP_ID")
+    .ok()
+    .filter(|value| !value.trim().is_empty())
+    .or_else(|| behavior.discord_rpc_client_id.clone())
+    .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string())
+}
 
 #[derive(Clone, Debug)]
 pub struct DiscordPlayback {
@@ -19,22 +32,42 @@ pub struct DiscordPlayback {
   pub is_playing: bool,
 }
 
-enum DiscordRpcCommand {
+pub(crate) enum DiscordRpcCommand {
   SetActivity(DiscordPlayback),
   ClearActivity,
 }
 
 pub struct DiscordRpcManager {
   command_tx: Sender<DiscordRpcCommand>,
+  /// Set when the manager goes: what is still queued is not shared any more.
+  gone: Arc<AtomicBool>,
+}
+
+/// Dropping the manager stops the sharing: its thread clears the activity and closes the
+/// connection, and Discord forgets an activity whose connection is gone even when the clear failed.
+impl Drop for DiscordRpcManager {
+  fn drop(&mut self) {
+    self.gone.store(true, Ordering::SeqCst);
+  }
 }
 
 impl DiscordRpcManager {
   pub fn new(app_id: String) -> Result<Self> {
     let (command_tx, command_rx) = mpsc::channel();
+    let gone = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&gone);
 
-    thread::spawn(move || run_discord_rpc_loop(app_id, command_rx));
+    thread::spawn(move || run_discord_rpc_loop(app_id, command_rx, &stop));
 
-    Ok(Self { command_tx })
+    Ok(Self { command_tx, gone })
+  }
+
+  /// A manager with no thread and no Discord behind it: its receiver tells what would be shared.
+  #[cfg(test)]
+  pub(crate) fn for_test() -> (Self, Receiver<DiscordRpcCommand>) {
+    let (command_tx, command_rx) = mpsc::channel();
+    let gone = Arc::default();
+    (Self { command_tx, gone }, command_rx)
   }
 
   pub fn set_activity(&self, playback: &DiscordPlayback) {
@@ -48,11 +81,18 @@ impl DiscordRpcManager {
   }
 }
 
-fn run_discord_rpc_loop(app_id: String, command_rx: Receiver<DiscordRpcCommand>) {
+fn run_discord_rpc_loop(
+  app_id: String,
+  command_rx: Receiver<DiscordRpcCommand>,
+  gone: &AtomicBool,
+) {
   let mut client: Option<DiscordIpcClient> = None;
   let mut last_connect_attempt = Instant::now() - Duration::from_secs(30);
 
   for command in command_rx {
+    if gone.load(Ordering::SeqCst) {
+      break;
+    }
     if !ensure_connected(&app_id, &mut client, &mut last_connect_attempt) {
       continue;
     }
