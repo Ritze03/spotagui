@@ -7,7 +7,7 @@ use crate::egui_ui::style::{self, Palette};
 use crate::egui_ui::widgets::prefs;
 use eframe::egui::epaint::Shadow;
 use eframe::egui::{
-  vec2, Align, Color32, Context, Frame, Id, Key, Layout, Margin, Modal, RichText, Stroke,
+  self, vec2, Align, Color32, Context, Frame, Id, Key, Layout, Margin, Modal, RichText, Stroke,
 };
 
 /// The longest playlist name Spotify takes, in characters.
@@ -83,6 +83,9 @@ pub struct NameDialog {
   pub allow_blank: bool,
   /// The most characters the field takes.
   pub max: usize,
+  /// Said in place of the field while the text to edit is not known: nothing can be typed or
+  /// confirmed then.
+  pub wait: Option<String>,
   id: Id,
 }
 
@@ -101,6 +104,7 @@ impl NameDialog {
       text: initial.to_owned(),
       allow_blank: false,
       max: MAX_NAME,
+      wait: None,
       id: Id::unique("name-dialog"),
     }
   }
@@ -140,6 +144,23 @@ impl NameDialog {
             .color(palette.text),
         );
         ui.add_space(14.0);
+        if let Some(wait) = &self.wait {
+          ui.add(
+            egui::Label::new(
+              RichText::new(wait)
+                .font(style::regular(13.0))
+                .color(palette.text_2),
+            )
+            .wrap(),
+          );
+          ui.add_space(16.0);
+          ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            prefs::pill_button(ui, palette, self.confirm, false, prefs::Pill::Primary);
+            events.cancel |=
+              prefs::pill_button(ui, palette, "Cancel", true, prefs::Pill::Quiet).clicked();
+          });
+          return;
+        }
         let field = prefs::field(
           ui,
           palette,

@@ -25,7 +25,7 @@ use eframe::egui::{
   self, pos2, vec2, Align, Color32, CornerRadius, FontId, Id, Layout, Rect, Sense, Stroke, Ui,
   UiBuilder,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// `.tr{height:54px}` and `.th{height:34px}`.
 pub const ROW: f32 = 54.0;
@@ -395,10 +395,14 @@ pub fn queue_rows(view: &CollectionView, rows: &[usize]) -> Vec<Command> {
   rows.iter().filter_map(|&row| queue(view, row)).collect()
 }
 
-/// The heart: saves the track to the liked songs, or takes it out.
-pub fn like(view: &CollectionView, index: usize) -> Option<Command> {
+/// The heart: saves the track to the liked songs, or takes it out when the row shows it as
+/// `liked`. It says which, not "toggle": a row can show an older state than the engine holds.
+pub fn like(view: &CollectionView, index: usize, liked: bool) -> Option<Command> {
   let uri = view.tracks.get(index)?.uri.clone()?;
-  Some(Command::act(Action::ToggleSaveTrack(uri)))
+  Some(Command::Call(Call::SetLiked {
+    uris: vec![uri],
+    liked: !liked,
+  }))
 }
 
 /// The playlist picker's choice.
@@ -451,28 +455,22 @@ pub fn uris_of(view: &CollectionView) -> Vec<String> {
     .collect()
 }
 
-/// What Delete does to the selected `rows`: an own playlist takes them out (see [`removals`], and
-/// one "Removed N tracks" notice), the liked songs unlike them; nothing anywhere else. Empty when
-/// nothing can go.
+/// What Delete does to the selected `rows`: an own playlist takes them out (see [`removals`]), the
+/// liked songs unlike them in one request; nothing anywhere else. Spotify's answer says how many
+/// went (`edit::done_text`), so nothing is claimed here.
 pub fn delete_rows(view: &CollectionView, rows: &[usize]) -> Vec<Command> {
-  let mut commands = Vec::new();
-  let mut count = 0;
-  if view.kind == Kind::Playlist && view.editable {
-    count = removal_items(view, rows).len();
-    commands = removals(view, rows);
-  } else if view.kind == Kind::Liked {
-    commands.extend(
-      track_uris(view, rows)
-        .into_iter()
-        .filter(|uri| uri.starts_with("spotify:track:"))
-        .map(|uri| Command::act(Action::ToggleSaveTrack(uri))),
-    );
-    count = commands.len();
+  if view.kind == Kind::Playlist {
+    return removals(view, rows);
   }
-  if !commands.is_empty() {
-    commands.push(clip::removed_notice(count));
+  if view.kind != Kind::Liked {
+    return Vec::new();
   }
-  commands
+  let mut uris = track_uris(view, rows);
+  uris.retain(|uri| uri.starts_with("spotify:track:"));
+  if uris.is_empty() {
+    return Vec::new();
+  }
+  vec![Command::Call(Call::SetLiked { uris, liked: false })]
 }
 
 /// What a list key does on a collection page with the selected `rows` (indexes into the view):
@@ -509,21 +507,17 @@ pub fn keyed(view: &CollectionView, rows: &[usize], held: &clip::Held, press: &P
       if uris.is_empty() {
         return Keyed::default();
       }
-      let at_row = |row: &usize| {
-        view
-          .positions
-          .as_ref()
-          .and_then(|all| all.get(*row))
-          .copied()
-          .unwrap_or(*row)
-      };
-      let marked: Vec<usize> = rows.iter().map(at_row).collect();
-      let len = view.tracks.len().max(view.total as usize);
+      // After the last selected row; with none at Spotify's own end, which a page that hides
+      // items or still pages in does not know.
+      let position = rows.iter().max().map(|&last| match &view.positions {
+        Some(places) => places.get(last).map_or(last, |place| place + 1),
+        None => last + 1,
+      });
       Keyed {
         commands: vec![Command::Call(Call::AddTracksAt {
           playlist: view.key.clone(),
           uris,
-          position: clip::insert_at(&marked, len),
+          position,
         })],
         copy: None,
       }
@@ -799,48 +793,51 @@ pub fn is_own_drag(view: &CollectionView, tracks: &dnd::Tracks) -> bool {
 /// of neighbouring rows is one call; scattered rows are the planner's single moves, each with
 /// indices valid after the ones before it and the uri of the row it moves as the guard (the
 /// engine refuses a move whose guard no longer matches, so a failed call cannot be followed by
-/// one that lands wrongly).
+/// one that lands wrongly). Every index sent is a place in Spotify's list (`edit::gap_place`): a
+/// block carries the hidden items inside it along.
 pub fn move_calls(view: &CollectionView, rows: &[usize], gap: usize) -> Vec<Call> {
   let len = view.tracks.len();
   if rows.is_empty() || rows.iter().any(|&row| row >= len) || reorder::is_noop(len, rows, gap) {
     return Vec::new();
   }
+  let place = |view: &CollectionView, row: usize| edit::gap_place(view, row);
   // The guard is the row's own entry, a local row's included: the service compares it with the
   // item it holds at that place.
-  let uri_at =
-    |working: &[usize], at: usize| working.get(at).and_then(|&row| view.playlist_uri(row));
-  let mut working: Vec<usize> = (0..len).collect();
-  let contiguous = rows.windows(2).all(|pair| pair[1] == pair[0] + 1);
-  if contiguous {
-    return uri_at(&working, rows[0])
-      .map(|first_uri| Call::MovePlaylistItems {
-        playlist: view.key.clone(),
-        first_uri,
-        from: rows[0],
-        count: rows.len(),
-        insert_before: gap,
-      })
-      .into_iter()
-      .collect();
+  let call = |view: &CollectionView, first: usize, last: usize, gap: usize| {
+    Some(Call::MovePlaylistItems {
+      playlist: view.key.clone(),
+      first_uri: view.playlist_uri(first)?,
+      from: place(view, first),
+      count: place(view, last) + 1 - place(view, first),
+      insert_before: place(view, gap),
+    })
+  };
+  let (first, last) = (rows[0], rows[rows.len() - 1]);
+  if last - first + 1 == rows.len() {
+    return call(view, first, last, gap).into_iter().collect();
   }
+  // Each step is planned on the list as the steps before it leave it.
+  let mut working = view.clone();
   let mut calls = Vec::new();
   for step in reorder::plan(len, rows, gap) {
-    let Some(first_uri) = uri_at(&working, step.from) else {
+    let gap = if step.to > step.from {
+      step.to + 1
+    } else {
+      step.to
+    };
+    let Some(next) = call(&working, step.from, step.from, gap) else {
       return Vec::new();
     };
-    calls.push(Call::MovePlaylistItems {
-      playlist: view.key.clone(),
-      first_uri,
-      from: step.from,
-      count: 1,
-      insert_before: if step.to > step.from {
-        step.to + 1
-      } else {
-        step.to
-      },
-    });
-    let moved = working.remove(step.from);
-    working.insert(step.to, moved);
+    if let Call::MovePlaylistItems {
+      from,
+      count,
+      insert_before,
+      ..
+    } = &next
+    {
+      edit::apply_move(&mut working, *from, *count, *insert_before);
+    }
+    calls.push(next);
   }
   calls
 }
@@ -1000,10 +997,9 @@ pub fn show(
 ) -> Out {
   let mut out = Out::default();
   let view = props.view;
+  // The same key a click stores: a local row's is its entry.
   select::sync(ui.ctx(), props.id, |index, uri| {
-    view
-      .line(index)
-      .is_some_and(|line| line.uri.unwrap_or("") == uri)
+    index < view.len() && key_in(view, index) == uri
   });
   if props.select_all {
     select::with(ui.ctx(), |selection| {
@@ -1116,11 +1112,42 @@ fn drag_line(ui: &Ui, palette: &Palette, props: &Props, top: f32, clip: Rect, ou
 
 /// What a row is keyed by in the selection, next to its index: its URI.
 fn key_of(view: &CollectionView, index: usize) -> String {
+  key_in(view, index).to_owned()
+}
+
+/// Where a row of `old` is in `new`, the same list after a change: the song decides, not the
+/// number. Of several copies of one song the nth stays the nth. `None` when the row is gone, or
+/// when copies came or went so that it cannot be told which one this was: a key pressed next must
+/// not hit another copy.
+pub(super) fn follow<'a>(
+  old: &'a CollectionView,
+  new: &'a CollectionView,
+) -> impl Fn(usize) -> Option<usize> + 'a {
+  let places = |view: &'a CollectionView| {
+    let mut places: HashMap<&'a str, Vec<usize>> = HashMap::new();
+    for row in 0..view.len() {
+      places.entry(key_in(view, row)).or_default().push(row);
+    }
+    places
+  };
+  let (was, is) = (places(old), places(new));
+  move |row| {
+    let was = was.get(key_in(old, row))?;
+    let is = is.get(key_in(old, row))?;
+    match is.len().cmp(&was.len()) {
+      std::cmp::Ordering::Equal => is.get(was.iter().position(|&at| at == row)?).copied(),
+      std::cmp::Ordering::Greater => is.contains(&row).then_some(row),
+      std::cmp::Ordering::Less => None,
+    }
+  }
+}
+
+/// [`key_of`] without a copy.
+fn key_in(view: &CollectionView, index: usize) -> &str {
   view
     .line(index)
     .and_then(|line| line.uri.or(line.local.map(|local| local.uri.as_str())))
     .unwrap_or_default()
-    .to_owned()
 }
 
 /// What a click with `mode` on row `index` does to the table's selection.
@@ -1509,7 +1536,7 @@ fn actions(
           "Save to Liked Songs"
         });
       if button.clicked() {
-        out.commands.extend(like(view, index));
+        out.commands.extend(like(view, index, liked));
         pressed = true;
       }
     });
@@ -2121,13 +2148,97 @@ mod tests {
   }
 
   fn five() -> CollectionView {
-    playlist(&[
+    let mut view = playlist(&[
       ("a", "x", "m", 1),
       ("b", "x", "m", 1),
       ("c", "x", "m", 1),
       ("d", "x", "m", 1),
       ("e", "x", "m", 1),
-    ])
+    ]);
+    view.positions = Some((0..5).collect());
+    view
+  }
+
+  /// A playlist whose places 1 and 4 hold an episode and a song Spotify no longer has: neither
+  /// is a row. Rows a b c d sit at places 0 2 3 5.
+  fn with_hidden() -> CollectionView {
+    let mut view = five();
+    view.tracks.truncate(4);
+    view.positions = Some(vec![0, 2, 3, 5]);
+    view.total = 4;
+    view
+  }
+
+  /// Runs the moves on Spotify's side: six items, the two hidden ones `None`.
+  fn spotify_after(view: &CollectionView, calls: &[Call]) -> Vec<Option<String>> {
+    let uri = |row: usize| view.tracks[row].uri.clone();
+    let mut list = vec![uri(0), None, uri(1), uri(2), None, uri(3)];
+    for call in calls {
+      let (first, from, count, before) = move_of(call);
+      assert_eq!(list[from], Some(first), "the guard matches");
+      edit::move_block(&mut list, from, count, before);
+    }
+    list
+  }
+
+  #[test]
+  fn a_drop_lands_where_the_line_was_drawn_in_a_playlist_with_hidden_items() {
+    let view = with_hidden();
+    for (rows, gap, want) in [
+      (&[0][..], 3, [1, 2, 0, 3]),
+      (&[3][..], 1, [0, 3, 1, 2]),
+      (&[1, 2][..], 0, [1, 2, 0, 3]),
+      (&[0, 1][..], 4, [2, 3, 0, 1]),
+      (&[0, 2][..], 4, [1, 3, 0, 2]),
+      (&[1, 3][..], 0, [1, 3, 0, 2]),
+    ] {
+      let calls = move_calls(&view, rows, gap);
+      let after = spotify_after(&view, &calls);
+      let rows_after: Vec<String> = after.iter().flatten().cloned().collect();
+      let want: Vec<String> = want
+        .iter()
+        .map(|&row: &usize| view.tracks[row].uri.clone().unwrap())
+        .collect();
+      assert_eq!(rows_after, want, "{rows:?} to {gap}");
+      // The window's own copy agrees, its places included.
+      let mut shown = view.clone();
+      for call in &calls {
+        let (_, from, count, before) = move_of(call);
+        edit::apply_move(&mut shown, from, count, before);
+      }
+      assert_eq!(uris_of(&shown), want);
+      for (row, place) in shown.positions.as_ref().unwrap().iter().enumerate() {
+        assert_eq!(after[*place], shown.tracks[row].uri, "{rows:?} to {gap}");
+      }
+    }
+  }
+
+  #[test]
+  fn a_row_is_followed_by_its_song_and_never_to_another_copy() {
+    let view = five();
+    let mut moved = view.clone();
+    edit::move_block(&mut moved.tracks, 0, 1, 4);
+    let to = follow(&view, &moved);
+    assert_eq!(
+      (0..5).map(to).collect::<Vec<_>>(),
+      [3, 0, 1, 2, 4].map(Some)
+    );
+    // Two copies of "a", at 0 and 4.
+    let mut twice = view.clone();
+    twice.tracks[4] = twice.tracks[0].clone();
+    let mut fewer = twice.clone();
+    fewer.tracks.remove(0);
+    fewer.positions = None;
+    assert_eq!(
+      follow(&twice, &fewer)(4),
+      None,
+      "which copy went is unknown"
+    );
+    assert_eq!(follow(&twice, &fewer)(1), Some(0));
+    let mut swapped = twice.clone();
+    edit::move_block(&mut swapped.tracks, 1, 1, 0);
+    assert_eq!(follow(&twice, &swapped)(4), Some(4), "the second stays it");
+    assert_eq!(follow(&twice, &swapped)(0), Some(1));
   }
 
   fn move_of(call: &Call) -> (String, usize, usize, usize) {
@@ -2234,8 +2345,15 @@ mod tests {
     let view = sample();
     let uri = view.tracks[2].uri.clone().unwrap();
     assert_eq!(
-      only(vec![like(&view, 2).unwrap()]),
-      Action::ToggleSaveTrack(uri.clone())
+      [
+        like(&view, 2, false).unwrap(),
+        like(&view, 2, true).unwrap()
+      ],
+      [true, false].map(|liked| Command::Call(Call::SetLiked {
+        uris: vec![uri.clone()],
+        liked,
+      })),
+      "the heart does the opposite of what the row shows"
     );
     assert_eq!(
       only(vec![
@@ -2823,11 +2941,11 @@ mod tests {
   }
 
   #[test]
-  fn delete_takes_the_selected_rows_out_of_an_own_playlist_last_position_first_with_one_notice() {
+  fn delete_takes_the_selected_rows_out_of_an_own_playlist_last_position_first() {
     let view = keyed_view(Kind::Playlist, true);
     let done = keyed(&view, &[1, 4, 2], &clip::Held::default(), &Press::Delete);
     assert_eq!(removal_positions(&done.commands), [4, 2, 1]);
-    assert!(matches!(done.commands.last(), Some(Command::Notice(_))));
+    assert_eq!(done.commands.len(), 3, "no notice before Spotify answered");
     let none = keyed(
       &keyed_view(Kind::Playlist, false),
       &[1],
@@ -2848,14 +2966,14 @@ mod tests {
   fn delete_in_the_liked_songs_unlikes_the_selected_tracks() {
     let view = keyed_view(Kind::Liked, false);
     let done = keyed(&view, &[0, 2], &clip::Held::default(), &Press::Delete);
-    let toggled: Vec<&Command> = done
-      .commands
-      .iter()
-      .filter(|command| {
-        matches!(command, Command::Act(action) if matches!(&**action, Action::ToggleSaveTrack(_)))
-      })
-      .collect();
-    assert_eq!(toggled.len(), 2);
+    let unlike = Command::Call(Call::SetLiked {
+      uris: vec![
+        view.tracks[0].uri.clone().unwrap(),
+        view.tracks[2].uri.clone().unwrap(),
+      ],
+      liked: false,
+    });
+    assert_eq!(done.commands, vec![unlike], "one request, never a toggle");
   }
 
   #[test]
@@ -2885,8 +3003,8 @@ mod tests {
       [Command::Call(Call::AddTracksAt { uris, position, .. })] => (uris.len(), *position),
       other => panic!("{other:?}"),
     };
-    assert_eq!(at(&[1, 3]), (2, 4));
-    assert_eq!(at(&[]), (2, 6));
+    assert_eq!(at(&[1, 3]), (2, Some(4)));
+    assert_eq!(at(&[]), (2, None), "Spotify's own end");
     let no = keyed(&keyed_view(Kind::Playlist, false), &[], &held, &text);
     assert_eq!(no, clip::Keyed::default());
     let nothing = keyed(&view, &[], &held, &Press::Paste("hello".into()));
@@ -3382,7 +3500,7 @@ mod local_row_tests {
       [Command::Call(Call::AddTracksAt { uris, position, .. })] => {
         assert_eq!(uris.len(), 3);
         assert!(uris.contains(&MATCHED.to_owned()));
-        assert_eq!(*position, 2, "right after the selected row");
+        assert_eq!(*position, Some(2), "right after the selected row");
       }
       other => panic!("{other:?}"),
     }
@@ -3402,7 +3520,7 @@ mod local_row_tests {
         ..
       } => assert_eq!(
         (first_uri.as_str(), *from, *count, *insert_before),
-        (MATCHED, 1, 2, 4)
+        (MATCHED, 11, 2, 14)
       ),
       other => panic!("{other:?}"),
     }
@@ -3446,7 +3564,7 @@ mod local_row_tests {
     let view = mixed();
     let done = delete_rows(&view, &[0, 1, 3]);
     match done.as_slice() {
-      [Command::Call(Call::RemoveAt { playlist, items }), Command::Notice(notice)] => {
+      [Command::Call(Call::RemoveAt { playlist, items })] => {
         assert_eq!(playlist, "spotify:playlist:p");
         assert_eq!(
           items,
@@ -3456,7 +3574,6 @@ mod local_row_tests {
             (LOOSE.to_owned(), 13)
           ]
         );
-        assert_eq!(notice.text, "Removed 3 tracks");
       }
       other => panic!("{other:?}"),
     }
@@ -3473,6 +3590,56 @@ mod local_row_tests {
       })
       .collect();
     assert_eq!(positions, vec![12, 10]);
+  }
+
+  #[test]
+  fn a_selected_local_row_stays_selected_and_a_paste_after_a_hidden_item_lands_after_the_row() {
+    let mut view = mixed();
+    let ctx = egui::Context::default();
+    let id = Id::unique("local-select");
+    select::with(&ctx, |selection| {
+      selection.apply(id, Mode::Replace, &[0, 1, 2, 3], 3, |row| {
+        key_of(&view, row)
+      })
+    });
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+      let props = Props {
+        view: &view,
+        shown: &[0, 1, 2, 3],
+        added: &[],
+        sort: Sort::default(),
+        liked: &HashSet::new(),
+        liked_in_page: None,
+        keep: None,
+        playing: None,
+        library: &Default::default(),
+        id,
+        menu_key: false,
+        select_all: false,
+        keys: &[],
+        reorder: false,
+      };
+      show(ui, &Palette::NEUTRAL, &Covers::off(), &props, &mut None);
+    });
+    output.textures_delta.clear();
+    let rows = select::with(&ctx, |selection| selection.ordered(id, &[0, 1, 2, 3]));
+    assert_eq!(rows, [3]);
+    view.positions = Some(vec![0, 1, 4, 5]);
+    let paste = Press::Paste("spotify:track:aaa".into());
+    match keyed(&view, &rows[..0], &clip::Held::default(), &paste)
+      .commands
+      .as_slice()
+    {
+      [Command::Call(Call::AddTracksAt { position, .. })] => assert_eq!(*position, None),
+      other => panic!("{other:?}"),
+    }
+    match keyed(&view, &[2], &clip::Held::default(), &paste)
+      .commands
+      .as_slice()
+    {
+      [Command::Call(Call::AddTracksAt { position, .. })] => assert_eq!(*position, Some(5)),
+      other => panic!("{other:?}"),
+    }
   }
 
   #[test]

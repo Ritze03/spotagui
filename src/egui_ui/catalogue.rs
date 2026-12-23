@@ -275,6 +275,28 @@ pub fn dress(view: &mut LibraryView, mosaics: &Mosaics) {
   walk(&mut view.custom, mosaics);
 }
 
+/// A list the engine reads page by page: the cards it has so far, each once, and while `more` are
+/// to come the ones shown before that are not among them, less what the user took out here. Why: a
+/// refresh starts the list over at its first 50, and a list cut to those makes the grid jump and
+/// the card menu offer "Save" for a saved album.
+fn with_rest(
+  app: &App,
+  loaded: impl Iterator<Item = Card>,
+  before: &[Card],
+  more: bool,
+) -> Vec<Card> {
+  let mut seen = HashSet::new();
+  let mut cards: Vec<Card> = loaded
+    .filter(|card| seen.insert(card.uri.clone()))
+    .collect();
+  if more {
+    let rest = before.iter();
+    let rest = rest.filter(|card| !seen.contains(&card.uri) && !app.library_dropped(&card.uri));
+    cards.extend(rest.cloned());
+  }
+  cards
+}
+
 /// The Library view, and whether the playlists (its main section) came fresh from the engine.
 /// With `hold` the playlist section (`playlists`, `custom`, `unlisted`, `editable`, `owned`) stays
 /// as `before` has it, because the engine's playlist data is in between (`App::playlists_settled`):
@@ -303,34 +325,34 @@ pub fn library_view(app: &App, before: &LibraryView, hold: bool) -> (LibraryView
   if !library.saved_albums.pages.is_empty() {
     let mut pages: Vec<_> = library.saved_albums.pages.iter().collect();
     pages.sort_by_key(|page| page.offset);
-    view.albums = pages
+    let loaded = pages
       .iter()
       .flat_map(|page| page.items.iter())
-      .filter_map(|saved| album_card(&saved.album))
-      .collect();
+      .filter_map(|saved| album_card(&saved.album));
     view.albums_more = pages.last().is_some_and(|page| page.has_next());
+    view.albums = with_rest(app, loaded, &before.albums, view.albums_more);
   }
   if !library.saved_artists.pages.is_empty() {
-    view.artists = library
+    let loaded = library
       .saved_artists
       .pages
       .iter()
       .flat_map(|page| page.items.iter())
-      .filter_map(artist_card)
-      .collect();
+      .filter_map(artist_card);
     view.artists_more = app.current_saved_artists_has_more();
+    view.artists = with_rest(app, loaded, &before.artists, view.artists_more);
   }
   if !library.saved_shows.pages.is_empty() {
     let mut pages: Vec<_> = library.saved_shows.pages.iter().collect();
     pages.sort_by_key(|page| page.offset);
     let saved = app.saved_show_ids_set();
-    view.podcasts = pages
+    let loaded = pages
       .iter()
       .flat_map(|page| page.items.iter())
       .filter(|show| show.id.as_ref().is_some_and(|id| saved.contains(id)))
-      .filter_map(show_card)
-      .collect();
+      .filter_map(show_card);
     view.podcasts_more = pages.last().is_some_and(|page| page.has_next());
+    view.podcasts = with_rest(app, loaded, &before.podcasts, view.podcasts_more);
   }
   if let Some(page) = library.saved_tracks.pages.first() {
     view.liked_total = page.total;
@@ -451,6 +473,48 @@ mod tests {
     );
     assert!(playlist_card(&playlist("a", "A", 12), true).pinned);
     assert_eq!(count_label(3, "playlist", "playlists"), "3 playlists");
+  }
+
+  #[test]
+  fn a_list_that_starts_over_keeps_its_later_cards_until_it_is_whole_less_what_was_taken_out() {
+    use crate::core::pagination::Paged;
+    use crate::core::plugin_api::SavedAlbumInfo;
+    let page = |offset: u32, ids: &[&str], more: bool| Paged {
+      items: ids
+        .iter()
+        .map(|id| SavedAlbumInfo {
+          album: AlbumInfo {
+            id: Some((*id).into()),
+            name: (*id).into(),
+            ..AlbumInfo::default()
+          },
+          added_at: String::new(),
+        })
+        .collect(),
+      offset,
+      limit: 2,
+      total: 4,
+      next: more.then(String::new),
+      previous: None,
+    };
+    let names = |view: &LibraryView| {
+      let names: Vec<_> = view.albums.iter().map(|card| card.name.clone()).collect();
+      names.concat()
+    };
+    let mut app = App::default();
+    app.store_saved_albums_page(page(0, &["a", "b"], true), true);
+    app.store_saved_albums_page(page(2, &["c", "d"], false), false);
+    let whole = library_view(&app, &LibraryView::default(), false).0;
+    assert_eq!((names(&whole), whole.albums_more), ("abcd".into(), false));
+    // "c" is taken out here and a new "n" came in elsewhere: the engine reads page one again.
+    app.note_library_kept("spotify:album:c".into(), false);
+    app.store_saved_albums_page(page(0, &["n", "a"], true), true);
+    let part = library_view(&app, &whole, false).0;
+    assert_eq!((names(&part), part.albums_more), ("nabd".into(), true));
+    // "b" was taken out elsewhere: the whole list says so.
+    app.store_saved_albums_page(page(2, &["d"], false), false);
+    let whole = library_view(&app, &part, false).0;
+    assert_eq!((names(&whole), whole.albums_more), ("nad".into(), false));
   }
 
   #[test]

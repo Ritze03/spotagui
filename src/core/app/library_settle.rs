@@ -18,7 +18,18 @@ struct MoveExpect {
   retries_left: u8,
 }
 
-/// Whether the playlist data is in between (see `App::playlists_settled`).
+/// An edit of a playlist made here that a refresh begun before its answer does not know of.
+#[derive(Clone, Debug)]
+struct OwnEdit {
+  uri: String,
+  /// The new name; `None` for a deleted playlist.
+  name: Option<String>,
+  /// `answered` when the service took it; `None` while it is on its way.
+  seq: Option<u64>,
+}
+
+/// Whether the playlist data is in between (see `App::playlists_settled`), and what the library's
+/// owner knows better than an answer that is older or not whole yet.
 #[derive(Clone, Debug, Default)]
 pub(super) struct LibrarySettle {
   /// The refresh that published page one and has not finished: (generation, library moves
@@ -31,6 +42,12 @@ pub(super) struct LibrarySettle {
   covered: u64,
   last_activity: Option<Instant>,
   expect: Option<MoveExpect>,
+  /// Renames and deletions made here, in order, until a refresh that began after their answer.
+  own_edits: Vec<OwnEdit>,
+  /// The uris of albums, artists and shows taken out of the library in this session.
+  dropped: HashSet<String>,
+  /// Songs known to be liked that the loaded Liked Songs pages lack.
+  new_likes: HashSet<String>,
 }
 
 /// Where `item` stands in the rootlist: the uri after it in its list and the folder holding it
@@ -181,6 +198,136 @@ impl App {
     false
   }
 
+  /// A playlist gets a new name here: refreshes keep it until one began after the answer.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn note_playlist_renamed(&mut self, uri: &str, name: &str) {
+    self.library_settle.own_edits.push(OwnEdit {
+      uri: uri.to_owned(),
+      name: Some(name.to_owned()),
+      seq: None,
+    });
+  }
+
+  /// The oldest rename of `uri` still on its way was answered. The caller fetches the playlists
+  /// again; until then the data is in between.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn note_rename_answered(&mut self, uri: &str, accepted: bool) {
+    let edits = &self.library_settle.own_edits;
+    let Some(at) = edits.iter().position(|e| e.uri == uri && e.seq.is_none()) else {
+      return;
+    };
+    if accepted {
+      let seq = self.own_edit_answered();
+      self.library_settle.own_edits[at].seq = Some(seq);
+    } else {
+      self.library_settle.own_edits.remove(at);
+    }
+  }
+
+  /// The service deleted a playlist (or the user left it): an older answer must not bring it back.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn note_playlist_deleted(&mut self, uri: &str) {
+    let seq = self.own_edit_answered();
+    self.library_settle.own_edits.push(OwnEdit {
+      uri: uri.to_owned(),
+      name: None,
+      seq: Some(seq),
+    });
+  }
+
+  /// Counts an accepted edit like an answered move: the refresh dispatched next covers it.
+  fn own_edit_answered(&mut self) -> u64 {
+    let state = &mut self.library_settle;
+    state.asked += 1;
+    state.answered += 1;
+    state.last_activity = Some(Instant::now());
+    state.answered
+  }
+
+  /// Lays the own edits over `playlists`, fetched by a refresh that began when `seen` answers
+  /// were in; an edit that refresh began after is in what it fetched, so it is over.
+  pub fn keep_own_edits(&mut self, playlists: &mut Vec<PlaylistInfo>, seen: u64) {
+    let edits = &mut self.library_settle.own_edits;
+    edits.retain(|edit| edit.seq.is_none_or(|seq| seq > seen));
+    for edit in edits.iter() {
+      match &edit.name {
+        Some(name) => {
+          for held in playlists.iter_mut().filter(|held| held.uri == edit.uri) {
+            held.name.clone_from(name);
+          }
+        }
+        None => playlists.retain(|held| held.uri != edit.uri),
+      }
+    }
+  }
+
+  /// `library_moves_answered` from before the refresh that is open now began.
+  pub fn open_refresh_seen(&self) -> u64 {
+    self.library_settle.open.map_or(0, |(_, seen)| seen)
+  }
+
+  /// An album, artist or show left the library (`kept` false) or came into it.
+  pub fn note_library_kept(&mut self, uri: String, kept: bool) {
+    if kept {
+      self.library_settle.dropped.remove(&uri);
+    } else {
+      self.library_settle.dropped.insert(uri);
+    }
+  }
+
+  /// Whether the user took it out of the library in this session.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn library_dropped(&self, uri: &str) -> bool {
+    self.library_settle.dropped.contains(uri)
+  }
+
+  /// A song turned out to be liked that was not known to be: loaded Liked Songs pages lack it.
+  pub fn note_new_like(&mut self, id: &str) {
+    if !self.library.saved_tracks.pages.is_empty() {
+      self.library_settle.new_likes.insert(id.to_owned());
+    }
+  }
+
+  /// The loaded Liked Songs are whole but lack a song known to be liked.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn liked_songs_behind(&self) -> bool {
+    !self.library_settle.new_likes.is_empty() && self.library.saved_tracks.is_complete()
+  }
+
+  /// The known likes the Liked Songs pages still lack, which are then no longer waited for.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn forget_new_likes(&mut self) {
+    self.library_settle.new_likes.clear();
+  }
+
+  /// Puts the newest liked songs on top of the loaded pages, without reading the rest again.
+  /// `fresh` is the start of the list as the service has it now, up to a song the pages hold.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn merge_new_likes(&mut self, fresh: Vec<TrackInfo>, total: u32) {
+    // A local file among the liked songs has no id.
+    let key = |track: &TrackInfo| match &track.id {
+      Some(id) => id.clone(),
+      None => format!("{}|{}|{}", track.name, track.album, track.duration_ms),
+    };
+    let on_top: HashSet<String> = fresh.iter().map(key).collect();
+    let ids = fresh.iter().filter_map(|track| track.id.clone());
+    self.liked_song_ids_set_mut().extend(ids);
+    let liked = &self.liked_song_ids_set;
+    for page in &mut self.library.saved_tracks.pages {
+      page.total = total;
+      page.items.retain(|track| {
+        !on_top.contains(&key(track)) && track.id.as_ref().is_none_or(|id| liked.contains(id))
+      });
+    }
+    if let Some(first) = self.library.saved_tracks.pages.first_mut() {
+      first.items.splice(0..0, fresh);
+    }
+    let new_likes = &mut self.library_settle.new_likes;
+    new_likes.retain(|id| !on_top.contains(id));
+    self.display_revisions.bump(DisplayDomain::LikedSongs);
+    self.refresh_saved_tracks_table();
+  }
+
   /// With nothing in between any more, the time stamp has nothing left to limit.
   fn tidy_library_settle(&mut self) {
     let state = &mut self.library_settle;
@@ -210,6 +357,94 @@ mod tests {
   fn moved(app: &mut App, item: &str, before: Option<&str>) {
     app.note_library_move_asked();
     app.note_library_move_answered(Some((item.into(), before.map(Into::into), None)));
+  }
+
+  fn names(playlists: &[PlaylistInfo]) -> Vec<&str> {
+    playlists.iter().map(|p| p.name.as_str()).collect()
+  }
+
+  #[test]
+  fn an_answer_older_than_an_own_rename_or_deletion_does_not_undo_it() {
+    use crate::core::test_helpers::playlist_info;
+    let fetched = || {
+      vec![
+        playlist_info("a", "Old", "me", false),
+        playlist_info("b", "Gone", "me", false),
+      ]
+    };
+    let (a, b) = ("spotify:playlist:a", "spotify:playlist:b");
+    let mut app = App::default();
+    let before = app.library_moves_answered();
+    app.note_playlist_renamed(a, "New");
+    app.note_playlist_deleted(b);
+    let mut list = fetched();
+    app.keep_own_edits(&mut list, before);
+    assert_eq!(names(&list), ["New"], "a rename on its way counts too");
+    app.note_rename_answered(a, true);
+    assert!(!app.playlists_settled(), "the next refresh covers it");
+    let mut list = fetched();
+    app.keep_own_edits(&mut list, before);
+    assert_eq!(
+      names(&list),
+      ["New"],
+      "this refresh began before the answer"
+    );
+    // A refresh that began after both: the service's word counts, whatever it is.
+    let mut list = fetched();
+    app.keep_own_edits(&mut list, app.library_moves_answered());
+    assert_eq!(names(&list), ["Old", "Gone"]);
+  }
+
+  #[test]
+  fn a_refused_rename_is_not_kept_but_a_newer_one_that_waits_is() {
+    use crate::core::test_helpers::playlist_info;
+    let a = "spotify:playlist:a";
+    let mut app = App::default();
+    app.note_playlist_renamed(a, "One");
+    app.note_playlist_renamed(a, "Two");
+    app.note_rename_answered(a, false);
+    let mut list = vec![playlist_info("a", "Old", "me", false)];
+    app.keep_own_edits(&mut list, 0);
+    assert_eq!(names(&list), ["Two"]);
+    app.note_rename_answered(a, false);
+    let mut list = vec![playlist_info("a", "Old", "me", false)];
+    app.keep_own_edits(&mut list, 0);
+    assert_eq!(names(&list), ["Old"]);
+  }
+
+  #[test]
+  fn new_likes_go_on_top_once_and_songs_taken_out_leave() {
+    use crate::core::app::test_support::{full_track, saved_tracks_page};
+    let id = |n: usize| format!("000000000000000000000{n}");
+    let page = |offset, ids: &[&str], more| {
+      crate::infra::network::mapping::map_page(&saved_tracks_page(offset, 4, ids, more), |st| {
+        TrackInfo::from(&st.track)
+      })
+    };
+    let mut app = App::default();
+    app.note_new_like(&id(9));
+    assert!(!app.liked_songs_behind(), "nothing is loaded");
+    let (one, two, three, four) = (id(1), id(2), id(3), id(4));
+    app
+      .library
+      .saved_tracks
+      .add_pages(page(0, &[&one, &two], true));
+    app.note_new_like(&id(9));
+    assert!(!app.liked_songs_behind(), "the list is still paging in");
+    app
+      .library
+      .saved_tracks
+      .add_pages(page(2, &[&three, &four], false));
+    assert!(app.liked_songs_behind());
+    // Song 2 was taken out, song 4 was liked again.
+    *app.liked_song_ids_set_mut() = [&one, &three, &four].map(Clone::clone).into();
+    let fresh = [&id(9), &four, &one].map(|id| TrackInfo::from(&full_track(id, id)));
+    app.merge_new_likes(fresh.into(), 4);
+    let (tracks, _, more) = app.saved_tracks_prefix();
+    let shown: Vec<_> = tracks.into_iter().filter_map(|track| track.id).collect();
+    assert_eq!(shown, [id(9), four, one, three]);
+    assert!(!more && !app.liked_songs_behind());
+    assert!(app.liked_song_ids_set().contains(&id(9)));
   }
 
   #[test]

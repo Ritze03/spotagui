@@ -14,6 +14,8 @@ mod egui;
 mod gui;
 #[cfg(any(feature = "tui", feature = "gui"))]
 mod instance;
+#[cfg(feature = "spotagui")]
+mod library_sync;
 mod logging;
 mod pump;
 #[cfg(any(feature = "tui", feature = "gui"))]

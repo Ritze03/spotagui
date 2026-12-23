@@ -1176,7 +1176,9 @@ async fn liked_lookup_worker_task(app: Arc<Mutex<App>>) {
         for (i, id) in batch.into_iter().enumerate() {
           match is_saved_vec.get(i) {
             Some(true) => {
-              guard.liked_song_ids_set_mut().insert(id);
+              if guard.liked_song_ids_set_mut().insert(id.clone()) {
+                guard.note_new_like(&id);
+              }
             }
             Some(false) => {
               guard.liked_song_ids_set_mut().remove(&id);
@@ -1458,7 +1460,9 @@ async fn finish_playlists_fetch(
     if app.playlist_refresh_generation != generation {
       return;
     }
-    let (previous_playlists, previous_nodes, previous_items) = previous_complete;
+    let (mut previous_playlists, previous_nodes, previous_items) = previous_complete;
+    let seen = app.open_refresh_seen();
+    app.keep_own_edits(&mut previous_playlists, seen);
     if !previous_playlists.is_empty() {
       *app.all_playlists_mut() = previous_playlists;
       *app.playlist_folder_nodes_mut() = previous_nodes;
@@ -1542,7 +1546,7 @@ const LIBRARY_MOVE_RECHECK: Duration = Duration::from_secs(1);
 #[allow(clippy::too_many_arguments)]
 fn publish_playlists_refresh(
   app: &mut App,
-  all_playlists: Vec<PlaylistInfo>,
+  mut all_playlists: Vec<PlaylistInfo>,
   folder_nodes: Option<Vec<PlaylistFolderNode>>,
   rootlist_complete: bool,
   rootlist_account: Option<&str>,
@@ -1550,15 +1554,17 @@ fn publish_playlists_refresh(
   original_selection: (Option<String>, usize, Option<usize>),
   page_one_selection: (Option<String>, usize, Option<usize>),
 ) {
+  if app.playlist_refresh_generation != generation {
+    return;
+  }
+  let seen = app.open_refresh_seen();
+  app.keep_own_edits(&mut all_playlists, seen);
   let folder_items = if let Some(ref nodes) = folder_nodes {
     structurize_playlist_folders(nodes, &all_playlists)
   } else {
     build_flat_playlist_items(&all_playlists)
   };
 
-  if app.playlist_refresh_generation != generation {
-    return;
-  }
   // Restore the original selection only if the user has not navigated since
   // page 1 was published. Otherwise their newer choice wins.
   let current_selection = (
@@ -1651,13 +1657,13 @@ impl LibraryNetwork for Network {
     };
 
     // Convert to source-agnostic domain types at the network boundary.
-    let first_items: Vec<PlaylistInfo> = first_page
+    let mut first_items: Vec<PlaylistInfo> = first_page
       .items
       .iter()
       .map(PlaylistInfo::from_simplified)
       .collect();
     let has_more = first_page.next.is_some() && !first_page.items.is_empty();
-    let mapped_first = map_page(&first_page, PlaylistInfo::from_simplified);
+    let mut mapped_first = map_page(&first_page, PlaylistInfo::from_simplified);
 
     let (generation, page_one_selection, previous_complete) = {
       let mut app = self.app.lock().await;
@@ -1676,13 +1682,13 @@ impl LibraryNetwork for Network {
         (Vec::new(), None, Vec::new())
       };
       app.playlist_refresh_generation = app.playlist_refresh_generation.wrapping_add(1);
+      app.keep_own_edits(&mut first_items, moves_answered);
+      app.keep_own_edits(&mut mapped_first.items, moves_answered);
       *app.playlists_mut() = Some(mapped_first);
-      let selected_is_in_first_page = original_selection.0.as_ref().is_some_and(|selected| {
-        first_items
-          .iter()
-          .any(|playlist| playlist.id.as_deref() == Some(selected.as_str()))
-      });
-      if !had_previous_complete || original_selection.0.is_none() || selected_is_in_first_page {
+      // Page one only fills an empty list. Over a whole one it would take every playlist past the
+      // first 50 away until the refresh ends (names, covers and rights of the playing and the open
+      // playlist included), and the library is refreshed whenever a frontend opens it.
+      if !had_previous_complete {
         *app.all_playlists_mut() = first_items.clone();
         app
           .plugin_data_generations
@@ -1934,6 +1940,7 @@ impl LibraryNetwork for Network {
       Ok(_) => {
         let mut app = self.app.lock().await;
         app.saved_album_ids_set_mut().remove(album_id.id());
+        app.note_library_kept(album_id.uri(), false);
         app.dispatch(IoEvent::GetCurrentUserSavedAlbums(None));
       }
       Err(e) => self.handle_error(anyhow!(e)).await,
@@ -1948,6 +1955,7 @@ impl LibraryNetwork for Network {
         app
           .saved_album_ids_set_mut()
           .insert(album_id.id().to_string());
+        app.note_library_kept(album_id.uri(), true);
         app.dispatch(IoEvent::GetCurrentUserSavedAlbums(None));
       }
       Err(e) => self.handle_error(anyhow!(e)).await,
@@ -1984,6 +1992,7 @@ impl LibraryNetwork for Network {
       Ok(_) => {
         let mut app = self.app.lock().await;
         app.saved_show_ids_set_mut().remove(show_id.id());
+        app.note_library_kept(show_id.uri(), false);
       }
       Err(e) => self.handle_error(anyhow!(e)).await,
     }
@@ -1997,6 +2006,7 @@ impl LibraryNetwork for Network {
         app
           .saved_show_ids_set_mut()
           .insert(show_id.id().to_string());
+        app.note_library_kept(show_id.uri(), true);
         // The saved-shows list gets the new show at its top.
         app.dispatch(IoEvent::GetCurrentUserSavedShows(None));
       }
@@ -2037,9 +2047,7 @@ impl LibraryNetwork for Network {
     _is_public: Option<bool>,
   ) {
     match self.library_save_uris(&[playlist_id.uri()]).await {
-      Ok(_) => {
-        // Optimistic update handled in handler or next refresh
-      }
+      Ok(_) => self.app.lock().await.dispatch(IoEvent::GetPlaylists),
       Err(e) => self.handle_error(anyhow!(e)).await,
     }
   }
@@ -2332,6 +2340,9 @@ impl LibraryNetwork for Network {
     } else {
       let mut app = self.app.lock().await;
       app.liked_song_ids_set_mut().insert(id_str.to_string());
+      if matches!(track_id, PlayableId::Track(_)) {
+        app.note_new_like(id_str);
+      }
       app.liked_state_epoch = app.liked_state_epoch.wrapping_add(1);
     }
   }
@@ -3045,6 +3056,80 @@ mod tests {
       .await;
     server.await.unwrap();
     app
+  }
+
+  #[tokio::test]
+  async fn following_a_playlist_fetches_the_playlists_again() {
+    use crate::infra::network::metadata::tests::fake_spotify_login;
+    let (base_url, server) = serve_saved_tracks_page(saved_tracks_page(0, 20, false)).await;
+    let (spotify, _fake) = fake_spotify_login(base_url);
+    let (tx, events) = std::sync::mpsc::channel();
+    let app = App::new(tx, crate::core::user_config::UserConfig::new(), None);
+    let app = Arc::new(Mutex::new(app));
+    let id = "0000000000000000000001".to_owned();
+    Network::new(Some(spotify), &app)
+      .handle_network_event(IoEvent::UserFollowPlaylist("unknown".into(), id, None))
+      .await;
+    server.await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(IoEvent::GetPlaylists)));
+  }
+
+  /// A refresh starts with 50 of 60 playlists; the rest never comes. What was whole stays whole,
+  /// and an own rename that is newer than the answer stays too.
+  #[tokio::test]
+  async fn page_one_of_a_playlist_refresh_only_fills_an_empty_list() {
+    use crate::core::test_helpers::playlist_info;
+    use crate::infra::network::metadata::tests::{fake_spotify_login, read_http_request};
+    use tokio::io::AsyncWriteExt;
+    let item = |n: usize| {
+      json!({
+        "collaborative": false, "external_urls": {}, "href": "", "id": format!("{n:022}"),
+        "images": [], "name": format!("List {n}"), "public": false, "snapshot_id": "",
+        "owner": { "display_name": "me", "external_urls": {}, "href": "", "id": "me" },
+        "tracks": { "href": "", "total": 1 },
+        "items": { "href": "", "total": 1 },
+      })
+    };
+    let body = json!({
+      "href": "", "limit": 50, "offset": 0, "total": 60, "previous": null, "next": "more",
+      "items": (0..50).map(item).collect::<Vec<_>>(),
+    })
+    .to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1/", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+      loop {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = read_http_request(&mut stream).await;
+        if request.contains("offset=0") {
+          let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+          );
+          stream.write_all((head + &body).as_bytes()).await.unwrap();
+        } else {
+          std::future::pending::<()>().await;
+        }
+      }
+    });
+    let (spotify, _fake) = fake_spotify_login(base_url);
+    for held in [0, 60] {
+      let mut app = App::default();
+      *app.all_playlists_mut() = (0..held)
+        .map(|n| playlist_info(&format!("{n:022}"), &format!("List {n}"), "me", false))
+        .collect();
+      app.note_playlist_renamed(&format!("spotify:playlist:{:022}", 3), "Mine");
+      let app = Arc::new(Mutex::new(app));
+      let mut network = Network::new(Some(spotify.clone()), &app);
+      network.get_current_user_playlists().await;
+      let app = app.lock().await;
+      assert!(!app.playlists_settled());
+      assert_eq!(app.all_playlists().len(), held.max(50));
+      assert_eq!(app.playlists().as_ref().unwrap().items[3].name, "Mine");
+      if held == 0 {
+        assert_eq!(app.all_playlists()[3].name, "Mine");
+      }
+    }
   }
 
   #[tokio::test]

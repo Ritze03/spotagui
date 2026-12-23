@@ -25,7 +25,7 @@ The sticky-header table under the hero of a [collection page](collection.md): 54
 | Double click a row | `Out.play`; the page then calls `table::play` |
 | Enter (no text field focused) | plays the selected row |
 | Middle click, or the queue button | `table::queue`: `Action::QueueTrack(track)` for a track, `Action::AddToQueue(uri)` for an episode |
-| Heart (own button, 28 px) | `Action::ToggleSaveTrack(uri)`; always visible when liked, fading in on hover otherwise; only Spotify tracks (`spotify:track:`) |
+| Heart (own button, 28 px) | `Call::SetLiked` with the opposite of what the row shows (*why:* a toggle did the opposite when the row was out of date); always visible when liked, fading in on hover otherwise; only Spotify tracks (`spotify:track:`) |
 | Folder button | opens the playlist picker (collection page, `Popup::Add`) -> `Action::AddTrackToPlaylist` |
 | Minus button | `Action::RemoveTrackFromPlaylist { playlist, track, position }`, only when `view.editable` and the row has a position |
 | Secondary click, Menu key, Shift+F10 | the [context menu](context-menu.md) |

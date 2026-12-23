@@ -34,7 +34,7 @@ pub enum Lookup {
   Covers { covers: Vec<String>, complete: bool },
   /// This playlist cannot be read; go on with the others.
   Skip,
-  /// The request failed in a way that may repeat: end the run.
+  /// The request failed in a way that may repeat: pause the run.
   Stop,
 }
 
@@ -669,11 +669,13 @@ impl Publisher {
       self.pages.store(&PageKey::History, &**view);
     }
     let (library, home, fresh) = self.catalogue(app, &changes);
-    let liked = changes
-      .marks
-      .then(|| collections::liked_ids(app))
-      .filter(|ids| *ids != *self.shared.snapshot().liked)
-      .map(Arc::new);
+    // `liked_songs` too: the answer to a like moves it even when it changed no mark, and takes
+    // back what the window showed.
+    let liked = ((changes.marks || changes.liked_songs)
+      && !self.shared.editing(super::link::LIKED_LIST))
+    .then(|| collections::liked_ids(app))
+    .filter(|ids| *ids != *self.shared.snapshot().liked)
+    .map(Arc::new);
     // The liked marks bump the search revision too; hits that came out the same publish nothing.
     let search = changes
       .search
@@ -877,6 +879,14 @@ impl Publisher {
         }
         continue;
       };
+      // The window shows an edit that is not answered yet: the engine's rows are older. The answer
+      // makes the engine publish the list again (`runtime/playlist_edits.rs`).
+      if self.shared.editing(&view.key) {
+        continue;
+      }
+      if let Some(text) = self.shared.description(&view.key) {
+        view.description = text;
+      }
       if kind == Kind::Playlist {
         collections::resolve_locals(&mut view, app, &self.matcher);
         self.mosaics_moved |= collections::dress_playlist(&mut view, &mut self.mosaics);
@@ -2817,17 +2827,17 @@ mod tests {
   }
 
   #[test]
-  fn a_failed_lookup_ends_the_run() {
+  fn a_failed_lookup_pauses_the_run() {
     let dir = tempfile::tempdir().unwrap();
     let (mut publisher, _) = publisher(dir.path());
     let app = app_with_playlists(&[None, None]);
     let t0 = Instant::now();
     let uri = publisher.backfill_next(&app, t0).unwrap();
     publisher.backfill_done(&uri, Lookup::Stop, t0);
-    assert_eq!(
-      publisher.backfill_next(&app, t0 + std::time::Duration::from_secs(600)),
-      None
-    );
+    let soon = t0 + crate::egui_ui::cache::BACKFILL_EVERY * 60;
+    assert_eq!(publisher.backfill_next(&app, soon), None);
+    let later = t0 + std::time::Duration::from_secs(600);
+    assert_eq!(publisher.backfill_next(&app, later), Some(uri));
   }
 
   #[test]

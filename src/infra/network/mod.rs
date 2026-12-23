@@ -106,15 +106,15 @@ pub enum IoEvent {
   RemoveTrackFromPlaylistAtPosition(String, String, usize),
   /// Playlist id/URI, track URIs, index of the row to insert before (the
   /// Web API's `position`): the tracks land there instead of at the end.
-  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  #[allow(dead_code)]
   AddTracksToPlaylistAt(String, Vec<String>, usize),
   /// Playlist id/URI, URI of the first moved item, index of that item, item
   /// count, index of the row to insert before (an index into the list as it
   /// is now).
-  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  #[allow(dead_code)]
   MovePlaylistItems(String, String, usize, usize, usize),
   /// Playlist id/URI, new name, new description (`None` keeps it).
-  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  #[allow(dead_code)]
   RenamePlaylist(String, String, Option<String>),
   GetUser,
   /// Move one entry of the user's library list: its uri (a playlist, or `spotify:folder:<id>` for

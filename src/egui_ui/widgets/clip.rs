@@ -166,32 +166,6 @@ pub fn parse(text: &str) -> Vec<String> {
     .collect()
 }
 
-/// Where the pasted tracks go in a playlist of `len` rows when the `selected` rows (indexes into
-/// the playlist, any order) are marked: right after the last marked one, else at the end.
-pub fn insert_at(selected: &[usize], len: usize) -> usize {
-  selected
-    .iter()
-    .copied()
-    .max()
-    .map_or(len, |last| (last + 1).min(len))
-}
-
-/// The message a removal of `count` tracks shows.
-pub fn removed_text(count: usize) -> String {
-  if count == 1 {
-    "Removed 1 track".to_owned()
-  } else {
-    format!("Removed {count} tracks")
-  }
-}
-
-/// A notice for the toast that says `count` tracks were removed.
-pub fn removed_notice(count: usize) -> Command {
-  Command::Notice(Box::new(crate::egui_ui::toast::Notice::plain(
-    removed_text(count),
-  )))
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -255,20 +229,6 @@ mod tests {
     );
     assert!(pasted(&held, "nothing useful").is_empty());
     assert_eq!(pasted(&Held::default(), "spotify:track:q"), uris(&["q"]));
-  }
-
-  #[test]
-  fn pasted_tracks_go_after_the_last_marked_row_or_at_the_end() {
-    assert_eq!(insert_at(&[], 10), 10);
-    assert_eq!(insert_at(&[2, 5, 3], 10), 6);
-    assert_eq!(insert_at(&[9], 10), 10);
-    assert_eq!(insert_at(&[40], 10), 10, "never past the end");
-  }
-
-  #[test]
-  fn the_removal_toast_counts_the_tracks() {
-    assert_eq!(removed_text(1), "Removed 1 track");
-    assert_eq!(removed_text(4), "Removed 4 tracks");
   }
 
   fn run(ctx: &Context, events: Vec<Event>, hot: bool) -> Vec<Press> {

@@ -339,7 +339,8 @@ impl App {
   /// [`Self::add_track_to_playlist`] always appends. `playlist` is a bare id or
   /// a `spotify:playlist:` URI. A local YouTube playlist has no positions and
   /// is left alone. The open table reloads when it is this playlist.
-  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  // The window sends its edits through its own worker (`runtime/playlist_edits.rs`).
+  #[allow(dead_code)]
   pub fn add_tracks_to_playlist_at(
     &mut self,
     playlist: String,
@@ -357,7 +358,8 @@ impl App {
   /// it is now: 0 is the top, the length the end). Positional by nature, so
   /// `first_uri` must be the track at `from`, or the move is refused as the
   /// list having changed. The open table reloads when it is this playlist.
-  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  // The window sends its edits through its own worker (`runtime/playlist_edits.rs`).
+  #[allow(dead_code)]
   pub fn move_playlist_items(
     &mut self,
     playlist: String,
@@ -411,7 +413,8 @@ impl App {
   /// Change a Spotify playlist's name and, when given, its description (an
   /// empty string clears it). The sidebar list is fetched again afterwards and
   /// the open table reloads when it is this playlist.
-  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  // The window sends its edits through its own worker (`runtime/playlist_edits.rs`).
+  #[allow(dead_code)]
   pub fn rename_playlist(&mut self, playlist: String, name: String, description: Option<String>) {
     if name.trim().is_empty() || playlist.starts_with(YOUTUBE_PLAYLIST_PREFIX) {
       return;

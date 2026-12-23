@@ -9,6 +9,7 @@ use super::viz::VizSlot;
 use crate::core::action::Action;
 use crate::core::plugin_api::TrackInfo;
 use eframe::egui;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -83,12 +84,13 @@ pub enum Command {
   },
 }
 
-/// The `App` methods the window calls directly: the playlist edits.
+/// What the window asks for that no `Action` says: the edits of playlists and of the liked songs,
+/// which leave one at a time and in order (`runtime/playlist_edits.rs`), and some `App` methods.
 /// They are not `Action`s because a new `Action` variant forces an arm in the terminal's keymap.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {
-  /// `App::move_playlist_items`: one contiguous block (`count` items from `from`, whose first is
-  /// `first_uri`) to the gap `insert_before`, as the playlist is now.
+  /// One contiguous block (`count` items from `from`, whose first is `first_uri`) goes to the gap
+  /// `insert_before`: places in Spotify's list as it is now, not rows (`edit::gap_place`).
   MovePlaylistItems {
     playlist: String,
     first_uri: String,
@@ -96,23 +98,27 @@ pub enum Call {
     count: usize,
     insert_before: usize,
   },
-  /// `App::add_tracks_to_playlist_at`: the tracks go in before row `position`.
+  /// The tracks go in before the item at place `position` of Spotify's list, or at its end.
   AddTracksAt {
     playlist: String,
     uris: Vec<String>,
-    position: usize,
+    position: Option<usize>,
   },
-  /// `App::rename_playlist`, the description left as it is.
+  /// A new name; the description is not touched.
   RenamePlaylist { playlist: String, name: String },
-  /// `App::rename_playlist` with a new description (empty clears it); the name stays.
+  /// A new description (empty clears it); the name is not touched.
   DescribePlaylist {
     playlist: String,
-    name: String,
     description: String,
   },
-  /// A playlist was deleted or left: the window's own records of it (play time, mosaic, saved
-  /// page, membership) go. Run by the runtime, which owns them.
-  ForgetPlaylist { uri: String },
+  /// Asks for the description Spotify holds: the answer is [`Answer::Description`].
+  ReadDescription { playlist: String },
+  /// Deletes an own playlist or leaves another one (one call on Spotify). The window forgets it
+  /// only when Spotify has done it: [`Answer::Deleted`].
+  DeletePlaylist { playlist: String, name: String },
+  /// Likes these tracks, or takes them out of the liked songs. Says which, unlike the engine's
+  /// `Action::ToggleSaveTrack`: a second press never does the opposite.
+  SetLiked { uris: Vec<String>, liked: bool },
   /// `App::play_spotify_queue_entry`: start the upcoming Spotify queue entry now. `index` is its
   /// place in Spotify's list (the native queue's rows are not counted).
   PlayQueueEntry { uri: String, index: usize },
@@ -145,7 +151,7 @@ pub enum Call {
     into: Option<String>,
   },
   /// Takes these tracks out of a playlist, every occurrence of each (the removal by uri, which
-  /// needs no position). Run by the runtime's own request, not by an `App` method.
+  /// needs no position).
   RemoveFromPlaylist {
     playlist: String,
     name: String,
@@ -154,7 +160,6 @@ pub enum Call {
   /// Takes these rows out of a playlist, one `(uri, position)` per row, in a single request: the
   /// removal by position that also works for a local row (the engine's own action cannot read a
   /// `spotify:local:` uri). One request, so the positions all refer to the list as it is now.
-  /// Run by the runtime's own request, like [`Call::RemoveFromPlaylist`].
   RemoveAt {
     playlist: String,
     items: Vec<(String, usize)>,
@@ -168,9 +173,40 @@ pub enum Call {
   /// `App::sorted_set_controlled`: "spotagui controls playback" was switched; a list that plays
   /// goes on in the new mode.
   SortedControl(bool),
-  /// Reads the open playlist again from its first page (`App::reload_playlist_tracks`): what the
-  /// window shows before an answer is undone when the answer is a refusal.
-  ReloadPlaylist { playlist: String },
+}
+
+/// The list [`Call::SetLiked`] edits, as [`Call::edits`] names it.
+pub const LIKED_LIST: &str = "liked";
+
+impl Call {
+  /// The list this call edits (a playlist's uri, or [`LIKED_LIST`]): such a call goes to the one
+  /// ordered worker (`runtime/playlist_edits.rs`), and the engine's older content of that list is
+  /// not shown over the edit while it is under way ([`Shared::editing`]).
+  pub fn edits(&self) -> Option<&str> {
+    match self {
+      Call::MovePlaylistItems { playlist, .. }
+      | Call::AddTracksAt { playlist, .. }
+      | Call::RenamePlaylist { playlist, .. }
+      | Call::DescribePlaylist { playlist, .. }
+      | Call::DeletePlaylist { playlist, .. }
+      | Call::RemoveFromPlaylist { playlist, .. }
+      | Call::RemoveAt { playlist, .. } => Some(playlist),
+      Call::SetLiked { .. } => Some(LIKED_LIST),
+      _ => None,
+    }
+  }
+}
+
+/// What the engine's side hands back to the window's own state, beside the snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Answer {
+  /// The description of a playlist as Spotify holds it, or why it could not be read.
+  Description {
+    playlist: String,
+    text: Result<String, String>,
+  },
+  /// Spotify deleted (or left) the playlist: it leaves the window's history.
+  Deleted { playlist: String },
 }
 
 /// The pages whose data the engine refreshes when the window opens them.
@@ -209,57 +245,9 @@ pub enum Inbound {
   Quit,
 }
 
-/// The playlist id as the log shows it: the last eight characters.
-fn short(playlist: &str) -> &str {
-  let id = playlist.rsplit(':').next().unwrap_or(playlist);
-  &id[id.len().saturating_sub(8)..]
-}
-
-/// Runs a [`Call`] on the engine thread. Each playlist call logs one debug line, so a wrong
-/// landing position can be diagnosed from the log (the wire format is not verified).
+/// Runs a [`Call`] on the engine thread; the edits and what the runtime owns are not for here.
 pub fn run_call(app: &mut crate::core::app::App, call: Call) {
   match call {
-    Call::MovePlaylistItems {
-      playlist,
-      first_uri,
-      from,
-      count,
-      insert_before,
-    } => {
-      log::debug!(
-        "[playlist] move {}: from={from} count={count} insert_before={insert_before}",
-        short(&playlist)
-      );
-      app.mixed_playlist_edited(&playlist);
-      app.move_playlist_items(playlist, first_uri, from, count, insert_before);
-    }
-    Call::AddTracksAt {
-      playlist,
-      uris,
-      position,
-    } => {
-      app.mixed_playlist_edited(&playlist);
-      for (at, chunk) in add_requests(&uris, position) {
-        log::debug!(
-          "[playlist] add {}: count={} insert_before={at}",
-          short(&playlist),
-          chunk.len()
-        );
-        app.add_tracks_to_playlist_at(playlist.clone(), chunk.to_vec(), at);
-      }
-    }
-    Call::RenamePlaylist { playlist, name } => {
-      log::debug!("[playlist] rename {}", short(&playlist));
-      app.rename_playlist(playlist, name, None);
-    }
-    Call::DescribePlaylist {
-      playlist,
-      name,
-      description,
-    } => {
-      log::debug!("[playlist] describe {}", short(&playlist));
-      app.rename_playlist(playlist, name, Some(description));
-    }
     Call::PlayQueueEntry { uri, index } => {
       app.play_spotify_queue_entry(uri, index);
       app.note_display_changes();
@@ -299,19 +287,16 @@ pub fn run_call(app: &mut crate::core::app::App, call: Call) {
       app.sorted_set_controlled(on);
       app.note_display_changes();
     }
-    Call::ReloadPlaylist { playlist } => {
-      let id = playlist
-        .strip_prefix("spotify:playlist:")
-        .unwrap_or(&playlist);
-      if let Ok(id) = rspotify::model::PlaylistId::from_id(id.to_owned()) {
-        log::debug!("[playlist] reload {}", short(&playlist));
-        app.reload_playlist_tracks(id);
-      }
-    }
     // The runtime runs these itself (they are async requests): see `runtime::egui`.
-    Call::RemoveFromPlaylist { .. }
+    Call::MovePlaylistItems { .. }
+    | Call::AddTracksAt { .. }
+    | Call::RenamePlaylist { .. }
+    | Call::DescribePlaylist { .. }
+    | Call::ReadDescription { .. }
+    | Call::DeletePlaylist { .. }
+    | Call::SetLiked { .. }
+    | Call::RemoveFromPlaylist { .. }
     | Call::RemoveAt { .. }
-    | Call::ForgetPlaylist { .. }
     | Call::SmartDj(_) => {}
   }
 }
@@ -319,13 +304,13 @@ pub fn run_call(app: &mut crate::core::app::App, call: Call) {
 /// How many uris one add request carries.
 const ADD_BATCH: usize = 100;
 
-/// The requests an insert of `uris` before row `position` is: chunks of [`ADD_BATCH`], each with
-/// the row it goes in before (the position advances by what the earlier chunks added).
-pub fn add_requests(uris: &[String], position: usize) -> Vec<(usize, &[String])> {
+/// The requests an insert of `uris` before place `position` is: chunks of [`ADD_BATCH`], each with
+/// the place it goes in before (it advances by what the earlier chunks added), none for the end.
+pub fn add_requests(uris: &[String], position: Option<usize>) -> Vec<(Option<usize>, &[String])> {
   uris
     .chunks(ADD_BATCH)
     .enumerate()
-    .map(|(n, chunk)| (position + n * ADD_BATCH, chunk))
+    .map(|(n, chunk)| (position.map(|at| at + n * ADD_BATCH), chunk))
     .collect()
 }
 
@@ -354,6 +339,18 @@ pub struct Shared {
   /// The Local files switches: the window writes them from its settings, the engine thread reads
   /// them each tick. Off until the window says otherwise, so nothing is read before it has.
   local: Mutex<super::settings::LocalSwitches>,
+  /// The edits sent and not yet answered.
+  edits: Mutex<Edits>,
+}
+
+/// The window's edits under way, and what their answers left behind.
+#[derive(Default)]
+struct Edits {
+  /// How many edits of each list wait for their answer.
+  open: HashMap<String, usize>,
+  /// The descriptions read or written this session, by playlist: the engine has no field for them.
+  descriptions: HashMap<String, String>,
+  answers: Vec<Answer>,
 }
 
 impl Shared {
@@ -365,7 +362,58 @@ impl Shared {
       viz: VizSlot::default(),
       membership: Arc::default(),
       local: Mutex::new(super::settings::LocalSwitches::default()),
+      edits: Mutex::default(),
     })
+  }
+
+  fn edits(&self) -> std::sync::MutexGuard<'_, Edits> {
+    self.edits.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+
+  /// An edit of `list` is on its way. Called before the window shows it.
+  pub fn edit_sent(&self, list: &str) {
+    *self.edits().open.entry(list.to_owned()).or_default() += 1;
+  }
+
+  /// An edit of `list` was answered; true when no other one is under way, so the list may be
+  /// read again.
+  pub fn edit_answered(&self, list: &str) -> bool {
+    let mut edits = self.edits();
+    let left = edits.open.get(list).map_or(0, |n| n.saturating_sub(1));
+    if left == 0 {
+      edits.open.remove(list);
+    } else {
+      edits.open.insert(list.to_owned(), left);
+    }
+    left == 0
+  }
+
+  /// Whether an edit of `list` waits for its answer: what the engine holds of the list is older
+  /// than what the window shows.
+  pub fn editing(&self, list: &str) -> bool {
+    self.edits().open.contains_key(list)
+  }
+
+  pub fn set_description(&self, playlist: &str, text: &str) {
+    self
+      .edits()
+      .descriptions
+      .insert(playlist.to_owned(), text.to_owned());
+  }
+
+  /// The description of `playlist` as last read or written this session.
+  pub fn description(&self, playlist: &str) -> Option<String> {
+    self.edits().descriptions.get(playlist).cloned()
+  }
+
+  /// Leaves `answer` for the window's next frame and wakes it.
+  pub fn answer(&self, answer: Answer) {
+    self.edits().answers.push(answer);
+    self.wake();
+  }
+
+  pub fn take_answers(&self) -> Vec<Answer> {
+    std::mem::take(&mut self.edits().answers)
   }
 
   /// The Local files switches as the window last set them.
@@ -538,10 +586,18 @@ mod tests {
   #[test]
   fn a_long_insert_is_split_into_chunks_of_100_with_advancing_positions() {
     let uris: Vec<String> = (0..250).map(|n| format!("spotify:track:{n}")).collect();
-    let requests = add_requests(&uris, 7);
-    let shape: Vec<(usize, usize)> = requests.iter().map(|(at, c)| (*at, c.len())).collect();
-    assert_eq!(shape, [(7, 100), (107, 100), (207, 50)]);
-    assert!(add_requests(&[], 3).is_empty());
+    let shape = |position| -> Vec<(Option<usize>, usize)> {
+      add_requests(&uris, position)
+        .iter()
+        .map(|(at, c)| (*at, c.len()))
+        .collect()
+    };
+    assert_eq!(
+      shape(Some(7)),
+      [(Some(7), 100), (Some(107), 100), (Some(207), 50)]
+    );
+    assert_eq!(shape(None), [(None, 100), (None, 100), (None, 50)]);
+    assert!(add_requests(&[], Some(3)).is_empty());
   }
 
   #[test]

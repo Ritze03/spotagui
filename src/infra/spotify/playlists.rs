@@ -625,8 +625,13 @@ pub async fn remove_items(
     );
     return Ok(json!({ "snapshot_id": hex(current.revision()) }));
   }
+  // Beside the Web API's answer: how many items went, as a position that holds another item now
+  // is left out.
+  let removed = ops.len();
   let changes = list_changes(session, current.revision(), ops);
-  post_changes(session, id, &changes).await
+  let mut reply = post_changes(session, id, &changes).await?;
+  reply["removed"] = json!(removed);
+  Ok(reply)
 }
 
 /// `POST me/playlists`: a new playlist, put at the top of the user's list.
