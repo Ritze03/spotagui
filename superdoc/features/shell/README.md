@@ -20,6 +20,7 @@ The parts of the egui frontend that are not a page: the bottom bar, the layouts,
 - [Cover cache](cover-cache.md) — `cache/covers.rs`, `disk.rs`, `textures.rs`: fetch, host policy, LRU, textures, palettes.
 - [Playlist mosaics](playlist-mosaics.md) — `cache/mosaic.rs`, `backfill.rs`: 2 x 2 pictures for image-less playlists, and the background fill.
 - [Page cache](page-cache.md) — `cache/pages.rs`: page snapshots shown at once.
+- [Library sync](library-sync.md) — `runtime/library_sync.rs`: retries after a start without network, refreshes, lists read whole, songs liked elsewhere.
 
 ## Startup, settings and development
 

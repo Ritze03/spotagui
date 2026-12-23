@@ -661,6 +661,9 @@ impl MetadataNetwork for Network {
     for id in &artist_ids {
       followed.remove(id.id());
     }
+    for id in &artist_ids {
+      app.note_library_kept(id.uri(), false);
+    }
     app.dispatch(IoEvent::GetFollowedArtists(None));
   }
 
@@ -674,6 +677,9 @@ impl MetadataNetwork for Network {
     let followed = app.followed_artist_ids_set_mut();
     for id in &artist_ids {
       followed.insert(id.id().to_string());
+    }
+    for id in &artist_ids {
+      app.note_library_kept(id.uri(), true);
     }
     app.dispatch(IoEvent::GetFollowedArtists(None));
   }

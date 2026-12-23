@@ -58,6 +58,7 @@ pub fn start(app: &mut App, call: Call) -> Job {
   if let Call::RenamePlaylist { playlist, name } = &call {
     old_name = name_of(app, playlist);
     set_name(app, playlist, name);
+    app.note_playlist_renamed(playlist, name);
   }
   Job { call, old_name }
 }
@@ -337,16 +338,20 @@ pub fn settle(
       // Also when nothing went through: the marks and the list are published again as the
       // engine has them.
       let _ = app.saved_tracks_mut();
+      let mut new = Vec::new();
       let ids = app.liked_song_ids_set_mut();
       for id in uris[..count]
         .iter()
         .filter_map(|uri| uri.strip_prefix("spotify:track:"))
       {
-        if *liked {
-          ids.insert(id.to_owned());
-        } else {
+        if !*liked {
           ids.remove(id);
+        } else if ids.insert(id.to_owned()) {
+          new.push(id.to_owned());
         }
+      }
+      for id in new {
+        app.note_new_like(&id);
       }
       app.liked_state_epoch = app.liked_state_epoch.wrapping_add(1);
       if error.is_some() {
@@ -357,6 +362,7 @@ pub fn settle(
     Call::DeletePlaylist { playlist, .. } => {
       if error.is_none() {
         app.forget_playlist_pin(playlist);
+        app.note_playlist_deleted(playlist);
         app.all_playlists_mut().retain(|held| held.uri != *playlist);
         if let Some(page) = app.playlists_mut() {
           page.items.retain(|held| held.uri != *playlist);
@@ -372,6 +378,7 @@ pub fn settle(
       return;
     }
     Call::RenamePlaylist { playlist, name } => {
+      app.note_rename_answered(playlist, error.is_none());
       if let Some(old) = old_name.filter(|_| error.is_some()) {
         // A newer rename may wait behind this one: its name stays.
         if name_of(app, playlist).as_deref() == Some(name) {
@@ -706,6 +713,36 @@ mod tests {
     assert_eq!(name(&rig), "Two");
     rig.answer(second, 0, None);
     assert_eq!(name(&rig), "Two");
+  }
+
+  #[test]
+  fn a_playlist_list_read_before_the_answer_undoes_neither_a_rename_nor_a_deletion() {
+    let mut rig = Rig::new();
+    let before = rig.app.library_moves_answered();
+    let old = || vec![playlist_info("a", "Mine", "me", false)];
+    let rename = Call::RenamePlaylist {
+      playlist: LIST.into(),
+      name: "New".into(),
+    };
+    let job = rig.send(rename);
+    let mut list = old();
+    rig.app.keep_own_edits(&mut list, before);
+    assert_eq!(list[0].name, "New", "under way");
+    rig.answer(job, 0, None);
+    let mut list = old();
+    rig.app.keep_own_edits(&mut list, before);
+    assert_eq!(list[0].name, "New", "answered since");
+    let delete = Call::DeletePlaylist {
+      playlist: LIST.into(),
+      name: "New".into(),
+    };
+    let job = rig.send(delete);
+    let mut list = old();
+    rig.app.keep_own_edits(&mut list, before);
+    assert_eq!(list.len(), 1, "not deleted yet");
+    rig.answer(job, 0, None);
+    rig.app.keep_own_edits(&mut list, before);
+    assert!(list.is_empty());
   }
 
   #[test]

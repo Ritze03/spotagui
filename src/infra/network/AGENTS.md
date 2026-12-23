@@ -83,7 +83,9 @@ worth knowing before adding an event:
   error (a superseded generation does nothing); `move_library_item` calls
   `note_library_move_answered` before it dispatches the refetch, and the auth gate calls
   `note_library_move_dropped`. When the fetched rootlist lacks an accepted move, the final publish
-  fetches once more after 1 s. A new refresh path that publishes playlists in two steps must use the same hooks.
+  fetches once more after 1 s. A new refresh path that publishes playlists in two steps must use the same hooks,
+  and lays `App::keep_own_edits` over every list it publishes (a rename or deletion the window made
+  after the request began). Page one replaces only an empty list.
 
 ### The deep search of a window's results page
 

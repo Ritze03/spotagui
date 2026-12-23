@@ -6,6 +6,7 @@
 
 use super::bootstrap::{self, BootOptions};
 use super::instance;
+use super::library_sync;
 use super::startup::{prepare_frontend, shutdown_frontend, FrontendHandles};
 use crate::core::action::Action;
 use crate::core::app::{App, PlaybackOwner};
@@ -474,12 +475,18 @@ async fn serve_until_quit(
   };
   tokio::pin!(ctrl_c);
   let (lookups_tx, mut lookups) = tokio::sync::mpsc::unbounded_channel::<(String, Lookup)>();
-  let mut member_seen: Option<(String, usize)> = None;
+  // The view the record was last taught from: every change of an open page is a new view.
+  let mut member_seen: Option<Arc<egui_ui::model::CollectionView>> = None;
   let (member_tx, mut member_rx) = tokio::sync::mpsc::unbounded_channel::<MemberEvent>();
   // The edits of playlists and liked songs leave one at a time, beside the pump.
   let (edits_tx, jobs) = tokio::sync::mpsc::unbounded_channel();
   let (edited_tx, mut edited) = tokio::sync::mpsc::unbounded_channel();
   tokio::spawn(playlist_edits::work(jobs, edited_tx));
+  let mut reads = library_sync::Reads::default();
+  // `app` is the locked state inside the loop's arms.
+  let engine_app = app;
+  let mut catch_up = library_sync::CatchUp::default();
+  let (reachable_tx, mut reachable) = tokio::sync::mpsc::unbounded_channel::<bool>();
   let (credits_tx, mut credits) =
     tokio::sync::mpsc::unbounded_channel::<(String, Option<egui_ui::publish::Credits>)>();
   // Soloist's pushes (track, state, context, options, device) show at once, not at the next tick.
@@ -514,9 +521,18 @@ async fn serve_until_quit(
         last_tick = now;
         if !catalogue_loaded && app.spotify_connected {
           catalogue_loaded = true;
-          load(&mut app, Load::Library);
+          // The playlists are already asked for: by the startup, or by the login that connected.
+          load_saved(&mut app);
           load(&mut app, Load::Home);
         }
+        // What did not load (a start before the network is up) is asked for again.
+        if catch_up.due(library_sync::incomplete(&app), now) {
+          let tx = reachable_tx.clone();
+          tokio::spawn(async move {
+            let _ = tx.send(library_sync::reachable().await);
+          });
+        }
+        reads.new_likes(&app, engine_app);
         if now.duration_since(history_asked) >= HISTORY_EVERY {
           history_asked = now;
           request_history(&mut app);
@@ -549,22 +565,7 @@ async fn serve_until_quit(
         }
         dj.publish(shared);
         // A playlist page that is open whole teaches the membership record for free.
-        if let Some(view) = shared.snapshot().collections.playlist.as_ref() {
-          let whole = view.kind == egui_ui::model::Kind::Playlist
-            && !view.tracks.is_empty()
-            && view.tracks.len() as u32 == view.total;
-          let stamp = (view.key.clone(), view.tracks.len());
-          if whole && member_seen.as_ref() != Some(&stamp) {
-            // A local row counts by its entry, so the picker's marks see it too.
-            let held: Vec<String> = (0..view.tracks.len())
-              .filter_map(|row| view.playlist_uri(row))
-              .collect();
-            shared
-              .membership
-              .set(&view.key, held.iter().map(String::as_str));
-            member_seen = Some(stamp);
-          }
-        }
+        teach_membership(shared, &mut member_seen);
         shared.membership.save_if_dirty();
         // The covers of an image-less playlist's first tracks, one playlist at a time, off
         // the engine's own queue: a plain read that touches no `App` state.
@@ -614,6 +615,13 @@ async fn serve_until_quit(
         member_seen = None;
         mixed_read::kick(&mut app, &local.matcher(), &mixed_tx);
         publisher.publish(&app, Instant::now());
+      }
+      Some(answers) = reachable.recv() => {
+        let mut app = app.lock().await;
+        catch_up.answered(answers, Instant::now());
+        if answers {
+          library_sync::ask_missing(&mut app);
+        }
       }
       Some((uri, found)) = credits.recv() => {
         let app = app.lock().await;
@@ -676,6 +684,9 @@ async fn serve_until_quit(
           dj.publish(shared);
           publisher.publish(&app, Instant::now());
         }
+        // The rest of a saved list is read off the pump, all of it.
+        Some(Inbound::Action(action))
+          if matches!(*action, Action::LoadMore(target) if reads.rest_of(app, target)) => {}
         Some(Inbound::Action(action)) => {
           // The window is no web page: there is no origin to distrust, so the plain `apply`
           // (the page's `apply_page_action` only adds a guard against a page writing program paths).
@@ -860,6 +871,35 @@ async fn read_album_uris(uri: &str) -> Result<Vec<String>, Outcome> {
   }
 }
 
+/// Tells the membership record what the open playlist page holds, once for every view of it: a
+/// playlist can change on another device and keep its length, so only the view itself says whether
+/// it is still the one the record knows. `seen` is that view.
+fn teach_membership(
+  shared: &Arc<egui_ui::link::Shared>,
+  seen: &mut Option<Arc<egui_ui::model::CollectionView>>,
+) {
+  let snapshot = shared.snapshot();
+  let Some(view) = snapshot.collections.playlist.as_ref() else {
+    return;
+  };
+  let whole = view.kind == egui_ui::model::Kind::Playlist
+    && !view.tracks.is_empty()
+    && view.tracks.len() as u32 == view.total;
+  let taught = seen.as_ref().is_some_and(|seen| Arc::ptr_eq(seen, view));
+  // While an edit is under way the window's own marks are ahead of any view.
+  if !whole || taught || shared.editing(&view.key) {
+    return;
+  }
+  // A local row counts by its entry, so the picker's marks see it too.
+  let held: Vec<String> = (0..view.tracks.len())
+    .filter_map(|row| view.playlist_uri(row))
+    .collect();
+  shared
+    .membership
+    .set(&view.key, held.iter().map(String::as_str));
+  *seen = Some(Arc::clone(view));
+}
+
 /// Applies a membership read to the record.
 fn member_event(shared: &Arc<egui_ui::link::Shared>, event: MemberEvent) {
   let now = Instant::now();
@@ -937,9 +977,10 @@ async fn first_covers(uri: &str) -> Lookup {
 }
 
 /// What a page of the window refreshes. The same events the other frontends dispatch when they
-/// open these screens, without their navigation. The playlists are not asked again here: the
-/// startup loads them, and a reload would replace the complete list with its first page for a
-/// moment. The liked songs' count comes with the liked songs page, which loads them all.
+/// open these screens, without their navigation. The playlists too, so what another device changed
+/// shows: the engine keeps its whole list until a refresh is through, and own edits it does not
+/// know of yet (`App::keep_own_edits`). The liked songs' count comes with the liked songs page,
+/// which loads them all.
 fn load(app: &mut App, what: Load) {
   if !app.spotify_connected {
     return;
@@ -952,12 +993,18 @@ fn load(app: &mut App, what: Load) {
       request_history(app);
     }
     Load::Library => {
-      app.dispatch(IoEvent::GetCurrentUserSavedAlbums(None));
-      app.dispatch(IoEvent::GetFollowedArtists(None));
-      app.dispatch(IoEvent::GetCurrentUserSavedShows(None));
+      app.dispatch(IoEvent::GetPlaylists);
+      load_saved(app);
     }
     Load::Queue => app.refresh_up_next(),
   }
+}
+
+/// The first pages of the saved albums, artists and shows.
+fn load_saved(app: &mut App) {
+  app.dispatch(IoEvent::GetCurrentUserSavedAlbums(None));
+  app.dispatch(IoEvent::GetFollowedArtists(None));
+  app.dispatch(IoEvent::GetCurrentUserSavedShows(None));
 }
 
 /// Loads the recently played tracks (the engine's local listen log) for the History list.
@@ -1119,6 +1166,69 @@ fn probe_viz(seconds: u64) -> Result<()> {
   drop(capture);
   println!("[probe-viz] closed; heard audio = {seen_audio}; opened = {opened}");
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::egui_ui::demo;
+  use crate::egui_ui::link::Shared;
+  use crate::egui_ui::model::{CollectionView, Kind};
+
+  const LIST: &str = "spotify:playlist:a";
+
+  /// A song with an id of its own (a one-letter name).
+  fn song(name: &str) -> crate::core::plugin_api::TrackInfo {
+    demo::track(name, "x", u32::from(name.as_bytes()[0]))
+  }
+
+  fn show(shared: &Arc<Shared>, songs: &[&str]) {
+    let tracks: Vec<_> = songs.iter().map(|name| song(name)).collect();
+    let view = CollectionView {
+      kind: Kind::Playlist,
+      key: LIST.into(),
+      total: tracks.len() as u32,
+      tracks,
+      ..CollectionView::default()
+    };
+    shared.update(|snapshot| {
+      Arc::make_mut(&mut snapshot.collections).playlist = Some(Arc::new(view));
+    });
+  }
+
+  #[test]
+  fn a_playlist_that_changed_but_kept_its_length_teaches_its_marks_again() {
+    let shared = Shared::new(eframe::egui::Context::default());
+    let uri = |name: &str| song(name).uri.unwrap();
+    let holds = |name: &str| shared.membership.contains(LIST, &uri(name));
+    let mut seen = None;
+    show(&shared, &["A", "B"]);
+    teach_membership(&shared, &mut seen);
+    assert_eq!((holds("A"), holds("C")), (Some(true), Some(false)));
+    show(&shared, &["B", "C"]);
+    teach_membership(&shared, &mut seen);
+    assert_eq!((holds("A"), holds("C")), (Some(false), Some(true)));
+    // The same view teaches once: the window's own marks are not overwritten by it.
+    shared.membership.added(LIST, [uri("D").as_str()]);
+    teach_membership(&shared, &mut seen);
+    assert_eq!(holds("D"), Some(true));
+    // Nor by a view that an edit under way is ahead of.
+    shared.edit_sent(LIST);
+    show(&shared, &["B"]);
+    teach_membership(&shared, &mut seen);
+    assert_eq!(holds("D"), Some(true));
+  }
+
+  #[test]
+  fn opening_the_library_asks_for_the_playlists_too() {
+    let (tx, events) = std::sync::mpsc::channel();
+    let mut app = App::new(tx, crate::core::user_config::UserConfig::new(), None);
+    app.spotify_connected = true;
+    load(&mut app, Load::Library);
+    let asked: Vec<IoEvent> = events.try_iter().collect();
+    assert_eq!(asked.len(), 4);
+    assert!(matches!(asked[0], IoEvent::GetPlaylists));
+  }
 }
 
 /// Memory housekeeping of the window process (glibc malloc on Linux) and the optional

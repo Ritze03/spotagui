@@ -1,7 +1,7 @@
 //! The Library page (the mock's `renderLibrary`): a section switch (playlists, albums, artists,
 //! podcasts, liked songs), a filter and a sort, and the section's cards. Playlist folders open
-//! inside the page. The lists the engine pages (albums, artists, podcasts) ask for the next
-//! page when the grid scrolls near its end.
+//! inside the page. The lists the engine pages (albums, artists, podcasts) are read whole in the
+//! background once their section is on screen.
 
 use super::card::{self, Grid, Tile};
 use super::home::push_pick;
@@ -194,8 +194,8 @@ pub struct State {
   folders: Vec<String>,
   /// The folders the history last knew about: what `follow` and `changed` compare with.
   synced: Vec<String>,
-  /// The length of the list the next page was last asked for, so one length asks once.
-  asked_at: usize,
+  /// The section whose remaining pages were last asked for, and when.
+  asked: Option<(Section, f64)>,
   /// The "New playlist" dialog while it is open.
   naming: Option<NameDialog>,
   /// The playlist just asked for: opened as soon as the engine lists it.
@@ -232,7 +232,7 @@ impl Default for State {
       local: LocalSwitches::default(),
       folders: Vec::new(),
       synced: Vec::new(),
-      asked_at: 0,
+      asked: None,
       naming: None,
       created: None,
     }
@@ -284,7 +284,6 @@ impl State {
     self.section = Section::Playlists;
     self.filter.clear();
     self.folders.clear();
-    self.asked_at = 0;
     self.naming = None;
   }
 }
@@ -385,20 +384,26 @@ fn folder_name<'a>(nodes: &'a [Node], path: &[String]) -> Option<&'a str> {
   }
 }
 
-/// The engine's request for the next page, when the grid shows its last rows, the list has more
-/// and this length has not been asked yet.
-fn next_page(
+/// How often the rest of a list is asked for while it is not whole. The engine reads it to its
+/// end after one request and ignores more while it does; asking again only matters after a failed
+/// read, or when the list was started over.
+const REST_EVERY: f64 = 5.0;
+
+/// The request for the rest of the section on screen, while the engine has not read it whole.
+/// *Why not page by page as the grid scrolls:* the filter and the Name sort work on the whole
+/// list, and answered wrongly for what was not scrolled to yet.
+fn rest_of(
   section: Section,
   library: &LibraryView,
-  shown_end: usize,
-  len: usize,
-  asked_at: &mut usize,
+  now: f64,
+  asked: &mut Option<(Section, f64)>,
 ) -> Option<Command> {
   let (target, more) = section.more(library)?;
-  if !more || shown_end < len || *asked_at == len {
+  let due = asked.is_none_or(|(held, at)| held != section || now - at >= REST_EVERY);
+  if !more || !due {
     return None;
   }
-  *asked_at = len;
+  *asked = Some((section, now));
   Some(Command::act(Action::LoadMore(target)))
 }
 
@@ -440,6 +445,13 @@ pub fn show(
       .inner_margin(Margin::symmetric(SIDE, 0))
       .show(ui, |ui| liked(ui, palette, covers, library, picks));
     return;
+  }
+  let now = ui.input(|input| input.time);
+  if let Some(rest) = rest_of(state.section, library, now, &mut state.asked) {
+    commands.push(rest);
+    // A still window asks again too.
+    ui.ctx()
+      .request_repaint_after(std::time::Duration::from_secs_f64(REST_EVERY));
   }
   let mut cards = visible(
     library,
@@ -584,13 +596,6 @@ pub fn show(
           });
         }
       });
-    commands.extend(next_page(
-      state.section,
-      library,
-      range.end * grid.columns,
-      cards.len(),
-      &mut state.asked_at,
-    ));
   });
   // PageUp / PageDown / Home / End move the grid; its rows are not snapped (cards, not a table).
   let offset = shown.state.clamped_offset().y;
@@ -763,7 +768,6 @@ fn bar(ui: &mut Ui, palette: &Palette, state: &mut State, commands: &mut Vec<Com
         state.section = *section;
         state.filter.clear();
         state.folders.clear();
-        state.asked_at = 0;
         state.naming = None;
       }
     }
@@ -1065,6 +1069,12 @@ pub const LIKED_URI: &str = "spotify:collection:tracks";
 
 fn empty_text(state: &State, library: &LibraryView) -> String {
   let filter = state.filter.trim();
+  if state.section.more(library).is_some_and(|(_, more)| more) {
+    return format!(
+      "Still loading your {}.",
+      state.section.label().to_lowercase()
+    );
+  }
   if !filter.is_empty() {
     return format!(
       "Nothing named “{filter}” in {}.",
@@ -1539,26 +1549,36 @@ mod tests {
   }
 
   #[test]
-  fn the_next_page_is_asked_once_per_length_and_only_near_the_end() {
-    let lib = library();
-    let mut asked = 0;
-    // Not at the end yet.
-    assert_eq!(next_page(Section::Albums, &lib, 3, 10, &mut asked), None);
-    // At the end: asks, then not again for the same length.
-    let first = next_page(Section::Albums, &lib, 12, 10, &mut asked);
-    assert_eq!(
-      first,
-      Some(Command::act(Action::LoadMore(ListTarget::SavedAlbums)))
-    );
-    assert_eq!(next_page(Section::Albums, &lib, 12, 10, &mut asked), None);
-    // The list grew: it may ask again.
-    assert!(next_page(Section::Albums, &lib, 24, 20, &mut asked).is_some());
+  fn the_rest_of_a_section_is_asked_for_when_it_shows_and_again_until_it_is_whole() {
+    let mut lib = library();
+    let mut asked = None;
+    let first = rest_of(Section::Albums, &lib, 1.0, &mut asked);
+    let ask = Some(Command::act(Action::LoadMore(ListTarget::SavedAlbums)));
+    assert_eq!(first, ask, "no scrolling needed");
+    assert_eq!(rest_of(Section::Albums, &lib, 2.0, &mut asked), None);
+    // A failed read or a list started over: the same length asks again after a while.
+    assert_eq!(rest_of(Section::Albums, &lib, 6.0, &mut asked), ask);
     // Playlists have everything; artists have no more here.
-    assert_eq!(
-      next_page(Section::Playlists, &lib, 12, 10, &mut asked),
-      None
-    );
-    assert_eq!(next_page(Section::Artists, &lib, 12, 10, &mut 0), None);
+    assert_eq!(rest_of(Section::Playlists, &lib, 20.0, &mut asked), None);
+    assert_eq!(rest_of(Section::Artists, &lib, 20.0, &mut asked), None);
+    // Another section does not wait for the first one's pause.
+    lib.podcasts_more = true;
+    assert!(rest_of(Section::Podcasts, &lib, 6.5, &mut asked).is_some());
+    lib.albums_more = false;
+    assert_eq!(rest_of(Section::Albums, &lib, 20.0, &mut asked), None);
+  }
+
+  #[test]
+  fn a_filter_miss_in_a_list_that_is_not_whole_does_not_say_it_is_not_there() {
+    let mut lib = library();
+    let state = State {
+      section: Section::Albums,
+      filter: "xyz".into(),
+      ..State::default()
+    };
+    assert_eq!(empty_text(&state, &lib), "Still loading your albums.");
+    lib.albums_more = false;
+    assert_eq!(empty_text(&state, &lib), "Nothing named “xyz” in albums.");
   }
 
   #[test]
