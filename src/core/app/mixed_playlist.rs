@@ -175,6 +175,9 @@ struct Session {
   /// Local starts in a row that failed with no file confirmed and no Spotify song of the playlist
   /// playing in between: bounds the walk over broken files (`mixed_failed_out`).
   failed_starts: usize,
+  /// The player was given songs with no playlist around them (a queued song after a file): it
+  /// has nothing of this playlist to go on with, so the session starts what comes next.
+  off_context: bool,
 }
 
 /// A Spotify song our own Back or Next sent the player to.
@@ -878,6 +881,7 @@ impl App {
       last_context: None,
       manual_at: None,
       failed_starts: 0,
+      off_context: false,
     };
     // A whole-playlist start with shuffle on begins at a random song: nothing to aim at, and no
     // local song comes first.
@@ -1137,6 +1141,19 @@ impl App {
       return;
     }
     if self.mixed.own_dispatch {
+      let off_context = match event {
+        IoEvent::StartPlayback(Some(_), _, _) => Some(false),
+        IoEvent::StartPlayback(None, Some(uris), _)
+          if uris.first().is_some_and(|uri| uri.starts_with("spotify:")) =>
+        {
+          Some(self.ordered_start_context(uris).is_none())
+        }
+        // A file leaves the player where it was.
+        _ => None,
+      };
+      if let (Some(off), Some(session)) = (off_context, self.mixed.session.as_mut()) {
+        session.off_context = off;
+      }
       return;
     }
     let why = match event {
@@ -1525,6 +1542,7 @@ impl App {
       last_context: None,
       manual_at: None,
       failed_starts: 0,
+      off_context: false,
     });
   }
 
@@ -1753,6 +1771,12 @@ impl App {
     }
     let shuffle = session.shuffle;
     let repeat = session.repeat;
+    let off_context = session.off_context;
+    if off_context && repeat != Repeat::One && self.context_switch.is_some() {
+      // The switch waits for the player to go on by itself, which it cannot do here.
+      self.start_pending_context_switch();
+      return;
+    }
     if shuffle {
       if repeat == Repeat::One {
         return;
@@ -1776,6 +1800,7 @@ impl App {
           );
           self.mixed_start_local(Some(entry), None, "shuffle insert");
         }
+        None if off_context => self.mixed_shuffle_back_into_context(pick),
         None => {
           log::info!(
             "[mixed] boundary: shuffle goes on with Spotify, {remaining_ms} ms left, {detail}"
@@ -1796,9 +1821,67 @@ impl App {
         );
         self.mixed_resume_context(next);
       }
+      Step::To(next) if off_context => {
+        log::info!(
+          "[mixed] boundary: back into the playlist at entry {next}, {remaining_ms} ms left"
+        );
+        self.mixed_resume_context(next);
+      }
       Step::To(_) => log::info!("[mixed] boundary: the next entry is Spotify, left to the player"),
       Step::Same => log::info!("[mixed] boundary: repeat one, left to the player"),
       Step::End => log::info!("[mixed] boundary: the playlist ends here"),
+    }
+  }
+
+  /// In a shuffle whose player has left the playlist: it starts again at a random song not played
+  /// yet (`pick` in `[0, 1)`), and Soloist's own shuffle goes on from there.
+  fn mixed_shuffle_back_into_context(&mut self, pick: f64) {
+    let Some(session) = self.mixed.session.as_ref() else {
+      return;
+    };
+    let spotify = |fresh: bool| -> Vec<usize> {
+      let entries = session.order.iter().enumerate();
+      entries
+        .filter(|(at, e)| e.kind == Kind::Spotify && !(fresh && session.played.contains(at)))
+        .map(|(at, _)| at)
+        .collect()
+    };
+    let mut songs = spotify(true);
+    if songs.is_empty() {
+      songs = spotify(false);
+    }
+    let nth = (pick.clamp(0.0, 0.999_999) * songs.len() as f64) as usize;
+    if let Some(&at) = songs.get(nth) {
+      log::info!("[mixed] the shuffle goes back into the playlist");
+      self.mixed_resume_context(at);
+    }
+  }
+
+  /// Next while the player has left the playlist (a queued song, or one of the list behind it):
+  /// its own skip leads nowhere, so the session starts what comes next.
+  fn mixed_next_off_context(&mut self) -> bool {
+    if self.context_switch.is_some() {
+      self.start_pending_context_switch();
+      return true;
+    }
+    let Some(session) = self.mixed.session.as_ref() else {
+      return false;
+    };
+    log::info!("[mixed] next pressed: back into the playlist");
+    if session.shuffle && session.repeat != Repeat::One {
+      self.mixed_boundary(0, "next pressed");
+      return true;
+    }
+    match plan::step_next_pressed(&session.order, session.index, session.repeat) {
+      Step::To(next) if session.order[next].is_local() => {
+        self.mixed_start_local(Some(next), None, "next pressed");
+        true
+      }
+      Step::To(next) => {
+        self.mixed_resume_context(next);
+        true
+      }
+      _ => false,
     }
   }
 
@@ -2395,7 +2478,7 @@ impl App {
       .last_context
       .as_deref()
       .is_some_and(|context| context != playlist);
-    let plain = from.is_none() || elsewhere;
+    let plain = from.is_none() || elsewhere || session.off_context;
     session.phase = Phase::Spotify;
     session.expect = None;
     session.queued_uri = None;
@@ -2480,6 +2563,7 @@ impl App {
     let holds = aimed.or(observed);
     let skip = session.line.skip_to_here();
     let player_song = session.line.player_song().cloned();
+    let off_context = session.off_context;
     session.index = at;
     session.walk = Some(Walk {
       uri: uri.to_owned(),
@@ -2502,7 +2586,9 @@ impl App {
     }
     // The player's own skip only when the line's knowledge of where it is matches what it says.
     let player_uri = match player_song {
-      Some(Played::Spotify(player_uri)) if holds.as_deref() == Some(player_uri.as_str()) => {
+      Some(Played::Spotify(player_uri))
+        if !off_context && holds.as_deref() == Some(player_uri.as_str()) =>
+      {
         Some(player_uri)
       }
       _ => None,
@@ -2647,6 +2733,9 @@ impl App {
         return true;
       }
       return false;
+    }
+    if session.off_context && key == Transport::Next {
+      return self.mixed_next_off_context();
     }
     // A step of ours that has not shown yet does not hold the next press back: quick presses add up.
     // In a shown (sorted or filtered) list the press counts from the place that start aimed at.
@@ -3395,6 +3484,79 @@ mod tests {
     at(&mut app, spotify_obs("q", 100_000));
     at(&mut app, spotify_obs("r5", 100_000));
     assert_eq!(app.mixed_context(), Some(LIST));
+  }
+
+  /// A Spotify song queued while the file r3 played, and playing now: Soloist holds it alone.
+  fn queued_after_a_file(shuffle: bool) -> (App, Receiver<IoEvent>) {
+    let (mut app, rx) = adopted(vec![sp("r1"), sp("r2"), lo("r3"), sp("r5"), sp("r6")], "r2");
+    at(&mut app, spotify_obs("r2", 300));
+    app.native_queue.push(queued_track(&track("q"), "q"));
+    at(&mut app, file_obs("r3", false, false));
+    at(&mut app, file_obs("r3", false, true));
+    app.native_queue.clear();
+    app.mixed_note_queued_start(&track("q"));
+    at(&mut app, q_obs(100_000, shuffle));
+    assert_eq!(app.mixed_context(), Some(LIST));
+    drain(&rx);
+    (app, rx)
+  }
+
+  fn q_obs(remaining_ms: u64, shuffle: bool) -> Observation {
+    let mut obs = spotify_obs("q", remaining_ms);
+    obs.context = Some(track("q"));
+    obs.shuffle = shuffle;
+    obs
+  }
+
+  #[test]
+  fn after_a_queued_song_behind_a_file_the_playlist_goes_on_by_a_start_of_ours() {
+    let (mut app, rx) = queued_after_a_file(false);
+    at(&mut app, q_obs(300, false));
+    let events = drain(&rx);
+    assert!(events.iter().any(|event| is_context_start(event, "r5")));
+    // The queued song's last moment is no song of its own, and r6 is the player's again.
+    at(&mut app, q_obs(100, false));
+    at(&mut app, spotify_obs("r5", 100_000));
+    at(&mut app, spotify_obs("r5", 300));
+    assert!(drain(&rx).is_empty());
+    assert_eq!(app.mixed_context(), Some(LIST));
+  }
+
+  #[test]
+  fn next_on_a_queued_song_behind_a_file_goes_back_into_the_playlist() {
+    let (mut app, rx) = queued_after_a_file(false);
+    assert!(app.mixed_transport(Transport::Next));
+    assert!(drain(&rx).iter().any(|event| is_context_start(event, "r5")));
+  }
+
+  #[test]
+  fn a_shuffle_goes_back_into_the_playlist_after_a_queued_song_behind_a_file() {
+    let (mut app, rx) = queued_after_a_file(true);
+    app.mixed.dice.script = vec![0.99, 0.0];
+    at(&mut app, q_obs(300, true));
+    let started = drain(&rx).into_iter().any(|event| {
+      matches!(event, IoEvent::StartPlayback(Some(context), Some(uris), _)
+        if context == LIST && uris.len() == 1)
+    });
+    assert!(started);
+    at(&mut app, q_obs(100, true));
+    assert_eq!(
+      app.mixed_context(),
+      Some(LIST),
+      "the start may take its time"
+    );
+  }
+
+  #[test]
+  fn a_context_switch_waiting_behind_a_queued_song_after_a_file_starts_at_its_end() {
+    let (mut app, rx) = queued_after_a_file(false);
+    assert!(app.request_context_switch("spotify:playlist:next".into(), "Next".into()));
+    at(&mut app, q_obs(300, false));
+    let events = drain(&rx);
+    assert!(matches!(
+      &events[..],
+      [IoEvent::StartPlayback(Some(context), None, None)] if context == "spotify:playlist:next"
+    ));
   }
 
   #[test]
