@@ -1791,6 +1791,27 @@ mod soloist_tests {
     context
   }
 
+  #[cfg(feature = "dj-core")]
+  #[test]
+  fn dj_refills_run_under_a_soloist_that_takes_the_own_queue() {
+    let (mut app, link) = app_with_soloist();
+    app.spotify_connected = true;
+    let logged_in = Event::Auth {
+      logged_in: true,
+      is_active: true,
+    };
+    app.apply_soloist_event(&link, &logged_in);
+    app.current_playback_context = Some(soloist_context());
+    assert!(app.soloist_is_target());
+    // Its own queue, whose depth nobody knows: a refill would never see itself filled.
+    assert!(app.dj_refill_paused());
+    app.enable_queue_delegation();
+    assert!(!app.dj_refill_paused());
+    // A phone has the sound.
+    app.current_playback_context = Some(make_external_context());
+    assert!(app.dj_refill_paused());
+  }
+
   fn playing_state() -> Event {
     Event::State(Box::new(PlaybackState {
       status: Status::Playing,

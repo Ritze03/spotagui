@@ -245,7 +245,10 @@ impl App {
   /// These players have their own queues. The DJ cannot refill them by native queue depth.
   #[cfg(feature = "dj-core")]
   pub(crate) fn dj_refill_paused(&self) -> bool {
-    self.apple_music_owns_playback() || self.spotify_external_device_active()
+    // A Soloist that takes the own queue's hand-over is none of them: a refill lands in
+    // `native_queue`. Without the hand-over it keeps a queue of its own, whose depth is unknown.
+    let feeds_soloist = self.soloist_is_target() && self.queue_delegating();
+    self.apple_music_owns_playback() || (self.spotify_external_device_active() && !feeds_soloist)
   }
 
   /// Toggle "only tracks I do not already have", warming the index when on.

@@ -70,6 +70,8 @@ struct Session {
 
 /// What the first hand-over is judged against.
 struct Verify {
+  /// The place in the order it starts at.
+  from: usize,
   since: Instant,
   /// The errors the engine showed before it, so an old one does not count.
   api_error: String,
@@ -354,16 +356,16 @@ impl Dj {
     let Some(session) = self.session.as_mut() else {
       return;
     };
-    let list = smartdj::chunk(&session.order, from).to_vec();
-    if list.is_empty() {
+    if from >= session.order.len() {
       return;
     }
     let first = !session.taken;
-    session.sent = from..from + list.len();
+    session.sent = 0..session.order.len();
     session.taken = true;
     session.issued_at = Some(Instant::now());
     if session.soloist && first {
       session.verify = Some(Verify {
+        from,
         since: Instant::now(),
         api_error: app.api_error().to_owned(),
         status: app
@@ -371,10 +373,8 @@ impl Dj {
           .then(|| app.status_message().unwrap_or_default().to_owned()),
       });
     }
-    app.apply(Action::PlayUris {
-      uris: list,
-      offset: None,
-    });
+    // The engine's list session keeps the order from here on; the DJ only plans and ends.
+    app.sorted_play_uris(&session.order, from);
   }
 
   /// One engine tick.
@@ -403,7 +403,7 @@ impl Dj {
     if let Some(verify) = &session.verify {
       let error = (!app.api_error().is_empty() && app.api_error() != verify.api_error)
         || (app.status_message_is_error() && app.status_message() != verify.status.as_deref());
-      let sent = &session.order[session.sent.clone()];
+      let sent = &session.order[verify.from..];
       let elapsed = verify.since.elapsed().as_millis() as u64;
       match smartdj::start_outcome(playing.as_deref(), sent, elapsed, error) {
         smartdj::Start::Waiting => return,
@@ -508,6 +508,7 @@ impl Dj {
     if session.live && djorders::reach(&mut self.orders, &session.context, &playing) {
       // One small write per track change; the page cache debounces and skips equal content.
       djorders::store(&self.pages, &self.orders);
+      app.sorted_name_upcoming();
     }
     if session.exiting {
       if remaining <= smartdj::LEAD_MS && is_playing {
@@ -543,7 +544,7 @@ impl Dj {
   }
 
   /// A Next press while the order plays: when the next track is not inside what was sent, the
-  /// chunk from there plays now instead of the playlist's own next. True when it was handled.
+  /// order from there plays now instead of the playlist's own next. True when it was handled.
   pub(super) fn intercept_next(&mut self, app: &mut App, snap: &Snapshot) -> bool {
     let Some(session) = self
       .session
@@ -586,5 +587,65 @@ impl Dj {
       self.shown = view.clone();
       shared.update(|snapshot| snapshot.smart_dj = Arc::new(view));
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::infra::network::IoEvent;
+
+  #[test]
+  fn the_order_goes_to_the_list_session_and_not_to_the_player_as_a_list() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = App::new(tx, crate::core::user_config::UserConfig::new(), None);
+    app.spotify_connected = true;
+    app.enable_queue_delegation();
+    let (events, _keep) = tokio::sync::mpsc::unbounded_channel();
+    let dir = tempfile::tempdir().unwrap();
+    let pages = Pages::open(dir.path().to_path_buf(), 1 << 20, Duration::from_millis(1));
+    let mut dj = Dj::new(Arc::new(pages), events);
+    let order: Vec<String> = (0..150)
+      .map(|n| format!("spotify:track:{n:0>22}"))
+      .collect();
+    dj.session = Some(Session {
+      context: "spotify:playlist:p".into(),
+      name: String::new(),
+      stage: Stage::Ready,
+      resume: false,
+      all: order.clone(),
+      order: order.clone(),
+      sent: 0..0,
+      taken: false,
+      live: false,
+      issued_at: None,
+      restore_shuffle: false,
+      shuffle_seen_off: true,
+      exiting: false,
+      done: 0,
+      soloist: true,
+      verify: None,
+      playing: Some(order[0].clone()),
+      gone_since: None,
+      queued: HashSet::new(),
+      saved_done: 0,
+      saved_at: Instant::now(),
+    });
+    dj.issue(&mut app, 1);
+    // One song goes out; the session holds the whole order and hands on the next one.
+    let sent: Vec<IoEvent> = rx.try_iter().collect();
+    assert!(sent.iter().any(|event| matches!(
+      event,
+      IoEvent::StartPlayback(None, Some(uris), Some(0)) if *uris == order[1..2]
+    )));
+    assert!(sent
+      .iter()
+      .any(|event| matches!(event, IoEvent::GetPartyTracks(ids) if ids.len() == 50)));
+    assert_eq!(app.sorted_order(), Some(order.clone()));
+    assert_eq!(app.delegated_queue_uris(), order[2..3]);
+    // Nothing more is due from the DJ, at any later song.
+    let session = dj.session.as_ref().unwrap();
+    let due = smartdj::step(&order, &order[120], 0, &session.sent, true);
+    assert_eq!(due, Step::Wait);
   }
 }
