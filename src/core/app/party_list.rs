@@ -122,6 +122,7 @@ impl App {
       next.extend(mixed.iter().filter_map(|item| match item {
         MixedNext::Spotify(at) => party_plan::wire_uri(rest.get(*at)?),
         MixedNext::Local { uri, .. } => party_plan::wire_uri(uri),
+        MixedNext::Named { track, .. } => party_plan::wire_uri(track.uri.as_deref()?),
       }));
     } else if let Some(sorted) = self.sorted_upcoming(party_plan::NEXT_MAX) {
       next.extend(

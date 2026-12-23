@@ -26,6 +26,10 @@
 //! always run this way in the window, setting or not. Why: Soloist resolves such a start as a
 //! one-song context (the song names it), so its shuffle has nothing to pick from and whatever
 //! follows is not the list.
+//!
+//! The list ends when the player shows, for a few ticks, a context or a device that is not its own
+//! (someone started something on a phone); a transfer made in the window takes it along. A list
+//! whose page was still loading grows while it plays ([`ListRest`]).
 use super::*;
 
 /// How long before a song's end the boundary acts, on top of one tick (as the mixed session).
@@ -34,6 +38,14 @@ const LEAD_MS: u64 = 150;
 const NATURAL_END_MS: u64 = 1_500;
 /// How long a start of ours may take to show before tracks are judged again.
 const START_PATIENCE: Duration = Duration::from_secs(10);
+/// How long after a start or a transfer of ours the player may still name the old context or device.
+const SETTLE: Duration = Duration::from_secs(10);
+/// Ticks in a row the player must be elsewhere before the list ends (as the mixed session).
+const FOREIGN_TICKS: u8 = 3;
+/// A player that is quiet this long after a song's end did not go on to the song it was handed.
+const STOPPED: Duration = Duration::from_secs(3);
+/// How many songs in a row may fail to play before the list gives up.
+const FAILED_MAX: u8 = 5;
 /// How many upcoming songs the Queue tab lists from the order.
 #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
 pub const PREVIEW_MAX: usize = 50;
@@ -55,6 +67,18 @@ pub struct SortedStart {
   /// song that plays and the one next song the session chose, never the list or its context.
   /// What the setting asks for; a list with no `context` is run so without it.
   pub controlled: bool,
+}
+
+/// The rows a started list still lacks: its page was loading. The window's own recipe of the shown
+/// order, kept here and read back by the runtime (`runtime/library_sync.rs`), which hands the
+/// longer list in as the pages arrive ([`App::sorted_grow`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListRest {
+  /// The page's key: a playlist's uri, or "liked".
+  pub list: String,
+  /// The table's sort (its column's number, ascending) and filter.
+  pub sort: (u8, bool),
+  pub query: String,
 }
 
 /// The player's repeat state, as the session needs it.
@@ -81,15 +105,46 @@ struct Session {
   /// Counts the songs seen; a boundary acts once per song.
   seq: u64,
   acted_seq: Option<u64>,
-  /// A start of ours that has not shown yet: the uri it aims at, the uri that played before it,
-  /// and when it was sent.
-  expect: Option<(String, Option<String>, Instant)>,
+  /// A start of ours that has not shown yet.
+  expect: Option<Expect>,
   /// A song of the own queue plays: the list's place stays.
   on_queued: bool,
   shuffle: bool,
   repeat: Repeat,
   /// The player gets one song at a time: see [`SortedStart::controlled`].
   controlled: bool,
+  /// The rows the list still lacks.
+  rest: Option<ListRest>,
+  /// The device it plays on, once seen; after a transfer of ours the one it goes to.
+  device: Option<String>,
+  /// Since a start or a transfer of ours: the player may still name what was before it.
+  settling: Option<Instant>,
+  /// A transfer of ours has not shown yet.
+  moving: bool,
+  foreign_ticks: u8,
+  /// The user pressed pause.
+  paused: bool,
+  /// The song was seen playing.
+  heard: bool,
+  /// Since when the player is quiet where a song should play.
+  silent: Option<Instant>,
+  /// Songs in a row that did not play.
+  failed: u8,
+  /// At the end of the song the player held the right next one and was left to go on.
+  left_to_player: bool,
+}
+
+/// A start of ours that has not shown yet.
+#[derive(Debug, Clone)]
+struct Expect {
+  target: String,
+  /// What the player may still report: the song before the first start that has not shown, and
+  /// the targets of the starts since (quick presses).
+  ///
+  /// Why all of them: with only the last target kept, the third of three quick presses took the
+  /// song that still played for a new pick and began again from there.
+  from: Vec<String>,
+  at: Instant,
 }
 
 /// Everything the sorted session keeps on `App` (private to this file).
@@ -117,6 +172,18 @@ struct Observation {
   lead_ms: u64,
   /// The next song the player itself reports for the song that plays; `None` when unknown.
   player_next: Option<Option<String>>,
+  /// The context and the device the last poll named, when it is about the song that plays.
+  context: Option<String>,
+  device: Option<String>,
+}
+
+/// Whether someone can have started `context` by hand (not the one song of a start of ours, nor
+/// what a player names its own autoplay).
+fn is_a_list(context: &str) -> bool {
+  ["playlist", "album", "artist", "show", "collection", "user"]
+    .iter()
+    .any(|kind| context.starts_with(&format!("spotify:{kind}:")))
+    || context == "spotify:collection"
 }
 
 /// The place after `index`: the next row, the first again under repeat all, else none.
@@ -195,7 +262,7 @@ fn next_random(state: &mut u64) -> u64 {
 }
 
 /// `rows` in a random order (Fisher-Yates).
-fn shuffled_rows(mut rows: Vec<usize>, state: &mut u64) -> Vec<usize> {
+pub(super) fn shuffled_rows(mut rows: Vec<usize>, state: &mut u64) -> Vec<usize> {
   for at in (1..rows.len()).rev() {
     let pick = (next_random(state) % (at as u64 + 1)) as usize;
     rows.swap(at, pick);
@@ -233,6 +300,29 @@ impl Session {
   /// The place that plays after the song at `index`, by the play order and the repeat state.
   fn next_pos(&self) -> Option<usize> {
     next_index(self.len(), self.index, self.repeat_all())
+  }
+
+  /// The player's own shuffle decides what follows.
+  fn player_decides(&self) -> bool {
+    self.shuffle && !self.controlled
+  }
+
+  /// A start of `target` goes out; `playing` is the song before it.
+  fn expects(&mut self, target: String, playing: Option<String>) {
+    let mut from = match self.expect.take() {
+      Some(before) => {
+        let mut from = before.from;
+        from.push(before.target);
+        from
+      }
+      None => playing.into_iter().collect(),
+    };
+    from.dedup();
+    self.expect = Some(Expect {
+      target,
+      from,
+      at: Instant::now(),
+    });
   }
 }
 
@@ -300,7 +390,18 @@ impl App {
       shuffle: snapshot.as_ref().is_some_and(|s| s.shuffle),
       repeat: repeat_of(snapshot.as_ref().and_then(|s| s.repeat)),
       controlled,
+      rest: None,
+      device: None,
+      settling: None,
+      moving: false,
+      foreign_ticks: 0,
+      paused: false,
+      heard: false,
+      silent: None,
+      failed: 0,
+      left_to_player: false,
     });
+    self.display_revisions.bump(DisplayDomain::Playback);
     // Under control a shuffle is ours: the list is drawn now, the started row first.
     let mut first = at;
     if controlled && self.sorted.session.as_ref().is_some_and(|s| s.shuffle) {
@@ -409,15 +510,20 @@ impl App {
     self.sorted_note_preview();
   }
 
+  /// The random state of the draws, seeded from the clock once.
+  pub(super) fn sorted_seed(&self) -> u64 {
+    if self.sorted.seed != 0 {
+      return self.sorted.seed;
+    }
+    std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map_or(1, |d| d.as_nanos() as u64)
+  }
+
   /// Under control with shuffle on, the play order is a random draw with the song that plays
   /// first; otherwise it is the list as shown, at the song that plays.
   fn sorted_reshuffle(&mut self, on: bool) {
-    if self.sorted.seed == 0 {
-      self.sorted.seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(1, |d| d.as_nanos() as u64);
-    }
-    let mut seed = self.sorted.seed;
+    let mut seed = self.sorted_seed();
     let Some(session) = self.sorted.session.as_mut() else {
       return;
     };
@@ -447,6 +553,103 @@ impl App {
     Some(session.uri_at(next).to_owned())
   }
 
+  /// The uri of the list's next song, where the session knows it.
+  pub(super) fn sorted_next(&self) -> Option<&str> {
+    let session = self.sorted.session.as_ref()?;
+    if session.player_decides() || session.repeat == Repeat::One {
+      return None;
+    }
+    session.next_pos().map(|next| session.uri_at(next))
+  }
+
+  /// The playlist or album a running list was started from. The player itself may name only the
+  /// one song it was given.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn sorted_context(&self) -> Option<&str> {
+    self.sorted.session.as_ref()?.context.as_deref()
+  }
+
+  /// The list that just started has more rows than its page had loaded.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn sorted_expect_rest(&mut self, rest: ListRest) {
+    if let Some(session) = self.sorted.session.as_mut() {
+      session.rest = Some(rest);
+    }
+  }
+
+  /// What the running list still lacks, if anything.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn sorted_rest(&self) -> Option<&ListRest> {
+    self.sorted.session.as_ref()?.rest.as_ref()
+  }
+
+  /// More rows of the running list are there: `tracks` is the list as shown now, `whole` when
+  /// nothing is missing any more. What played and the next song stay; under a shuffle of ours
+  /// only the rest is drawn again. A list that got shorter (its page started over) or lost the
+  /// song that plays is left out.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn sorted_grow(&mut self, tracks: Vec<TrackInfo>, whole: bool) {
+    let handed_before = self.sorted_handed_next();
+    let mut seed = self.sorted_seed();
+    let Some(session) = self.sorted.session.as_mut() else {
+      return;
+    };
+    if whole {
+      session.rest = None;
+    }
+    if tracks.len() <= session.tracks.len() {
+      return;
+    }
+    // Every row of the old order in the new list: the same copy of a song that stands twice.
+    let mut places: std::collections::HashMap<&str, std::collections::VecDeque<usize>> =
+      std::collections::HashMap::new();
+    for (row, track) in tracks.iter().enumerate() {
+      places.entry(uri_of(track)).or_default().push_back(row);
+    }
+    let moved: Vec<Option<usize>> = session
+      .tracks
+      .iter()
+      .map(|track| {
+        places
+          .get_mut(uri_of(track))
+          .and_then(|rows| rows.pop_front())
+      })
+      .collect();
+    let Some(current) = moved[session.row_at(session.index)] else {
+      return;
+    };
+    let (order, index) = if session.shuffle && session.controlled {
+      let kept = &session.order[..(session.index + 2).min(session.len())];
+      let mut order: Vec<usize> = kept.iter().filter_map(|&row| moved[row]).collect();
+      let index = order.iter().position(|&row| row == current).unwrap_or(0);
+      let held: HashSet<usize> = order.iter().copied().collect();
+      let rest = (0..tracks.len())
+        .filter(|row| !held.contains(row))
+        .collect();
+      order.extend(shuffled_rows(rest, &mut seed));
+      (order, index)
+    } else {
+      ((0..tracks.len()).collect(), current)
+    };
+    log::info!(
+      "[sorted] the list grew from {} to {}",
+      session.tracks.len(),
+      tracks.len()
+    );
+    session.tracks = std::sync::Arc::new(tracks);
+    session.order = std::sync::Arc::new(order);
+    session.index = index;
+    self.sorted.seed = seed;
+    self.queue_push_pending |= self.sorted_handed_next() != handed_before;
+    self.sorted_note_preview();
+  }
+
+  /// A transfer of ours is on its way: the next song is handed to the device it goes to.
+  pub(super) fn sorted_is_moving(&self) -> bool {
+    let session = self.sorted.session.as_ref();
+    session.is_some_and(|s| s.moving && s.settling.is_some_and(|at| at.elapsed() < SETTLE))
+  }
+
   /// Whether a list plays in the window's order.
   pub(super) fn sorted_runs(&self) -> bool {
     self.sorted.session.is_some()
@@ -474,11 +677,8 @@ impl App {
     session.last_uri = Some(uri.to_owned());
     session.last_remaining = None;
     session.seq += 1;
-    if session
-      .expect
-      .as_ref()
-      .is_some_and(|(target, ..)| target == uri)
-    {
+    session.heard = true;
+    if session.expect.as_ref().is_some_and(|e| e.target == uri) {
       session.expect = None;
     }
   }
@@ -486,7 +686,7 @@ impl App {
   /// The own queue starts `head` itself: until it shows, the list judges nothing.
   pub(super) fn sorted_note_queue_start(&mut self, head: &str) {
     if let Some(session) = self.sorted.session.as_mut() {
-      session.expect = Some((head.to_owned(), session.last_uri.clone(), Instant::now()));
+      session.expects(head.to_owned(), session.last_uri.clone());
     }
   }
 
@@ -515,20 +715,24 @@ impl App {
     }
     let uri = session.uri_at(at).to_owned();
     let row = session.row_at(at);
-    let from = session.last_uri.clone().or(playing);
+    session.expects(uri.clone(), session.last_uri.clone().or(playing));
     session.index = at;
     session.last_uri = Some(uri.clone());
     session.last_remaining = None;
     session.seq += 1;
     session.acted_seq = None;
     session.on_queued = false;
-    session.expect = Some((uri.clone(), from, Instant::now()));
+    session.heard = false;
+    session.paused = false;
+    session.silent = None;
+    session.left_to_player = false;
+    session.foreign_ticks = 0;
+    if !session.moving {
+      // The start may take the sound to another device.
+      session.device = None;
+      session.settling = Some(Instant::now());
+    }
     let controlled = session.controlled;
-    let uris: Vec<String> = session
-      .tracks
-      .iter()
-      .map(|t| uri_of(t).to_owned())
-      .collect();
     let context = session.context.clone();
     let sort = session.sort.clone();
     // Our own start: it does not end the session, and one at a boundary leaves a pending
@@ -541,6 +745,8 @@ impl App {
       // The new play may drop the player's queue: hand the next song again once it shows.
       self.queue_group_is_unknown();
     } else {
+      let tracks = self.sorted.session.iter().flat_map(|s| s.tracks.iter());
+      let uris: Vec<String> = tracks.map(|t| uri_of(t).to_owned()).collect();
       match context {
         Some(context) => self.start_playback_uris_in_context(context, uris, Some(row), sort),
         None => self.start_playback_uris(uris, Some(row)),
@@ -554,29 +760,43 @@ impl App {
   }
 
   pub(super) fn sorted_end(&mut self, why: &str) {
+    let delegating = self.queue_delegating();
     if let Some(session) = self.sorted.session.take() {
       log::info!("[sorted] the session ends: {why}");
       if session.controlled {
         // The handed next song is no longer ours: the push takes it out of the player's queue.
         self.queue_push_pending = true;
+        if delegating && !self.queue_delegating() {
+          // Only the list gave the app a say on this device: the push would wait for ever.
+          self.queue_take_back();
+        }
       }
+      self.display_revisions.bump(DisplayDomain::Playback);
       self.sorted_note_preview();
     }
   }
 
-  /// A start that is not the session's own ends it (called from `dispatch`).
+  /// A start that is not the session's own ends it (called from `dispatch`). A transfer takes the
+  /// list along: its next song is handed again once the new device plays.
   pub(super) fn sorted_note_dispatch(&mut self, event: &IoEvent) {
-    if self.sorted.session.is_none() || self.sorted.own_dispatch {
+    if self.sorted.own_dispatch {
       return;
     }
-    let why = match event {
-      IoEvent::StartPlayback(context, uris, _) if context.is_some() || uris.is_some() => {
-        "another start"
-      }
-      IoEvent::TransferPlaybackToDevice(..) => "device change",
-      _ => return,
+    let Some(session) = self.sorted.session.as_mut() else {
+      return;
     };
-    self.sorted_end(why);
+    match event {
+      IoEvent::StartPlayback(None, None, _) => session.paused = false,
+      IoEvent::StartPlayback(..) => self.sorted_end("another start"),
+      IoEvent::PausePlayback => session.paused = true,
+      IoEvent::TransferPlaybackToDevice(device, _) => {
+        session.device = Some(device.clone());
+        session.settling = Some(Instant::now());
+        session.moving = true;
+        self.queue_group_is_unknown();
+      }
+      _ => {}
+    }
   }
 
   /// Runs on every tick: watches the song that plays and keeps the order.
@@ -629,7 +849,147 @@ impl App {
       repeat: repeat_of(s.repeat),
       lead_ms: LEAD_MS + self.user_config.behavior.tick_rate_milliseconds,
       player_next,
+      context: s.context_uri.clone().filter(|_| consistent),
+      device: self
+        .cached_playback_device_id()
+        .filter(|_| consistent)
+        .map(str::to_owned),
     }
+  }
+
+  /// Whether the player is where this list is not: someone else started something, or took the
+  /// sound to another device. The list ends when that lasts; until then nothing is judged.
+  ///
+  /// Why: a song of the Liked Songs is easily in the album someone plays on a phone, and the list
+  /// took the album over at that song's end.
+  fn sorted_is_elsewhere(&mut self, obs: &Observation, now: Instant, queued: bool) -> bool {
+    let Some(session) = self.sorted.session.as_mut() else {
+      return false;
+    };
+    if obs.context.is_none() && obs.device.is_none() {
+      return false;
+    }
+    let context = obs.context.as_deref();
+    let context = context.is_some_and(|c| is_a_list(c) && session.context.as_deref() != Some(c));
+    let device = session.device.is_some() && obs.device.is_some() && session.device != obs.device;
+    if let Some(since) = session.settling {
+      let over = now.saturating_duration_since(since) >= SETTLE;
+      if (context || device) && !over {
+        return false;
+      }
+      session.settling = None;
+      session.moving = false;
+      if over {
+        session.device = None;
+      }
+      return false;
+    }
+    if session.device.is_none() {
+      session.device.clone_from(&obs.device);
+    }
+    if !(context || device) || session.on_queued || queued {
+      session.foreign_ticks = 0;
+      return false;
+    }
+    session.foreign_ticks += 1;
+    if session.foreign_ticks >= FOREIGN_TICKS {
+      self.sorted_end(if device {
+        "another device plays"
+      } else {
+        "another context plays"
+      });
+    }
+    true
+  }
+
+  /// Whether the player can be judged by what it does not play: Soloist is there, and no start
+  /// waits for it.
+  fn sorted_player_is_there(&self) -> bool {
+    #[cfg(feature = "streaming")]
+    if self.pending_start_playback.is_some() {
+      return false;
+    }
+    #[cfg(feature = "soloist")]
+    if self.soloist_engine_selected() && !self.another_device_is_active() {
+      return self
+        .soloist_link()
+        .is_some_and(|link| link.snapshot().logged_in);
+    }
+    true
+  }
+
+  /// The song at the list's place did not play: the one after it starts. Gives up after a few in
+  /// a row.
+  ///
+  /// Why: the player holds one song and its next, so after one it cannot play (no longer
+  /// available) it has nothing to go on with.
+  fn sorted_step_on(&mut self) {
+    let Some(session) = self.sorted.session.as_mut() else {
+      return;
+    };
+    session.failed += 1;
+    let next = session.next_pos();
+    if session.failed >= FAILED_MAX {
+      self.sorted_end("the songs do not play");
+      let message = "The next songs could not be played: the list stopped";
+      self.set_status_message(message.to_owned(), 6);
+    } else if let Some(next) = next {
+      log::info!("[sorted] a song did not play: place {next} starts");
+      self.sorted_start_at(next, true);
+    } else {
+      self.sorted_end("its last song did not play");
+    }
+  }
+
+  /// The player is quiet where a song of the list should play: after a while the list steps over
+  /// that song. Returns whether it did.
+  fn sorted_steps_over_silence(&mut self, obs: &Observation, now: Instant) -> bool {
+    let there = self.sorted_player_is_there();
+    let waits = !self.native_queue.is_empty() || self.context_switch.is_some();
+    let Some(session) = self.sorted.session.as_mut() else {
+      return false;
+    };
+    let same = obs.uri.is_none() || obs.uri == session.last_uri;
+    if obs.playing && obs.uri.is_some() && same {
+      session.heard = true;
+      session.failed = 0;
+    }
+    let ended = session.acted_seq == Some(session.seq);
+    let quiet = same && !obs.playing && !session.paused && there && !waits;
+    if !quiet || session.repeat == Repeat::One || (ended && !session.left_to_player) {
+      session.silent = None;
+      return false;
+    }
+    let patience = match (ended, session.heard) {
+      (true, _) => STOPPED,
+      (false, false) => START_PATIENCE,
+      // Paused somewhere else.
+      (false, true) => {
+        session.silent = None;
+        return false;
+      }
+    };
+    let since = *session.silent.get_or_insert(now);
+    if now.saturating_duration_since(since) < patience {
+      return false;
+    }
+    if ended {
+      // The song it was handed is the one that does not play.
+      session.index = session.next_pos().unwrap_or(session.index);
+    }
+    self.sorted_step_on();
+    true
+  }
+
+  /// The list is over and the player went on by itself: it is stopped.
+  fn sorted_stop_after_last(&mut self) {
+    self.sorted_end("the list is over");
+    #[cfg(feature = "streaming")]
+    if self.is_native_streaming_active_for_playback() {
+      self.pause_native_playback();
+      return;
+    }
+    self.dispatch(IoEvent::PausePlayback);
   }
 
   fn sorted_apply(&mut self, obs: &Observation, now: Instant) {
@@ -678,12 +1038,12 @@ impl App {
     let Some(session) = self.sorted.session.as_mut() else {
       return;
     };
-    if let Some((target, from, at)) = session.expect.clone() {
+    if let Some(expect) = session.expect.clone() {
       match obs.uri.as_deref() {
-        Some(uri) if uri == target => session.expect = None,
-        // The song before the start, or nothing yet: wait for the start to show.
+        Some(uri) if uri == expect.target => session.expect = None,
+        // A song before the start, or nothing yet: wait for the start to show.
         None => {}
-        Some(uri) if from.as_deref() == Some(uri) => {}
+        Some(uri) if expect.from.iter().any(|from| from == uri) => {}
         Some(uri) => {
           // Another song: a place of the list (the player's own doing) is followed; a song the
           // list does not hold is the target as the player relinked it.
@@ -695,15 +1055,40 @@ impl App {
         }
       }
       if session.expect.is_some() {
-        if now.saturating_duration_since(at) < START_PATIENCE {
+        if now.saturating_duration_since(expect.at) < START_PATIENCE {
+          return;
+        }
+        let of_list = session.uri_at(session.index) == expect.target;
+        let plays_on = obs.playing
+          && obs
+            .uri
+            .as_deref()
+            .is_some_and(|uri| session.find_near(uri, 0).is_some());
+        if of_list && !plays_on && !session.paused {
+          if self.sorted_player_is_there() {
+            if let Some(session) = self.sorted.session.as_mut() {
+              // The failed start is over; what it left behind may still be reported.
+              if let Some(expect) = session.expect.as_mut() {
+                expect.from.extend(obs.uri.clone());
+              }
+            }
+            self.sorted_step_on();
+          }
           return;
         }
         log::info!("[sorted] the start did not show: judging songs again");
         session.expect = None;
       }
     }
+    let queued = queued_head.is_some() && queued_head == obs.uri;
+    if self.sorted_is_elsewhere(obs, now, queued) {
+      return;
+    }
+    let Some(session) = self.sorted.session.as_mut() else {
+      return;
+    };
     // A shuffle of the player's own (normal mode): it decides, the session only watches.
-    if session.shuffle && !session.controlled {
+    if session.player_decides() {
       if let Some(uri) = obs.uri.as_deref() {
         if session.last_uri.as_deref() != Some(uri) {
           match session.find_near(uri, session.index) {
@@ -719,7 +1104,10 @@ impl App {
       }
       return;
     }
-    let Some(uri) = obs.uri.clone() else {
+    if self.sorted_steps_over_silence(obs, now) {
+      return;
+    }
+    let (Some(uri), Some(session)) = (obs.uri.clone(), self.sorted.session.as_mut()) else {
       return;
     };
     if session.last_uri.as_deref() != Some(uri.as_str()) {
@@ -730,6 +1118,8 @@ impl App {
         .is_some_and(|remaining| remaining <= NATURAL_END_MS.max(obs.lead_ms));
       session.last_uri = Some(uri.clone());
       session.last_remaining = None;
+      session.heard = obs.playing;
+      session.silent = None;
       if queued_head.as_deref() == Some(uri.as_str()) {
         session.on_queued = true;
         return;
@@ -749,6 +1139,13 @@ impl App {
         // the right one starts at once.
         log::info!("[sorted] fallback: the player went on to another song than the list's next");
         self.sorted_start_at(next, true);
+        return;
+      } else if natural
+        && expected.is_none()
+        && session.repeat == Repeat::Off
+        && self.context_switch.is_none()
+      {
+        self.sorted_stop_after_last();
         return;
       } else if let Some(found) = session.find_near(&uri, session.index) {
         // A song of the list picked on purpose (a phone, the player's own queue view).
@@ -781,7 +1178,8 @@ impl App {
       return;
     };
     let expected = session.uri_at(next).to_owned();
-    if player_follows(obs.player_next.clone(), &expected) {
+    session.left_to_player = player_follows(obs.player_next.clone(), &expected);
+    if session.left_to_player {
       return;
     }
     log::info!(
@@ -801,7 +1199,12 @@ impl App {
     let Some(session) = self.sorted.session.as_ref() else {
       return false;
     };
-    if session.shuffle && !session.controlled {
+    // The list the user asked for next goes before this one's next song.
+    if key == MixedTransport::Next && !queue_first && self.context_switch.is_some() {
+      self.start_pending_context_switch();
+      return true;
+    }
+    if session.player_decides() {
       return false;
     }
     let len = session.len();
@@ -838,7 +1241,7 @@ impl App {
   #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
   pub fn sorted_upcoming(&self, max: usize) -> Option<Vec<(usize, TrackInfo)>> {
     let session = self.sorted.session.as_ref()?;
-    if (session.shuffle && !session.controlled) || session.repeat == Repeat::One {
+    if session.player_decides() || session.repeat == Repeat::One {
       return None;
     }
     let mut out = Vec::new();
@@ -956,6 +1359,8 @@ mod tests {
       repeat: Repeat::Off,
       lead_ms: 400,
       player_next: next.map(|next| next.map(uri)),
+      context: None,
+      device: None,
     }
   }
 
@@ -1485,5 +1890,192 @@ mod tests {
       app.queue_push_pending,
       "the right next song is handed again"
     );
+  }
+  /// Moves on by `seconds` with the player reporting `observation`.
+  fn see_after(app: &mut App, observation: &Observation, seconds: u64) {
+    app.sorted_apply(observation, Instant::now() + Duration::from_secs(seconds));
+  }
+
+  #[test]
+  fn three_quick_nexts_play_the_third_following_song() {
+    let (mut app, rx) = controlled(&["a", "b", "c", "d", "e"], 0);
+    see(&mut app, obs("a", 60_000, None));
+    starts(&rx);
+    for _ in 0..3 {
+      assert!(app.sorted_transport(MixedTransport::Next));
+      // The player still reports the first song: no start has shown yet.
+      see(&mut app, obs("a", 59_000, None));
+    }
+    assert_eq!(
+      starts(&rx).last().map(|s| s.1.clone()),
+      Some(vec![uri("d")])
+    );
+    // The player takes them one after the other.
+    see(&mut app, obs("b", 60_000, None));
+    see(&mut app, obs("d", 60_000, None));
+    assert_eq!(app.delegated_queue_uris(), vec![uri("e")]);
+  }
+
+  #[test]
+  fn a_list_someone_else_starts_ends_ours_and_the_one_song_context_does_not() {
+    let (mut app, rx) = controlled(&["a", "b", "c"], 0);
+    let mut own = obs("a", 60_000, None);
+    own.context = Some(uri("a"));
+    own.device = Some("here".to_owned());
+    for _ in 0..5 {
+      see(&mut app, own.clone());
+    }
+    assert!(app.sorted_runs());
+    starts(&rx);
+    // The same song, played from an album on the phone.
+    let mut album = own.clone();
+    album.context = Some("spotify:album:x".to_owned());
+    see(&mut app, album.clone());
+    see(&mut app, own.clone());
+    see(&mut app, album.clone());
+    see(&mut app, album.clone());
+    assert!(app.sorted_runs(), "not for a report or two");
+    see(&mut app, album.clone());
+    assert!(!app.sorted_runs());
+    album.remaining_ms = Some(300);
+    see(&mut app, album);
+    assert!(starts(&rx).is_empty(), "the album goes on by itself");
+  }
+
+  #[test]
+  fn another_device_ends_the_list_but_a_transfer_of_ours_takes_it_along() {
+    let on = |device: &str| {
+      let mut seen = obs("a", 60_000, None);
+      seen.device = Some(device.to_owned());
+      seen
+    };
+    let (mut app, _rx) = controlled(&["a", "b", "c"], 0);
+    see(&mut app, on("here"));
+    see(&mut app, on("here"));
+    app.dispatch(IoEvent::TransferPlaybackToDevice("phone".to_owned(), true));
+    for _ in 0..5 {
+      see(&mut app, on("here"));
+    }
+    assert!(app.sorted_is_moving(), "not there yet");
+    for _ in 0..5 {
+      see(&mut app, on("phone"));
+    }
+    assert!(app.sorted_runs() && !app.sorted_is_moving());
+    assert_eq!(app.delegated_queue_uris(), vec![uri("b")]);
+    // Someone takes it to a third device.
+    for _ in 0..3 {
+      see(&mut app, on("tv"));
+    }
+    assert!(!app.sorted_runs());
+  }
+
+  #[test]
+  fn a_song_that_does_not_play_is_stepped_over_and_a_whole_row_of_them_ends_the_list() {
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let (mut app, rx) = controlled(&names, 0);
+    see(&mut app, obs("a", 60_000, None));
+    starts(&rx);
+    // The player holds "b" and is left to go on to it, but it cannot play it.
+    see(&mut app, obs("a", 300, Some(Some("b"))));
+    let mut quiet = obs("a", 0, Some(None));
+    quiet.playing = false;
+    see(&mut app, quiet.clone());
+    see_after(&mut app, &quiet, 1);
+    assert!(starts(&rx).is_empty());
+    see_after(&mut app, &quiet, 4);
+    assert_eq!(starts(&rx), vec![(false, vec![uri("c")], Some(0))]);
+    // That start brings nothing either, and so on.
+    let mut tried = Vec::new();
+    for _ in 0..10 {
+      see_after(&mut app, &quiet, 11);
+      tried.extend(starts(&rx).into_iter().map(|s| s.1[0].clone()));
+    }
+    assert_eq!(tried, ["d", "e", "f"].map(uri));
+    assert!(!app.sorted_runs());
+    assert!(app.status_message().is_some());
+  }
+
+  #[test]
+  fn a_paused_song_is_no_song_that_does_not_play() {
+    let (mut app, rx) = controlled(&["a", "b"], 0);
+    see(&mut app, obs("a", 60_000, None));
+    starts(&rx);
+    let mut paused = obs("a", 60_000, None);
+    paused.playing = false;
+    for seconds in [0, 5, 60, 600] {
+      see_after(&mut app, &paused, seconds);
+    }
+    assert!(starts(&rx).is_empty() && app.sorted_runs());
+  }
+
+  #[test]
+  fn the_player_is_stopped_when_it_goes_on_after_the_lists_last_song() {
+    let (mut app, rx) = controlled(&["a", "b"], 1);
+    see(&mut app, obs("b", 60_000, None));
+    see(&mut app, obs("b", 300, Some(None)));
+    while rx.try_recv().is_ok() {}
+    // Spotify's autoplay.
+    see(&mut app, obs("auto", 180_000, None));
+    assert!(rx.try_iter().any(|e| matches!(e, IoEvent::PausePlayback)));
+    assert!(!app.sorted_runs());
+  }
+
+  #[test]
+  fn a_pending_switch_starts_at_next() {
+    let (mut app, rx) = controlled(&["a", "b"], 0);
+    see(&mut app, obs("a", 60_000, None));
+    app.request_context_switch("spotify:playlist:next".to_owned(), "Next".to_owned());
+    while rx.try_recv().is_ok() {}
+    assert!(app.sorted_transport(MixedTransport::Next));
+    assert!(rx.try_iter().any(|event| matches!(
+      event,
+      IoEvent::StartPlayback(Some(context), _, _) if context == "spotify:playlist:next"
+    )));
+    assert!(!app.sorted_runs() && app.pending_context_switch().is_none());
+  }
+
+  #[test]
+  fn a_list_grows_while_it_plays_and_goes_on_with_the_new_rows() {
+    let (mut app, _rx) = controlled(&["c", "b"], 1);
+    app.sorted_expect_rest(ListRest {
+      list: "liked".to_owned(),
+      sort: (0, true),
+      query: String::new(),
+    });
+    see(&mut app, obs("b", 60_000, None));
+    assert!(app.delegated_queue_uris().is_empty());
+    // Sorted, a later page lands between the rows and after them.
+    app.queue_push_pending = false;
+    app.sorted_grow(list(&["d", "c", "b", "a"]), false);
+    assert_eq!(app.delegated_queue_uris(), vec![uri("a")]);
+    assert!(app.queue_push_pending && app.sorted_rest().is_some());
+    app.sorted_grow(list(&["d", "c", "b", "a", "z"]), true);
+    assert_eq!(app.delegated_queue_uris(), vec![uri("a")]);
+    assert!(app.sorted_rest().is_none());
+  }
+
+  #[test]
+  fn a_shuffled_list_that_grows_keeps_what_played_and_the_next_song_and_plays_all_once() {
+    let (mut app, _rx) = controlled(&["a", "b", "c", "d", "e"], 0);
+    app.sorted.seed = 7;
+    let seen = |uri: &str| {
+      let mut seen = obs(uri.trim_start_matches("spotify:track:"), 60_000, None);
+      seen.shuffle = true;
+      seen
+    };
+    see(&mut app, seen("a"));
+    let second = app.delegated_queue_uris()[0].clone();
+    see(&mut app, seen(&second));
+    let third = app.delegated_queue_uris()[0].clone();
+    let names = ["n1", "a", "b", "n2", "c", "d", "e", "n3", "n4"];
+    app.sorted_grow(list(&names), true);
+    let order = app.sorted_order().expect("a session");
+    assert_eq!(order[..3], [uri("a"), second, third.clone()]);
+    assert_eq!(app.delegated_queue_uris(), vec![third]);
+    let mut every = order;
+    every.sort();
+    let mut want = names.map(uri).to_vec();
+    want.sort();
+    assert_eq!(every, want);
   }
 }

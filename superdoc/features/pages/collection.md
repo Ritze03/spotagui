@@ -22,7 +22,7 @@ Action row (`actions`, wrapped, filter pushed to the right edge when 262 px (`FI
 | Control | Sends |
 | --- | --- |
 | Play | `play_all(view, false)`: `Action::PlayContext { uri: view.context_uri(), offset: None }`; Liked has no context so it plays its URIs (`table::play`) |
-| Shuffle (not for shows) | `Action::SetShuffle(true)`, then the same play |
+| Shuffle (not for shows) | `Action::SetShuffle(true)`, then the same play; a list with no context from a random row |
 | Pin (own playlists only) | `Action::SetPlaylistPinned { uri, pinned: !pinned }`; tooltip "Pin to Home and Library" / "Unpin" |
 | Heart (album, show) | `save_command`: `SaveAlbum`/`UnsaveAlbum`, `SaveShow`/`UnsaveShow` |
 | Follow / Following pill (artist) | `save_command`: `FollowArtist(id)` / `UnfollowArtist(id)` ([artist.md](artist.md)) |

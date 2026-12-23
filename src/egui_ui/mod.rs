@@ -26,7 +26,7 @@ mod nav;
 mod now;
 mod offline;
 mod onboarding;
-mod pages;
+pub(crate) mod pages;
 mod pagescroll;
 mod prefs;
 pub mod publish;

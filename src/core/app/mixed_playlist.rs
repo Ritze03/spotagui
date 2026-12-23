@@ -132,6 +132,15 @@ struct Session {
   order: Arc<Vec<Entry>>,
   /// A sorted or filtered view: its `sorting.criteria`.
   shown: Option<Option<String>>,
+  /// The rows of a sorted or filtered view as the table shows them, and which of them each place
+  /// of `order` is. A shuffle draws `order` anew from these rows, and off goes back to them.
+  ///
+  /// Why not the player's shuffle: the player holds the playlist, not the view. A filtered list
+  /// went on with songs the filter had hidden, and the Queue tab named others than what played.
+  table: Option<(Arc<Vec<Entry>>, Vec<usize>)>,
+  /// The songs of that view by uri, for the Queue tab.
+  names: std::collections::HashMap<String, TrackInfo>,
+  seed: u64,
   /// The last known place in the order (the last context song while a queued song plays).
   index: usize,
   phase: Phase,
@@ -212,8 +221,47 @@ impl Session {
   fn set_shuffle(&mut self, on: bool) {
     if self.shuffle != on {
       self.line.cut_ahead();
+      self.shuffle = on;
+      self.draw();
     }
-    self.shuffle = on;
+  }
+
+  /// The next song of a shuffle is rolled at the boundary, or picked by the player. In a sorted
+  /// or filtered view it is not: the view's own draw is walked in order.
+  fn rolls(&self) -> bool {
+    self.shuffle && self.table.is_none()
+  }
+
+  /// Lays a sorted or filtered view out for the shuffle state: a random draw with the song that
+  /// plays first, or the rows as shown.
+  fn draw(&mut self) {
+    let Some((table, rows)) = self.table.as_mut() else {
+      return;
+    };
+    let on_entry = match &self.phase {
+      Phase::Local { entry, .. } => *entry,
+      Phase::Spotify => None,
+    };
+    let place = on_entry.unwrap_or(self.index);
+    let Some(&row) = rows.get(place) else {
+      return;
+    };
+    let mut order: Vec<usize> = (0..table.len()).collect();
+    let mut index = row;
+    if self.shuffle {
+      order.retain(|&other| other != row);
+      order = super::sorted_play::shuffled_rows(order, &mut self.seed);
+      order.insert(0, row);
+      index = 0;
+    }
+    self.order = Arc::new(order.iter().map(|&at| table[at].clone()).collect());
+    *rows = order;
+    self.index = index;
+    if let Phase::Local { entry, .. } = &mut self.phase {
+      *entry = entry.map(|_| index);
+    }
+    self.played.clear();
+    self.line = plan::Line::default();
   }
 }
 
@@ -366,7 +414,7 @@ struct PreviewKey {
 }
 
 /// One upcoming song of the playlist's continuation in the Queue tab.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MixedNext {
   /// The item of Spotify's upcoming list at this index.
   Spotify(usize),
@@ -377,6 +425,9 @@ pub enum MixedNext {
     uri: String,
     file: String,
   },
+  /// A Spotify song of a sorted or filtered view that the player's list does not hold there: its
+  /// place in the order and the song.
+  Named { entry: usize, track: Box<TrackInfo> },
 }
 
 /// Everything the mixed playlist keeps on `App` (private; `core/app/mixed_playlist.rs` only).
@@ -384,6 +435,8 @@ pub enum MixedNext {
 pub(super) struct MixedState {
   /// The runtime has a local library to match entries against. Without one nothing is read.
   library_ready: bool,
+  /// The context of the last start sent, if it had one.
+  starting: Option<String>,
   /// The orders of the last playlists, the oldest first (at most [`CACHE_MAX`]).
   cache: Vec<Orders>,
   session: Option<Session>,
@@ -448,6 +501,7 @@ impl Default for MixedState {
   fn default() -> Self {
     Self {
       library_ready: false,
+      starting: None,
       cache: Vec::new(),
       session: None,
       want_read: None,
@@ -855,10 +909,24 @@ impl App {
       crate::infra::media_metadata::raw_playback_snapshot(self)
         .map_or(self.runtime_state.shuffle_enabled, |s| s.shuffle)
     });
-    let session = Session {
+    let shown = play.shown.is_some();
+    let mut seed = self.sorted_seed();
+    let mut start = start;
+    if shown && shuffle && play.target == Target::First {
+      let rows = (0..order.len()).filter(|&at| order[at].is_playable());
+      start = super::sorted_play::shuffled_rows(rows.collect(), &mut seed)[0];
+    }
+    let mut session = Session {
       playlist: play.playlist.clone(),
       order: Arc::clone(&order),
       shown: play.shown.clone(),
+      table: shown.then(|| (Arc::clone(&order), (0..order.len()).collect())),
+      names: if shown {
+        self.mixed_names(&order)
+      } else {
+        std::collections::HashMap::new()
+      },
+      seed,
       index: start,
       phase: Phase::Spotify,
       played: HashSet::new(),
@@ -883,9 +951,14 @@ impl App {
       failed_starts: 0,
       off_context: false,
     };
+    if shuffle {
+      session.draw();
+      start = session.index;
+    }
+    let order = Arc::clone(&session.order);
     // A whole-playlist start with shuffle on begins at a random song: nothing to aim at, and no
     // local song comes first.
-    let aimed = !(matches!(play.target, Target::First) && shuffle);
+    let aimed = shown || !(matches!(play.target, Target::First) && shuffle);
     let local_start = aimed && order[start].is_local();
     log::info!(
       "[mixed] start: entry {start} of {}, {}",
@@ -904,37 +977,74 @@ impl App {
     }
   }
 
+  /// The songs of `order` the open table can name.
+  fn mixed_names(&self, order: &[Entry]) -> std::collections::HashMap<String, TrackInfo> {
+    let wanted: HashSet<&str> = order.iter().map(|entry| entry.uri.as_str()).collect();
+    let tracks = self.track_table.tracks.iter();
+    tracks
+      .filter_map(|track| Some((track.uri.clone()?, track)))
+      .filter(|(uri, _)| wanted.contains(uri.as_str()))
+      .map(|(uri, track)| (uri, track.clone()))
+      .collect()
+  }
+
+  /// A sorted or filtered view with no local song to insert: its Spotify songs play as a sorted
+  /// list, the button from the first (a random one in a shuffle), a row from that row.
+  fn mixed_plain_shown(&mut self, play: &MixedPlay, sort: &Option<String>, order: &[Entry]) {
+    let spotify = |entries: &[Entry]| -> Vec<String> {
+      let entries = entries.iter().filter(|e| e.kind == Kind::Spotify);
+      entries.map(|e| e.uri.clone()).collect()
+    };
+    let uris = spotify(order);
+    let offset = match &play.target {
+      Target::First => {
+        let shuffle = play.shuffle.unwrap_or_else(|| self.mixed_shuffle_now());
+        let rows = (0..uris.len()).collect();
+        let mut seed = self.sorted_seed();
+        let drawn = super::sorted_play::shuffled_rows(rows, &mut seed);
+        drawn.first().copied().filter(|_| shuffle).unwrap_or(0)
+      }
+      Target::Entry { uri, position, .. } => position
+        .filter(|&at| order.get(at).is_some_and(|e| &e.uri == uri))
+        .map(|at| spotify(&order[..at]).len())
+        .or_else(|| uris.iter().position(|u| u == uri))
+        .unwrap_or(0),
+    };
+    let names = self.mixed_names(order);
+    let table = self.track_table.tracks.iter();
+    // The player knows a sort of the playlist, never a filter: that one is ours to keep.
+    let filtered = uris.len() < table.filter(|track| track.uri.is_some()).count();
+    self.sorted_play(SortedStart {
+      context: Some(play.playlist.clone()),
+      tracks: uris
+        .iter()
+        .map(|uri| {
+          let named = names.get(uri).cloned();
+          named.unwrap_or_else(|| super::party_list::unnamed_track(uri))
+        })
+        .collect(),
+      offset,
+      sort: sort.clone(),
+      controlled: filtered,
+    });
+  }
+
   /// A start with no mixed session: what the window would have sent before.
   fn mixed_plain_start(&mut self, play: &MixedPlay) {
     // A plain start is a start of something else: an older session is over.
     self.mixed_end("a plain start");
+    if let (Some(sort), Some(order), Target::First | Target::Entry { file: None, .. }) =
+      (&play.shown, &play.order, &play.target)
+    {
+      self.mixed_plain_shown(play, sort, order);
+      return;
+    }
     self.mixed.own_dispatch = true;
     match &play.target {
       Target::First => self.start_playback_context(play.playlist.clone(), None),
-      Target::Entry {
-        uri,
-        file,
-        position,
-      } => {
+      Target::Entry { uri, file, .. } => {
         if let Some(file) = file {
           self.start_playback_uris(vec![file.clone()], Some(0));
-        } else if let (Some(sort), Some(order)) = (&play.shown, &play.order) {
-          // A sorted or filtered list: the Spotify songs in the shown order, from this one.
-          let spotify: Vec<String> = order
-            .iter()
-            .filter(|e| e.kind == Kind::Spotify)
-            .map(|e| e.uri.clone())
-            .collect();
-          let before = position
-            .filter(|&at| order.get(at).is_some_and(|e| &e.uri == uri))
-            .map(|at| {
-              order[..at]
-                .iter()
-                .filter(|e| e.kind == Kind::Spotify)
-                .count()
-            })
-            .or_else(|| spotify.iter().position(|u| u == uri));
-          self.start_playback_uris_in_context(play.playlist.clone(), spotify, before, sort.clone());
         } else if uri.starts_with("spotify:track:") || uri.starts_with("spotify:episode:") {
           self.start_playback_track_in_context(play.playlist.clone(), uri.clone());
         }
@@ -1137,6 +1247,11 @@ impl App {
       self.mixed_note_shuffle(*on);
       return;
     }
+    if let IoEvent::StartPlayback(context, uris, _) = event {
+      if context.is_some() || uris.is_some() {
+        self.mixed.starting.clone_from(context);
+      }
+    }
     if self.mixed.session.is_none() && self.mixed.pending.is_none() {
       return;
     }
@@ -1273,6 +1388,9 @@ impl App {
       return None;
     }
     let on_file = matches!(session.phase, Phase::Local { .. });
+    if session.table.is_some() {
+      return Some(Self::mixed_upcoming_shown(session, list));
+    }
     let queued = !self.native_queue.is_empty();
     let next = if session.shuffle {
       // The boundary of the song that plays is ahead unless it already acted (or a queued song
@@ -1338,6 +1456,27 @@ impl App {
     Some(shown)
   }
 
+  /// What follows in a sorted or filtered view: its own order, whatever the player lists.
+  fn mixed_upcoming_shown(session: &Session, list: &[String]) -> Vec<MixedNext> {
+    let mut used = HashSet::new();
+    let walk = plan::walk_after(&session.order, session.index, session.repeat == Repeat::All);
+    let rows = walk.into_iter().filter_map(|entry| {
+      let item = &session.order[entry];
+      if let Some(file) = item.file.clone().filter(|_| item.is_local()) {
+        let uri = item.uri.clone();
+        return Some(MixedNext::Local { entry, uri, file });
+      }
+      let mut listed = list.iter().enumerate();
+      if let Some((at, _)) = listed.find(|(at, uri)| **uri == item.uri && !used.contains(at)) {
+        used.insert(at);
+        return Some(MixedNext::Spotify(at));
+      }
+      let track = Box::new(session.names.get(&item.uri)?.clone());
+      Some(MixedNext::Named { entry, track })
+    });
+    rows.take(super::sorted_play::PREVIEW_MAX).collect()
+  }
+
   /// Play now on a local song of the Queue tab's continuation: the playlist starts at that entry,
   /// as a click on its row in the playlist does, and goes on from there. The entry is addressed
   /// by its place in the order and its uri; the order may have changed since the row was shown,
@@ -1348,10 +1487,18 @@ impl App {
     let Some(session) = self.mixed.session.as_ref() else {
       return false;
     };
-    let order = Arc::clone(&session.order);
+    // A shuffled view starts again from its rows, not from the draw.
+    let (order, entry) = match &session.table {
+      Some((table, rows)) => (
+        Arc::clone(table),
+        rows.get(entry).copied().unwrap_or(usize::MAX),
+      ),
+      None => (Arc::clone(&session.order), entry),
+    };
+    let ours = |e: &Entry| e.uri == uri && (e.is_local() || session.table.is_some());
     let at = Some(entry)
-      .filter(|&at| order.get(at).is_some_and(|e| e.uri == uri && e.is_local()))
-      .or_else(|| order.iter().position(|e| e.uri == uri && e.is_local()));
+      .filter(|&at| order.get(at).is_some_and(ours))
+      .or_else(|| order.iter().position(ours));
     let Some(at) = at else {
       return false;
     };
@@ -1478,6 +1625,10 @@ impl App {
     if !self.mixed.library_ready || !obs.ours || !self.spotify_connected {
       return;
     }
+    // A list in the window's order plays from this playlist: its own order is not what plays.
+    if self.sorted_runs() {
+      return;
+    }
     let (Some(context), Some(uri)) = (obs.context.as_deref(), obs.uri.as_deref()) else {
       return;
     };
@@ -1499,7 +1650,9 @@ impl App {
       self.mixed.want_read = Some(context.to_owned());
       return;
     };
-    if !known.has_local {
+    // Until a start of ours shows, the player reports what was before it.
+    let left = self.queue_start_is_pending() && self.mixed.starting.as_deref() != Some(context);
+    if !known.has_local || left {
       return;
     }
     let order = Arc::clone(&known.entries);
@@ -1520,6 +1673,9 @@ impl App {
       playlist: context.to_owned(),
       order,
       shown: None,
+      table: None,
+      names: std::collections::HashMap::new(),
+      seed: 0,
       index,
       phase: Phase::Spotify,
       played,
@@ -1688,7 +1844,7 @@ impl App {
     let forward = found > previous || session.repeat == Repeat::All;
     // A sorted or filtered list: the player went on by its own order, not the shown one (its
     // boundary was missed); the shown list's next starts at once, a local one as a file.
-    if !session.shuffle && natural && session.shown.is_some() && self.context_switch.is_none() {
+    if !session.rolls() && natural && session.shown.is_some() && self.context_switch.is_none() {
       if let Step::To(next) = plan::step_forward(&session.order, previous, session.repeat) {
         if next != found && session.order[next].is_playable() {
           session.acted_seq = Some(session.seq);
@@ -1704,7 +1860,7 @@ impl App {
         }
       }
     }
-    if !session.shuffle && natural && forward {
+    if !session.rolls() && natural && forward {
       if let Some(skipped) = plan::skipped_local(&session.order, previous, found) {
         // The player stepped over a local song that was due: it plays now, and the song the
         // player went to is started again after it.
@@ -1769,7 +1925,7 @@ impl App {
     if session.on_queued && session.index >= session.order.len() {
       return;
     }
-    let shuffle = session.shuffle;
+    let shuffle = session.rolls();
     let repeat = session.repeat;
     let off_context = session.off_context;
     if off_context && repeat != Repeat::One && self.context_switch.is_some() {
@@ -1868,7 +2024,7 @@ impl App {
       return false;
     };
     log::info!("[mixed] next pressed: back into the playlist");
-    if session.shuffle && session.repeat != Repeat::One {
+    if session.rolls() && session.repeat != Repeat::One {
       self.mixed_boundary(0, "next pressed");
       return true;
     }
@@ -2347,7 +2503,21 @@ impl App {
     };
     session.repeat = repeat;
     let current = entry.unwrap_or(session.index);
-    if session.shuffle {
+    let again = repeat == Repeat::One && !pressed && !failed;
+    if self.context_switch.is_some() && !again {
+      // The list the user asked for next: a song file has no song change that would start it.
+      self.start_pending_context_switch();
+      return;
+    }
+    if again && session.resume_at.is_none() {
+      // In a shuffle too: repeat one repeats the song that plays, a queued file as well.
+      if let Phase::Local { file, .. } = &session.phase {
+        let queued = entry.is_none().then(|| file.clone());
+        self.mixed_start_local(entry, queued, "repeat one");
+      }
+      return;
+    }
+    if session.rolls() {
       session.resume_at = None;
       // The shuffle goes on with Spotify; with no Spotify song in the order there is nothing to
       // go on with.
@@ -2401,15 +2571,8 @@ impl App {
         self.mixed_start_local(Some(next), None, "after a local song")
       }
       Step::To(next) => self.mixed_resume_context(next),
-      Step::Same => {
-        if let Some(entry) = entry {
-          self.mixed_start_local(Some(entry), None, "repeat one");
-        } else if let Phase::Local { file, .. } = &session.phase {
-          // A queued file under repeat one plays again, as a queued Spotify song does.
-          let file = file.clone();
-          self.mixed_start_local(None, Some(file), "repeat one");
-        }
-      }
+      // Handled above.
+      Step::Same => {}
       Step::End => {
         if pressed && !failed {
           // A press at the last entry changes nothing.
@@ -2683,7 +2846,7 @@ impl App {
           return false;
         };
         let current = entry.unwrap_or(session.index);
-        if session.shuffle {
+        if session.rolls() {
           // A shuffle goes back along what played: the cursor moves, what lay ahead stays.
           if let Some(item) = session.line.step_back() {
             log::info!("[mixed] previous pressed during a local song: back along what played");
@@ -2691,7 +2854,7 @@ impl App {
             return true;
           }
         }
-        let target = if session.shuffle {
+        let target = if session.rolls() {
           None
         } else {
           plan::step_back_pressed(&session.order, current, repeat).map(|at| {
@@ -2734,6 +2897,10 @@ impl App {
       }
       return false;
     }
+    if key == Transport::Next && self.context_switch.is_some() {
+      self.start_pending_context_switch();
+      return true;
+    }
     if session.off_context && key == Transport::Next {
       return self.mixed_next_off_context();
     }
@@ -2744,7 +2911,7 @@ impl App {
     {
       return false;
     }
-    let shuffle = session.shuffle;
+    let shuffle = session.rolls();
     let repeat = session.repeat;
     match key {
       Transport::Next => {

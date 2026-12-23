@@ -110,7 +110,7 @@ pub use mixed_playlist::{
 };
 mod sorted_play;
 #[cfg_attr(not(feature = "spotagui"), allow(unused_imports))]
-pub use sorted_play::{SortedStart, PREVIEW_MAX as SORTED_PREVIEW_MAX};
+pub use sorted_play::{ListRest, SortedStart, PREVIEW_MAX as SORTED_PREVIEW_MAX};
 mod discover;
 mod display_revisions;
 mod dj;

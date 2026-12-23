@@ -22,6 +22,10 @@ What asks for the user's account, playlists, albums, artists, podcasts and new l
 - A refresh starts the engine's list over at 50. `catalogue.rs:with_rest` keeps the cards shown before behind the new ones until the list is whole, less what the user took out here (`App::library_dropped`). *Why:* the grid must not jump and the card menu must not change its mind at each refresh. A thing removed on another device leaves when the list is whole again, so for a list longer than one page the next time its section is open.
 - A page that arrives after the list was started over is dropped (`next_page` compares the mark).
 
+## A list that plays while its page loads
+
+`Reads::grow_playing` hands the later rows to the running list and reads on where the page's loader stopped: [sort-play](../pages/sort-play.md), "A page that is still loading".
+
 ## Known limits
 
 - Everything here was tested against a local stand-in for Spotify only.

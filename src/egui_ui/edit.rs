@@ -351,6 +351,7 @@ pub fn optimistic(
     | Call::SwitchContext { .. }
     | Call::PlayMixed(_)
     | Call::PlaySorted(_)
+    | Call::SortedRest(_)
     | Call::SortedControl(_)
     | Call::CancelContextSwitch => {}
     Call::MoveLibraryItem { item, before, into } => {
