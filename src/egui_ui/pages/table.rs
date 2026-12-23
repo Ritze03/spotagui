@@ -5,7 +5,7 @@
 //! functions here, tested without a window.
 
 use crate::core::action::Action;
-use crate::core::app::SortedStart;
+use crate::core::app::{ListRest, SortedStart};
 use crate::core::plugin_api::TrackInfo;
 use crate::egui_ui::cache::{Covers, Size};
 use crate::egui_ui::edit;
@@ -225,7 +225,9 @@ pub fn play(
       tracks: play_order(view, shown),
       offset,
       sort: sort_criteria(sort),
-      controlled: controls(),
+      // A filter is the window's alone: a player that goes on by itself would play the rows it
+      // hides, so a filtered list is always handed over song by song.
+      controlled: controls() || shown.len() < view.len(),
     }))];
   }
   let uris: Vec<String> = shown
@@ -266,15 +268,54 @@ pub fn play_order(view: &CollectionView, shown: &[usize]) -> Vec<TrackInfo> {
     .collect()
 }
 
-/// Whether the page is a playlist with a local row that matched a file: only then does a start
-/// go through the mixed session (an unmatched row is skipped by Spotify's player as well).
-pub fn holds_matched_local(view: &CollectionView) -> bool {
-  view.kind == Kind::Playlist
-    && view
-      .locals
-      .iter()
-      .flatten()
-      .any(|local| local.file.is_some())
+/// What a start of a page that is still loading lacks, to follow the start: the engine keeps it
+/// with the list that plays and adds the rows as they arrive (`runtime/library_sync.rs`).
+pub fn rest(
+  view: &CollectionView,
+  sort: Sort,
+  query: &str,
+  commands: &[Command],
+) -> Option<Command> {
+  let sorted = commands
+    .iter()
+    .any(|c| matches!(c, Command::Call(Call::PlaySorted(_))));
+  let pages = matches!(view.kind, Kind::Playlist | Kind::Liked);
+  (sorted && pages && view.has_more).then(|| {
+    Command::Call(Call::SortedRest(ListRest {
+      list: view.key.clone(),
+      sort: (sort.column as u8, sort.ascending),
+      query: query.to_owned(),
+    }))
+  })
+}
+
+/// The songs of `view` as the table `rest` was made from shows them.
+pub fn play_order_of(
+  rest: &ListRest,
+  view: &CollectionView,
+  added: &[Option<&str>],
+) -> Vec<TrackInfo> {
+  let columns = [
+    Column::Number,
+    Column::Title,
+    Column::Album,
+    Column::Added,
+    Column::Time,
+  ];
+  let column = columns.into_iter().find(|&c| c as u8 == rest.sort.0);
+  let sort = Sort {
+    column: column.unwrap_or_default(),
+    ascending: rest.sort.1,
+  };
+  play_order(view, &order(view, sort, &rest.query, added))
+}
+
+/// Whether one of the rows `shown` of a playlist is a local one that matched a file: only then
+/// does a start go through the mixed session (an unmatched row is skipped by Spotify's player as
+/// well).
+pub fn holds_matched_local(view: &CollectionView, shown: &[usize]) -> bool {
+  let matched = |&row: &usize| view.local(row).is_some_and(|local| local.file.is_some());
+  view.kind == Kind::Playlist && shown.iter().any(matched)
 }
 
 /// The rows `shown` as the entries of the mixed session's order.
@@ -312,7 +353,7 @@ pub fn mixed_first_shown(
   shuffle: bool,
 ) -> Option<Command> {
   use crate::core::app::{MixedPlay, MixedTarget};
-  if !holds_matched_local(view) || view.tracks.len() as u32 != view.total {
+  if !holds_matched_local(view, shown) || view.tracks.len() as u32 != view.total {
     return None;
   }
   Some(Command::Call(Call::PlayMixed(MixedPlay {
@@ -339,7 +380,7 @@ fn mixed_start(
   sort: Sort,
 ) -> Option<Command> {
   use crate::core::app::{MixedPlay, MixedTarget};
-  if !holds_matched_local(view) {
+  if !holds_matched_local(view, shown) {
     return None;
   }
   let playlist = view.context_uri()?;
@@ -3386,6 +3427,29 @@ mod local_row_tests {
     let mut partial = mixed();
     partial.total = 40;
     assert!(mixed_first(&partial, false).is_none());
+  }
+
+  #[test]
+  fn a_filter_that_hides_every_song_file_plays_only_the_shown_rows() {
+    let start_of = |shown: &[usize]| {
+      let view = mixed();
+      match play(&view, shown, 1, true, Sort::default()).as_slice() {
+        [Command::Call(Call::PlaySorted(start))] => start.clone(),
+        other => panic!("{other:?}"),
+      }
+    };
+    let start = start_of(&[0, 2]);
+    assert!(start.controlled, "never left to the player");
+    assert_eq!((start.offset, start.tracks.len()), (1, 2));
+    assert!(mixed_first_shown(&mixed(), &[0, 2], Some(None), true).is_none());
+    // A sort alone is the player's to follow.
+    let mut view = mixed();
+    view.locals.clear();
+    let sorted = play(&view, &[3, 2, 1, 0], 1, true, Sort::default());
+    assert!(matches!(
+      sorted.as_slice(),
+      [Command::Call(Call::PlaySorted(start))] if !start.controlled
+    ));
   }
 
   #[test]

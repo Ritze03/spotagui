@@ -402,12 +402,9 @@ impl Publisher {
     if !playback_moved {
       return;
     }
-    let context = app
-      .playback_view()
-      .0
-      .as_ref()
-      .and_then(|snapshot| snapshot.context_uri.clone());
-    self.playing_started(context);
+    let raw = app.playback_view().0.as_ref();
+    let raw = raw.and_then(|snapshot| snapshot.context_uri.clone());
+    self.playing_started(context_shown(app, raw));
   }
 
   /// The playing context is `context` now: a new playlist counts as played.
@@ -1084,7 +1081,7 @@ fn playback_view(
   let context_of = |snapshot: &crate::infra::media_metadata::PlaybackSnapshot| {
     file_context
       .clone()
-      .or_else(|| snapshot.context_uri.clone())
+      .or_else(|| context_shown(app, snapshot.context_uri.clone()))
   };
   PlaybackView {
     item,
@@ -1674,6 +1671,17 @@ fn hide_mirrored_entries(
     kept
   });
   *manual -= hide.iter().filter(|hidden| **hidden).count();
+}
+
+/// The context the window names for `raw`, the player's own. A list spotagui controls reaches the
+/// player song by song, which then names only that song: the list's own playlist is meant.
+fn context_shown(app: &App, raw: Option<String>) -> Option<String> {
+  let one_song =
+    |uri: &String| uri.starts_with("spotify:track:") || uri.starts_with("spotify:episode:");
+  if raw.as_ref().is_some_and(|uri| !one_song(uri)) {
+    return raw;
+  }
+  app.sorted_context().map(str::to_owned).or(raw)
 }
 
 fn status_view(app: &App) -> StatusView {

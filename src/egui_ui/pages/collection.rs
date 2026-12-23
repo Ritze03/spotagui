@@ -453,7 +453,9 @@ pub fn hero(page: &Page, content: &Content, snapshot: &Snapshot) -> Hero {
 /// shuffle was already on (the first song would still be the list's first). So the window sends
 /// the songs in a random order and leaves every shuffle switch alone.
 pub fn play_all(view: &CollectionView, shuffle: bool) -> Vec<Command> {
-  play_all_seeded(view, shuffle, clock_seed())
+  let mut commands = play_all_seeded(view, shuffle, clock_seed());
+  commands.extend(table::rest(view, Sort::default(), "", &commands));
+  commands
 }
 
 fn play_all_seeded(view: &CollectionView, shuffle: bool, seed: u64) -> Vec<Command> {
@@ -473,7 +475,15 @@ fn play_all_seeded(view: &CollectionView, shuffle: bool, seed: u64) -> Vec<Comma
     Some(uri) => commands.push(Command::act(Action::PlayContext { uri, offset: None })),
     None => {
       let all: Vec<usize> = (0..view.len()).collect();
-      commands.extend(table::play(view, &all, 0, true, Sort::default()));
+      let playable: Vec<usize> = (0..view.len())
+        .filter(|&at| view.line(at).is_some_and(|line| line.is_playable()))
+        .collect();
+      // Shuffle: from a random song, as a list with a context starts.
+      let at = match playable.len() as u64 {
+        songs if shuffle && songs > 0 => playable[(seed % songs) as usize],
+        _ => 0,
+      };
+      commands.extend(table::play(view, &all, at, true, Sort::default()));
     }
   }
   commands
@@ -634,15 +644,30 @@ pub fn save_command(view: &CollectionView) -> Option<Command> {
 const QUEUE_ALL: usize = 100;
 
 fn queue_all(view: &CollectionView) -> Vec<Command> {
-  (0..view.len().min(QUEUE_ALL))
+  let mut commands: Vec<Command> = (0..view.len().min(QUEUE_ALL))
     .filter_map(|index| table::queue(view, index))
-    .collect()
+    .collect();
+  commands.extend(cut_notice(view, commands.len()));
+  commands
+}
+
+/// Says that not the whole list was added, and how much was.
+fn cut_notice(view: &CollectionView, added: usize) -> Option<Command> {
+  let all = view.len().max(view.total as usize);
+  (added > 0 && all > QUEUE_ALL.min(view.len()))
+    .then(|| Command::Notice(Box::new(Notice::plain(format!("Added the first {added}")))))
 }
 
 /// The "more" menu's "Play next": the same loaded tracks, in front of the queue in page order.
-fn play_next_all(view: &CollectionView) -> Option<Command> {
+fn play_next_all(view: &CollectionView) -> Vec<Command> {
   let rows: Vec<usize> = (0..view.len().min(QUEUE_ALL)).collect();
-  table::queue_next(view, &rows)
+  let mut commands: Vec<Command> = table::queue_next(view, &rows).into_iter().collect();
+  let added = match commands.first() {
+    Some(Command::Call(crate::egui_ui::link::Call::QueueNext(tracks))) => tracks.len(),
+    _ => 0,
+  };
+  commands.extend(cut_notice(view, added));
+  commands
 }
 
 /// The engine's request for the next page, when the table shows its last rows and this length
@@ -744,7 +769,9 @@ pub fn show(
       folder.as_ref().map(|folder| folder.direct.as_slice()),
     );
     if let Some(shuffle) = state.play_pressed.take() {
-      commands.extend(play_shown(view, shown, state.sort, filtering, shuffle));
+      let start = play_shown(view, shown, state.sort, filtering, shuffle);
+      let rest = table::rest(view, state.sort, &state.filter, &start);
+      commands.extend(start.into_iter().chain(rest));
     }
     let artist = view.kind == Kind::Artist;
     let mut add_to = None;
@@ -867,7 +894,9 @@ pub fn show(
           .flatten()
       });
       if let Some(at) = play_at {
-        commands.extend(table::play(view, all, at, reordered, state.sort));
+        let start = table::play(view, all, at, reordered, state.sort);
+        let rest = table::rest(view, state.sort, &state.filter, &start);
+        commands.extend(start.into_iter().chain(rest));
       }
       if artist
         && !filtering
@@ -2268,6 +2297,51 @@ mod tests {
       play_all(&liked, false).as_slice(),
       [Command::Call(Call::PlaySorted(start))] if start.offset == 0 && start.context.is_none()
     ));
+  }
+
+  #[test]
+  fn shuffle_on_a_page_without_a_context_starts_at_a_random_song() {
+    let liked = view_of(Kind::Liked, "liked", 40);
+    let starts: std::collections::HashSet<usize> = (0..20)
+      .filter_map(|seed| match &play_all_seeded(&liked, true, seed)[1] {
+        Command::Call(Call::PlaySorted(start)) => Some(start.offset),
+        _ => None,
+      })
+      .collect();
+    assert!(starts.len() > 5, "{starts:?}");
+  }
+
+  #[test]
+  fn a_start_of_a_loading_page_says_what_it_lacks_and_a_whole_one_does_not() {
+    let mut liked = view_of(Kind::Liked, "liked", 3);
+    assert_eq!(play_all(&liked, false).len(), 1);
+    liked.has_more = true;
+    assert!(matches!(
+      play_all(&liked, false).as_slice(),
+      [Command::Call(Call::PlaySorted(_)), Command::Call(Call::SortedRest(rest))]
+        if rest.list == "liked"
+    ));
+  }
+
+  #[test]
+  fn adding_a_long_list_says_how_many_were_added() {
+    let notice = |commands: &[Command]| match commands.last() {
+      Some(Command::Notice(notice)) => Some(notice.text.clone()),
+      _ => None,
+    };
+    let mut view = view_of(Kind::Playlist, "p", 250);
+    for commands in [queue_all(&view), play_next_all(&view)] {
+      assert_eq!(notice(&commands).as_deref(), Some("Added the first 100"));
+    }
+    // Not all of it is loaded yet.
+    view.tracks.truncate(50);
+    assert_eq!(
+      notice(&queue_all(&view)).as_deref(),
+      Some("Added the first 50")
+    );
+    let short = view_of(Kind::Playlist, "p", 100);
+    assert_eq!(notice(&queue_all(&short)), None);
+    assert_eq!(notice(&play_next_all(&short)), None);
   }
 
   fn local_view(rows: usize) -> CollectionView {

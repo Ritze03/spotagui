@@ -256,6 +256,15 @@ impl Bench {
           self.starts();
           self.echo();
         }
+        IoEvent::StartPlayback(Some(context), None, _) => {
+          self.sent.push(format!("play {context}"));
+          self.player.now = uri("c0");
+          self.player.in_playlist = true;
+          self.player.ctx = playlist_from(1);
+          self.starts();
+          self.echo();
+        }
+        IoEvent::PausePlayback => self.sent.push("pause".into()),
         IoEvent::GetQueue => self.fetch(),
         event => {
           self.app.soloist_transport(&event);
@@ -950,4 +959,161 @@ fn after_a_sleep_no_song_starts_until_soloist_names_its_place() {
   b.tick();
   b.pump();
   assert_eq!(b.sent, ["play b"]);
+}
+
+#[test]
+fn a_song_queued_right_after_a_song_change_in_a_controlled_list_plays_once() {
+  // Before the poll knows of the change, and with the cluster late.
+  for lag in [false, true] {
+    let mut b = Bench::new();
+    b.liked();
+    b.lag = lag;
+    b.ends();
+    assert_eq!(b.now(), "b");
+    b.queue("x");
+    b.tick();
+    b.pump();
+    b.tick();
+    b.pump();
+    for _ in 0..3 {
+      b.plays_through();
+    }
+    assert_eq!(b.played, ["b", "x", "c", "d"], "lag {lag}");
+    assert!(b.rows().is_empty());
+  }
+}
+
+#[test]
+fn nothing_is_handed_over_while_the_cluster_still_names_the_song_before_the_start() {
+  let mut b = Bench::new();
+  let before = b.cluster.clone();
+  b.app.sorted_play(SortedStart {
+    context: None,
+    tracks: ["a", "b", "c"].map(track).to_vec(),
+    offset: 0,
+    sort: None,
+    controlled: true,
+  });
+  b.pump();
+  // Soloist reported the new song; the observer still has the old playlist.
+  b.cluster = before;
+  b.poll();
+  for _ in 0..3 {
+    b.tick();
+    b.pump();
+  }
+  assert_eq!(b.sent, ["play a"]);
+  b.settle();
+  assert_eq!(b.player.group, [uri("b")]);
+}
+
+#[test]
+fn a_song_twice_in_a_row_in_a_list_plays_twice_and_then_the_next() {
+  for controlled in [false, true] {
+    let mut b = Bench::new();
+    b.app.sorted_play(SortedStart {
+      context: Some(PLAYLIST.to_owned()),
+      tracks: ["a", "a", "b", "c"].map(track).to_vec(),
+      offset: 0,
+      sort: None,
+      controlled,
+    });
+    b.settle();
+    if !controlled {
+      // The player holds the list as sent.
+      b.player.ctx = ["a", "b", "c"].map(uri).to_vec();
+      b.echo();
+      b.app.refresh_up_next();
+      b.settle();
+    }
+    b.sent.clear();
+    b.played.clear();
+    for _ in 0..3 {
+      b.plays_through();
+    }
+    assert_eq!(b.played, ["a", "b", "c"], "{controlled}");
+    let started = b.sent.iter().any(|sent| sent.starts_with("play"));
+    assert!(!started, "gapless: {:?}", b.sent);
+  }
+}
+
+#[test]
+fn a_pending_switch_starts_after_the_own_queue_also_at_the_end_of_a_list() {
+  for songs in [1, 5] {
+    let mut b = Bench::new();
+    b.app.sorted_play(SortedStart {
+      context: None,
+      tracks: ["a", "b", "c", "d", "e"][..songs]
+        .iter()
+        .map(|name| track(name))
+        .collect(),
+      offset: 0,
+      sort: None,
+      controlled: true,
+    });
+    b.settle();
+    b.queue("x");
+    let next = "spotify:playlist:next".to_owned();
+    b.app.request_context_switch(next, "Next".to_owned());
+    b.played.clear();
+    b.plays_through();
+    b.plays_through();
+    assert_eq!(b.played, ["x", "c0"], "{songs}");
+    assert!(b.app.pending_context_switch().is_none());
+  }
+}
+
+#[test]
+fn a_transfer_in_the_window_takes_the_list_and_its_next_song_along() {
+  let mut b = Bench::new();
+  b.liked();
+  let to = |b: &mut Bench, device: &'static str| {
+    b.app
+      .dispatch(IoEvent::TransferPlaybackToDevice(device.to_owned(), true));
+    b.device = device;
+    b.event(Event::Auth {
+      logged_in: true,
+      is_active: device == "soloist",
+    });
+    // The new device starts with the song alone.
+    b.player.group.clear();
+    b.settle();
+    b.later();
+    b.settle();
+    assert!(b.app.sorted_order().is_some(), "{device}");
+    assert_eq!(b.player.group, [uri("b")], "{device}");
+  };
+  to(&mut b, "phone");
+  to(&mut b, "soloist");
+}
+
+#[test]
+fn a_list_started_on_a_phone_ends_ours_and_the_phone_keeps_no_song_of_it() {
+  let mut b = Bench::new();
+  b.liked();
+  b.device = "phone";
+  b.event(Event::Auth {
+    logged_in: true,
+    is_active: false,
+  });
+  // The phone plays a song that is also in our list.
+  b.player.now = uri("a");
+  b.player.in_playlist = true;
+  b.player.ctx = playlist_from(3);
+  b.settle();
+  assert!(b.app.sorted_order().is_none());
+  assert!(b.player.group.is_empty(), "{:?}", b.player.group);
+}
+
+#[test]
+fn a_controlled_playlist_is_named_as_what_plays_though_the_player_knows_one_song() {
+  let mut b = Bench::new();
+  b.list(Some(PLAYLIST), true);
+  assert_eq!(
+    context_shown(&b.app, Some(uri("a"))).as_deref(),
+    Some(PLAYLIST)
+  );
+  assert_eq!(context_shown(&b.app, None).as_deref(), Some(PLAYLIST));
+  let album = Some("spotify:album:x".to_owned());
+  assert_eq!(context_shown(&b.app, album.clone()), album);
 }

@@ -594,6 +594,7 @@ async fn serve_until_quit(
           });
         }
         reads.new_likes(&app, engine_app);
+        reads.grow_playing(&mut app, engine_app, &shared.snapshot(), now);
         if now.duration_since(history_asked) >= HISTORY_EVERY {
           history_asked = now;
           request_history(&mut app);

@@ -170,6 +170,8 @@ pub enum Call {
   /// `App::sorted_play`: play a list in the order the table shows it (a sorted or filtered
   /// playlist or album, the Liked Songs, an artist's top tracks); the engine keeps that order.
   PlaySorted(crate::core::app::SortedStart),
+  /// `App::sorted_expect_rest`, right after a [`Call::PlaySorted`]: the page was still loading.
+  SortedRest(crate::core::app::ListRest),
   /// `App::sorted_set_controlled`: "spotagui controls playback" was switched; a list that plays
   /// goes on in the new mode.
   SortedControl(bool),
@@ -283,6 +285,7 @@ pub fn run_call(app: &mut crate::core::app::App, call: Call) {
       app.sorted_play(start);
       app.note_display_changes();
     }
+    Call::SortedRest(rest) => app.sorted_expect_rest(rest),
     Call::SortedControl(on) => {
       app.sorted_set_controlled(on);
       app.note_display_changes();

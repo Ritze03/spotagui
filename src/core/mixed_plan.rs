@@ -296,7 +296,7 @@ pub const PREVIEW_LOCAL_MAX: usize = 100;
 
 /// The playable entries that follow `at`, in the order they play: with repeat all the walk
 /// wraps to the front and ends with `at` itself.
-fn walk_after(order: &[Entry], at: usize, wrap: bool) -> Vec<usize> {
+pub fn walk_after(order: &[Entry], at: usize, wrap: bool) -> Vec<usize> {
   let after = (at + 1..order.len()).filter(|&e| order[e].is_playable());
   if !wrap {
     return after.collect();

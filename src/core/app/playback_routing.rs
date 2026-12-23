@@ -402,7 +402,6 @@ impl App {
   }
 
   /// Device id of the cached playback, playing or paused.
-  #[cfg(feature = "streaming")]
   pub(crate) fn cached_playback_device_id(&self) -> Option<&str> {
     self
       .current_playback_context

@@ -105,6 +105,20 @@ pub fn lay(view: &mut QueueView, next: Vec<MixedNext>, scanned: &[TrackInfo]) {
           view.origin.push(place);
         }
       }
+      // A song of a sorted or filtered view the player does not list there.
+      MixedNext::Named { entry, track } => {
+        view.locals.push(LocalNext {
+          at: view.spotify.items.len(),
+          entry,
+          uri: track.uri.clone().unwrap_or_default(),
+        });
+        view.spotify.items.push(QueueItemSnapshot {
+          kind: "track".to_owned(),
+          track: Some(*track),
+          episode: None,
+        });
+        view.origin.push(NO_ENGINE_PLACE);
+      }
       MixedNext::Local { entry, uri, file } => {
         view.locals.push(LocalNext {
           at: view.spotify.items.len(),

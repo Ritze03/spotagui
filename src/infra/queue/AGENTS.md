@@ -90,8 +90,21 @@ accepts a `file:` item under Soloist while a session runs; the session starts it
 boundary and pops it; they are kept when a new session replaces the old and dropped (with a status message) when a session ends for good under Soloist. `start_queue_head` and the session's starts are the app's own
 (`own_dispatch`), so they do not end the session.
 
+### What holds a push back
+
+`flush_user_queue` also waits while a start of ours shows in Soloist's report but the poll still
+names the song before it (`queue_waits_for_the_cluster`, a few seconds at most), and while a
+transfer of ours is on its way (`sorted_is_moving`). *Why:* the push keeps what Spotify last knew to
+follow, which is then still the old playlist or the old device.
+
 ### Context switch (`core/app/context_switch.rs`)
 
 `App::request_context_switch(uri, name)` holds one pending context (a later call replaces it). The hook sits at the end of `queue_track_started`: when a track change is seen that is no start spotagui asked for (not muted), a track played before, and the own queue was empty *before* the pop (so it is the old context's continuation, not a queued entry), the pending context starts with `start_playback_context` (current shuffle applies) and the switch clears. Any other `StartPlayback` with a context or uris, and `ResumeSpotifyContext`, cancel it in `mute_queue_check_for`; the corrective start in `start_queue_head` sets it aside so it does not cancel itself. It does not touch the hand-over or the reconcile. The short cut of the continuation's first moment is accepted; a gapless swap would need `set_queue` to replace the continuation (`infra/spotify/player.rs:splice_queue`), not done.
+
+The switch also starts from `queue_boundary`, at the end of the playing song with the own queue
+empty (not under repeat one), and from Next in a sorted or mixed session
+(`sorted_transport`, `mixed_spotify_transport`), and after a song file (`mixed_continue_after_local`).
+*Why:* the hook waits for a song change of the player's own, and there is none after the last song
+of a list; a session that starts its next song itself hid it.
 
 *Why:* "switch to the other playlist, while letting the current song and queue finish before" (user, 2026-12-05).

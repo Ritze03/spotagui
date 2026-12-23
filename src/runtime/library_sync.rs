@@ -8,14 +8,24 @@
 //! shared funnel, so its pacing and its rate-limit window hold here too.
 
 use crate::core::action::ListTarget;
-use crate::core::app::{App, PluginDataKind};
+use crate::core::app::{App, ListRest, PluginDataKind};
 use crate::core::pagination::Paged;
-use crate::core::plugin_api::{ArtistInfo, ShowInfo, TrackInfo};
-use crate::infra::network::mapping::{map_cursor_page, map_page, saved_album_info};
+use crate::core::plugin_api::{ArtistInfo, PlayableInfo, ShowInfo, TrackInfo};
+use crate::egui_ui::link::LIKED_LIST;
+use crate::egui_ui::model::{CollectionView, Kind, Snapshot};
+use crate::egui_ui::pages::table;
+use crate::infra::network::library::prefetch_saved_tracks_page_task;
+use crate::infra::network::mapping::{
+  map_cursor_page, map_page, playlist_items_page, saved_album_info,
+};
 use crate::infra::network::requests::{spotify_api_request_json_for, spotify_get_typed_for};
+use crate::infra::network::track_info::playlist_item_metas;
 use crate::infra::network::IoEvent;
 use anyhow::Result;
-use rspotify::model::{CursorBasedPage, FullArtist, Page, SavedAlbum, SavedTrack, Show};
+use rspotify::model::{
+  CursorBasedPage, FullArtist, Page, PlaylistItem, SavedAlbum, SavedTrack, Show,
+};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -120,9 +130,23 @@ const REST: Duration = Duration::from_secs(30);
 /// How long Spotify may take to list a song it just accepted as liked.
 const LIKE_LAG: Duration = Duration::from_secs(2);
 
-/// The background reads under way, at most one per list.
+/// How often a list that plays takes over what its page loaded meanwhile.
+const GROW_EVERY: Duration = Duration::from_secs(2);
+/// A page that brings nothing for this long no longer loads (it was closed, or a request failed).
+const GROW_STALLED: Duration = Duration::from_secs(8);
+
+/// The background reads under way, at most one per list, and how far the list that plays grew.
 #[derive(Default)]
-pub struct Reads(Vec<(ListTarget, JoinHandle<()>)>);
+pub struct Reads(Vec<(ListTarget, JoinHandle<()>)>, Option<Growing>);
+
+/// A list that plays while its page is still loading.
+struct Growing {
+  rest: ListRest,
+  /// The page as last taken over, and when.
+  seen: Option<Arc<CollectionView>>,
+  at: Instant,
+  moved: Instant,
+}
 
 impl Reads {
   fn start<F>(&mut self, target: ListTarget, read: impl FnOnce() -> F)
@@ -153,6 +177,70 @@ impl Reads {
       self.start(target, || read_rest(Arc::clone(app), target));
     }
     ours
+  }
+
+  /// A list started from a page that was still loading gets the page's later rows. The page's own
+  /// loader is watched; only when it stopped is the rest read here.
+  ///
+  /// Why: a press right after the page opened played the first 50 songs and stopped, and waiting
+  /// for the whole list would hold the start back for as long as it loads.
+  pub fn grow_playing(
+    &mut self,
+    app: &mut App,
+    shared: &Arc<Mutex<App>>,
+    window: &Snapshot,
+    now: Instant,
+  ) {
+    let Some(rest) = app.sorted_rest().cloned() else {
+      self.1 = None;
+      return;
+    };
+    let growing = match self.1.take() {
+      Some(growing) if growing.rest == rest => self.1.insert(growing),
+      _ => self.1.insert(Growing {
+        rest,
+        seen: None,
+        at: now,
+        moved: now,
+      }),
+    };
+    if now.saturating_duration_since(growing.at) < GROW_EVERY {
+      return;
+    }
+    growing.at = now;
+    let liked = growing.rest.list == LIKED_LIST;
+    let page = if liked {
+      &window.collections.liked
+    } else {
+      &window.collections.playlist
+    };
+    let page = page.as_ref().filter(|page| page.key == growing.rest.list);
+    let news = page.filter(|page| {
+      let seen = growing.seen.as_ref();
+      seen.is_none_or(|seen| !Arc::ptr_eq(seen, page))
+    });
+    if let Some(page) = news {
+      let longer = |seen: &Arc<CollectionView>| page.len() > seen.len();
+      if growing.seen.as_ref().is_none_or(longer) {
+        growing.moved = now;
+      }
+      growing.seen = Some(Arc::clone(page));
+      let added = table::added_dates(page, &window.info);
+      let tracks = table::play_order_of(&growing.rest, page, &added);
+      app.sorted_grow(tracks, !page.has_more);
+      return;
+    }
+    if now.saturating_duration_since(growing.moved) < GROW_STALLED {
+      return;
+    }
+    growing.moved = now;
+    let app = Arc::clone(shared);
+    if liked {
+      self.start(ListTarget::SavedTracks, || read_later_likes(app));
+    } else {
+      let rest = growing.rest.clone();
+      self.start(ListTarget::PlaylistTracks, || read_playlist(app, rest));
+    }
   }
 
   /// Reads the songs liked since the Liked Songs were loaded, when there are any.
@@ -251,6 +339,67 @@ async fn read_rest(app: Arc<Mutex<App>>, target: ListTarget) -> Result<()> {
       }
     }
   }
+}
+
+/// Goes on with the pages of the Liked Songs where the page's own loader stopped.
+async fn read_later_likes(app: Arc<Mutex<App>>) -> Result<()> {
+  let next = |app: &App| {
+    let last = app.library().saved_tracks.pages.last()?;
+    let from = last.has_next().then_some(last.offset + last.limit)?;
+    Some((last.limit, from, app.saved_tracks_prefetch_generation))
+  };
+  let Some((limit, from, generation)) = next(&*app.lock().await) else {
+    return Ok(());
+  };
+  prefetch_saved_tracks_page_task(Arc::clone(&app), limit, from, generation).await;
+  let held = next(&*app.lock().await).is_some();
+  anyhow::ensure!(!held, "the later liked songs did not load");
+  Ok(())
+}
+
+/// Reads the whole playlist behind `rest` and hands it to the list that plays, unless that one is
+/// over by then.
+async fn read_playlist(app: Arc<Mutex<App>>, rest: ListRest) -> Result<()> {
+  let Some(id) = rest.list.strip_prefix("spotify:playlist:") else {
+    return Ok(());
+  };
+  let path = format!("playlists/{id}/items");
+  let mut view = CollectionView {
+    kind: Kind::Playlist,
+    key: rest.list.clone(),
+    ..CollectionView::default()
+  };
+  let mut added: Vec<Option<String>> = Vec::new();
+  let mut offset = 0;
+  loop {
+    let query = [("limit", PAGE.to_string()), ("offset", offset.to_string())];
+    let page: Page<PlaylistItem> = spotify_get_typed_for(&path, &query).await?;
+    let mut dates: HashMap<u32, Option<String>> = playlist_item_metas(&page)
+      .into_iter()
+      .map(|(at, meta)| (at, meta.added_at))
+      .collect();
+    let page = playlist_items_page(&page);
+    for (at, item) in page.items.iter() {
+      if let PlayableInfo::Track(track) = item {
+        view.tracks.push(track.clone());
+        added.push(dates.remove(at).flatten());
+      }
+    }
+    if app.lock().await.sorted_rest() != Some(&rest) {
+      return Ok(());
+    }
+    if page.limit == 0 || !page.has_next() {
+      break;
+    }
+    offset = page.offset + page.limit;
+  }
+  let added: Vec<Option<&str>> = added.iter().map(Option::as_deref).collect();
+  let tracks = table::play_order_of(&rest, &view, &added);
+  let mut app = app.lock().await;
+  if app.sorted_rest() == Some(&rest) {
+    app.sorted_grow(tracks, true);
+  }
+  Ok(())
 }
 
 /// Reads the top of the Liked Songs down to a song the loaded pages hold and puts it on top of
@@ -490,5 +639,113 @@ mod tests {
     assert_eq!(ids, (0..60).map(id).collect::<Vec<_>>());
     assert_eq!(app.library().saved_tracks.pages[0].total, 60);
     assert!(!app.liked_songs_behind());
+  }
+  fn playing(app: &mut App, rows: std::ops::Range<usize>, rest: ListRest) {
+    app.sorted_play(crate::core::app::SortedStart {
+      context: None,
+      tracks: rows.map(song).collect(),
+      offset: 0,
+      sort: None,
+      controlled: true,
+    });
+    app.sorted_expect_rest(rest);
+  }
+
+  fn song(n: usize) -> TrackInfo {
+    let mut song = crate::egui_ui::demo::track(&format!("Song {n}"), "A", 1);
+    song.uri = Some(format!("spotify:track:{}", id(n)));
+    song
+  }
+
+  fn songs(app: &App) -> Vec<String> {
+    let order = app.sorted_order().unwrap_or_default();
+    order.into_iter().map(|uri| uri[14..].to_owned()).collect()
+  }
+
+  #[tokio::test]
+  async fn a_list_started_from_a_loading_page_takes_over_the_later_pages_with_its_sort_and_filter()
+  {
+    let mut app = App::default();
+    let rest = ListRest {
+      list: LIKED_LIST.to_owned(),
+      sort: (table::Column::Number as u8, false),
+      query: "song".to_owned(),
+    };
+    playing(&mut app, 0..2, rest);
+    let shared = Arc::new(Mutex::new(App::default()));
+    let mut reads = Reads::default();
+    let mut window = Snapshot::default();
+    let t0 = Instant::now();
+    let mut show = |rows: usize, has_more: bool| {
+      let mut tracks: Vec<TrackInfo> = (0..rows).map(song).collect();
+      tracks.push(crate::egui_ui::demo::track("Hidden by the filter", "A", 1));
+      window.collections = Arc::new(crate::egui_ui::model::Collections {
+        liked: Some(Arc::new(CollectionView {
+          kind: Kind::Liked,
+          key: LIKED_LIST.to_owned(),
+          tracks,
+          has_more,
+          ..CollectionView::default()
+        })),
+        ..Default::default()
+      });
+      window.clone()
+    };
+    let window = show(4, true);
+    reads.grow_playing(&mut app, &shared, &window, t0);
+    assert_eq!(songs(&app).len(), 2, "not at every tick");
+    reads.grow_playing(&mut app, &shared, &window, at(t0, 2));
+    assert_eq!(songs(&app), [3, 2, 1, 0].map(id));
+    let window = show(5, false);
+    reads.grow_playing(&mut app, &shared, &window, at(t0, 4));
+    assert_eq!(songs(&app), [4, 3, 2, 1, 0].map(id));
+    assert!(app.sorted_rest().is_none() && reads.0.is_empty());
+  }
+
+  #[tokio::test]
+  async fn a_playlist_whose_page_was_closed_is_read_to_its_end_for_the_list_that_plays() {
+    let base = serve(|line| {
+      page(
+        line,
+        120,
+        |n| json!({ "is_local": false, "item": track(n) }),
+      )
+    })
+    .await;
+    let (_login, _fake) = fake_spotify_login(base);
+    let rest = ListRest {
+      list: format!("spotify:playlist:{}", id(7)),
+      sort: (table::Column::Number as u8, true),
+      query: String::new(),
+    };
+    let mut app = App::default();
+    playing(&mut app, 0..50, rest.clone());
+    let shared = Arc::new(Mutex::new(app));
+    let mut reads = Reads::default();
+    let t0 = Instant::now();
+    let window = Snapshot::default();
+    for seconds in [0, 2, 9] {
+      reads.grow_playing(&mut *shared.lock().await, &shared, &window, at(t0, seconds));
+    }
+    // The task itself rests after a failure: run the read to see its error.
+    reads.0.pop().expect("a read of its own").1.abort();
+    read_playlist(Arc::clone(&shared), rest.clone())
+      .await
+      .unwrap();
+    assert_eq!(
+      songs(&*shared.lock().await),
+      (0..120).map(id).collect::<Vec<_>>()
+    );
+    // Another list plays by the time an answer comes: it is dropped.
+    playing(
+      &mut *shared.lock().await,
+      0..3,
+      ListRest {
+        query: "x".into(),
+        ..rest.clone()
+      },
+    );
+    read_playlist(Arc::clone(&shared), rest).await.unwrap();
+    assert_eq!(songs(&*shared.lock().await).len(), 3);
   }
 }
