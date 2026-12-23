@@ -29,6 +29,22 @@ pub async fn tracks_by_ids(session: &SpotifySession, ids: &str) -> anyhow::Resul
   Ok(json!({ "tracks": full_tracks(session, &uris).await? }))
 }
 
+/// Full episode objects in order; ones Spotify does not know are left out.
+pub async fn episodes_by_ids(session: &SpotifySession, ids: &str) -> anyhow::Result<Value> {
+  let uris: Vec<String> = ids
+    .split(',')
+    .filter(|id| !id.is_empty())
+    .map(|id| uri("episode", id))
+    .collect();
+  let episodes: Vec<Value> = get_many::<Episode>(session, &uris)
+    .await?
+    .into_iter()
+    .flatten()
+    .map(|episode| json::episode_full(&episode))
+    .collect();
+  Ok(json!({ "episodes": episodes }))
+}
+
 /// Full track objects in order; items Spotify does not know are left out.
 pub async fn full_tracks(session: &SpotifySession, uris: &[String]) -> anyhow::Result<Vec<Value>> {
   Ok(

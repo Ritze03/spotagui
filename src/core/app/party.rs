@@ -43,6 +43,8 @@ impl App {
     log::info!("[party] the app quits inside a party");
     self.set_party_status(PartyStatus::Disconnected);
     self.set_party_session(None);
+    // The tick that sends the restored queue does not run any more.
+    self.flush_user_queue();
     parked
   }
 
@@ -218,7 +220,7 @@ impl App {
       .party_session()
       .is_some_and(|session| session.role == PartyRole::Guest)
       && self.party_seek.me.is_some()
-      && self.party_seek.rejoins < REJOIN_TRIES;
+      && usize::from(self.party_seek.rejoins) < REJOIN_WAITS.len();
     can.then(|| {
       self.party_seek.rejoins += 1;
       self.party_seek.rejoins
@@ -262,6 +264,7 @@ impl App {
     if since.elapsed() < HOST_IDLE && self.party_seek.on.is_some() {
       return;
     }
+    self.party_seek.last_host = None;
     if self.party_seek.on.take().is_some()
       && crate::core::plugin_api::playback_state(self).is_some_and(|p| p.is_playing)
     {
@@ -330,6 +333,7 @@ impl App {
 
   /// Gives a guest its own queue, shuffle and repeat back. The playing song plays on.
   fn party_unpark(&mut self) {
+    let delegating = self.queue_delegating();
     let Some(parked) = self.party_seek.parked.take() else {
       return;
     };
@@ -355,6 +359,10 @@ impl App {
       self.dispatch(IoEvent::Repeat(parked.repeat));
     }
     self.note_user_queue_edit();
+    if delegating && !self.queue_delegating() {
+      // Only the party gave the app a say on this device (a phone): the push would wait for ever.
+      self.queue_take_back();
+    }
     self
       .plugin_data_generations
       .bump(crate::core::app::PluginDataKind::Queue);
@@ -578,6 +586,127 @@ impl App {
     );
   }
 
+  /// One step of a guest towards the host's song `host`: its song, its place, playing or paused.
+  pub(crate) fn party_follow_host(&mut self, host: &PartyNow) {
+    let Some(track_uri) = host.uri.clone() else {
+      return;
+    };
+    let is_playing = host.is_playing;
+    self.party_seek.last_host = Some((host.clone(), Instant::now()));
+    let guest = self.party_now();
+    if self.party_holds_its_pause(guest.is_playing) {
+      log::debug!("[party] guest stays paused: it pressed pause itself");
+      return;
+    }
+    if self.party_rolls_on(host, &guest) {
+      log::debug!("[party] guest rolls into {track_uri} by itself");
+      return;
+    }
+    let follow = self.party_follow_track(host, &guest);
+    log::debug!(
+      "[party] guest sync: host={track_uri} at {} playing={is_playing}, here={:?} at {} playing={}, {follow:?}",
+      host.position_ms,
+      guest.uri,
+      guest.position_ms,
+      guest.is_playing
+    );
+    if follow.hold {
+      return;
+    }
+    if follow.start {
+      self.party_forget_seeks();
+      let list = self.party_list_to_load(&track_uri);
+      self.party_start(list, host.position_ms, is_playing);
+    }
+    if follow.on_track {
+      self.party_keep_next(&track_uri);
+    }
+
+    // Play/pause sync
+    // After a track switch, explicitly apply host pause state since starting playback may
+    // begin playing even when host is paused.
+    if (!follow.on_track && !is_playing) || (follow.on_track && guest.is_playing != is_playing) {
+      if is_playing {
+        self.dispatch(IoEvent::StartPlayback(None, None, None));
+      } else {
+        self.dispatch(IoEvent::PausePlayback);
+      }
+    }
+
+    // Position drift correction (>3s triggers one seek, then the guest waits for it to settle)
+    if follow.on_track {
+      let place = match host.duration_ms.filter(|_| self.party_host_repeats_one()) {
+        Some(length) => crate::core::party_plan::place_in_loop(
+          host.position_ms,
+          guest.position_ms,
+          length,
+          DRIFT_LIMIT_MS,
+        ),
+        None => Some(host.position_ms),
+      };
+      if let Some(position_ms) =
+        place.and_then(|place| self.party_follow_seek(place, guest.position_ms, is_playing))
+      {
+        log::debug!("[party] guest follows the host to {position_ms} ms");
+        self.party_seek_player(position_ms);
+      }
+    }
+  }
+
+  /// Whether this guest pressed pause itself and has not pressed play since. A player that plays
+  /// all the same (started from a phone) ends it.
+  fn party_holds_its_pause(&mut self, playing: bool) -> bool {
+    let Some(at) = self.party_seek.paused_here else {
+      return false;
+    };
+    if playing && at.elapsed() >= PAUSE_TAKES {
+      self.party_seek.paused_here = None;
+    }
+    self.party_seek.paused_here.is_some()
+  }
+
+  /// A following guest's own play or pause key. In Host controls a pause is its own and holds,
+  /// over the host's song changes too, until it presses play: then it goes on where the host is
+  /// (`true`: that play is done here). `false` leaves the key to whoever asked.
+  fn party_own_play_key(&mut self, play: bool) -> bool {
+    if !self.party_guest_follows() {
+      return false;
+    }
+    if !play {
+      let host_controls = self
+        .party_session()
+        .is_some_and(|session| session.control_mode == ControlMode::HostOnly);
+      if host_controls
+        && crate::core::plugin_api::playback_state(self).is_some_and(|p| p.is_playing)
+      {
+        self.party_seek.paused_here = Some(Instant::now());
+        self.set_status_message(
+          "Paused here. Play goes on where the host is.".to_string(),
+          4,
+        );
+      }
+      return false;
+    }
+    if self.party_seek.paused_here.take().is_none() {
+      return false;
+    }
+    let host = self.party_seek.last_host.clone().map(|(mut host, at)| {
+      if host.is_playing {
+        host.position_ms = host
+          .position_ms
+          .saturating_add(at.elapsed().as_millis() as u64);
+      }
+      host
+    });
+    match host {
+      // Its song is over by now: the host's next state says what plays.
+      Some(host) if host.duration_ms.is_some_and(|d| host.position_ms >= d) => {}
+      Some(host) if host.is_playing => self.party_follow_host(&host),
+      _ => self.set_status_message("The host is not playing right now".to_string(), 4),
+    }
+    true
+  }
+
   /// A guest heard the host. No revision bump: nothing shows it.
   pub(crate) fn note_host_state(&mut self) {
     if let Some(session) = self.party_session.as_mut() {
@@ -588,6 +717,11 @@ impl App {
   /// A shared-control guest sends its transport to the host instead of playing it,
   /// while the host publishes playback the party follows.
   pub(crate) fn relay_party_transport(&mut self, action: PlaybackAction) -> bool {
+    if matches!(action, PlaybackAction::Play | PlaybackAction::Pause)
+      && self.party_own_play_key(action == PlaybackAction::Play)
+    {
+      return true;
+    }
     // A guest in Host controls skips nothing: its player would only be put back.
     if matches!(
       action,
@@ -830,13 +964,23 @@ const MAX_TEXT: usize = 100;
 /// A place given to a start is too old to use after this long (a start parked for a player).
 const START_PLACE_VALID: Duration = Duration::from_secs(30);
 
-/// How often a guest joins again after its connection broke.
-const REJOIN_TRIES: u8 = 3;
-/// The wait before the first try (the n-th waits n times as long).
-#[cfg(not(test))]
-pub(crate) const REJOIN_DELAY: Duration = Duration::from_secs(2);
-#[cfg(test)]
-pub(crate) const REJOIN_DELAY: Duration = Duration::from_millis(20);
+/// The waits (s) before each try of a guest to join again after its connection broke, over a
+/// minute together. Why: three tries within 12 s were used up before a Wi-Fi was back. Not more
+/// of them: the relay lets one address join ten times an hour.
+const REJOIN_WAITS: [u64; 5] = [2, 5, 10, 20, 30];
+
+/// The wait before the n-th try, counted from 1.
+pub(crate) fn rejoin_wait(tries: u8) -> Duration {
+  let at = usize::from(tries.saturating_sub(1)).min(REJOIN_WAITS.len() - 1);
+  if cfg!(test) {
+    Duration::from_millis(REJOIN_WAITS[at] * 10)
+  } else {
+    Duration::from_secs(REJOIN_WAITS[at])
+  }
+}
+
+/// A player still reports playing for this long after a pause was pressed.
+const PAUSE_TAKES: Duration = Duration::from_secs(5);
 /// The most members a state names (the relay lets 8 in).
 pub(super) const MAX_MEMBERS: usize = 8;
 /// How long the host may play nothing before a guest pauses.
@@ -943,6 +1087,10 @@ pub(crate) struct PartyFollowState {
   /// A guest's own name in the party (to join again with), and how often it tried in a row.
   me: Option<String>,
   rejoins: u8,
+  /// When this guest pressed pause itself ([`App::party_own_play_key`]).
+  paused_here: Option<Instant>,
+  /// The host's song as this guest was last to follow it, and when.
+  pub(super) last_host: Option<(PartyNow, Instant)>,
   /// Since when the host has played nothing.
   idle_since: Option<Instant>,
   /// The latest `now - sent` values (at most [`CLOCK_WINDOW`]); their smallest is the clock skew

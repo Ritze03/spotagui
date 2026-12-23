@@ -1,11 +1,9 @@
-use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
-use log::{error, info, warn};
+use log::{info, warn};
 use serde::{Deserialize, Serialize};
-use std::time::{SystemTime, UNIX_EPOCH};
-use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream};
-
-type WsStream = tokio_tungstenite::WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -249,7 +247,7 @@ pub enum SyncMessage {
       skip_serializing_if = "Option::is_none"
     )]
     party: Option<Box<PartyInfo>>,
-    /// When the socket read it, set by [`start_party_reader`]: the pump may only get to it
+    /// When the socket read it, set by [`run_socket`]: the pump may only get to it
     /// seconds later, and that wait is not the network's.
     #[serde(skip)]
     received: Option<std::time::Instant>,
@@ -275,6 +273,14 @@ pub enum SyncMessage {
     message: String,
   },
   RoomClosed,
+  /// From the socket task, never on the wire: the relay took the connection.
+  #[serde(skip)]
+  Connected,
+  /// From the socket task, never on the wire: the relay could not be reached.
+  #[serde(skip)]
+  ConnectFailed {
+    message: String,
+  },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -314,22 +320,35 @@ pub struct PartySession {
   pub host_state_at: Option<std::time::Instant>,
 }
 
+/// The way out to the relay: [`run_socket`] writes what it is given. Dropping it says goodbye.
 pub struct PartyConnection {
-  write: SplitSink<WsStream, Message>,
+  out: UnboundedSender<String>,
 }
 
 impl PartyConnection {
-  pub async fn send(&mut self, msg: &SyncMessage) -> Result<(), String> {
+  pub fn send(&self, msg: &SyncMessage) -> Result<(), String> {
     let json = to_wire(msg)?;
-    self
-      .write
-      .send(Message::Text(json.into()))
-      .await
-      .map_err(|e| e.to_string())
+    self.out.send(json).map_err(|e| e.to_string())
   }
+}
 
-  pub async fn close(&mut self) {
-    let _ = self.write.close().await;
+/// How long the relay's socket may take for things.
+#[derive(Clone, Copy, Debug)]
+pub struct SocketLimits {
+  /// Until the relay took the connection, and for one write.
+  pub connect: Duration,
+  /// A guest that heard nothing for this long has lost the connection. Why: a network that goes
+  /// away without a goodbye (another Wi-Fi, a VPN, sleep) reports nothing to a socket that only
+  /// reads, so the guest sat in a dead party for good. A host speaks every 2 s.
+  pub silence: Duration,
+}
+
+impl Default for SocketLimits {
+  fn default() -> Self {
+    Self {
+      connect: Duration::from_secs(10),
+      silence: Duration::from_secs(15),
+    }
   }
 }
 
@@ -340,24 +359,40 @@ pub fn now_ms() -> u64 {
     .as_millis() as u64
 }
 
-pub async fn connect_to_relay(
+/// Opens a socket to the relay in a task of its own and returns at once: the first message is
+/// [`SyncMessage::Connected`] or [`SyncMessage::ConnectFailed`]. Dropping both ends stops it, also
+/// while it connects. Why not awaited here: the callers run on the pump, where a relay that does
+/// not answer held up every play, pause and even the Cancel.
+pub fn open_party_socket(
   relay_url: &str,
   action: &str,
   params: &[(&str, &str)],
-) -> Result<(PartyConnection, SplitStream<WsStream>), String> {
-  let mut url = url::Url::parse(relay_url).map_err(|e| format!("Invalid relay URL: {}", e))?;
-  url.query_pairs_mut().append_pair("action", action);
-  for (k, v) in params {
-    url.query_pairs_mut().append_pair(k, v);
+  limits: SocketLimits,
+) -> (PartyConnection, UnboundedReceiver<SyncMessage>) {
+  let (out, outgoing) = unbounded_channel();
+  let (incoming, incoming_rx) = unbounded_channel();
+  match url::Url::parse(relay_url) {
+    Ok(mut url) => {
+      url.query_pairs_mut().append_pair("action", action);
+      for (k, v) in params {
+        url.query_pairs_mut().append_pair(k, v);
+      }
+      info!("Connecting to party relay: action={action}");
+      tokio::spawn(run_socket(
+        url,
+        action == "join",
+        outgoing,
+        incoming,
+        limits,
+      ));
+    }
+    Err(e) => {
+      let _ = incoming.send(SyncMessage::ConnectFailed {
+        message: format!("Invalid relay URL: {e}"),
+      });
+    }
   }
-
-  info!("Connecting to party relay: action={}", action);
-  let (ws_stream, _) = connect_async(url.as_str())
-    .await
-    .map_err(|e| format!("WebSocket connection failed: {}", e))?;
-
-  let (write, read) = ws_stream.split();
-  Ok((PartyConnection { write }, read))
+  (PartyConnection { out }, incoming_rx)
 }
 
 pub fn parse_sync_message(text: &str) -> Option<SyncMessage> {
@@ -374,43 +409,91 @@ pub fn parse_sync_message(text: &str) -> Option<SyncMessage> {
 /// joins again with the same code ([`Network::rejoin_party`](super::Network)).
 pub const CONNECTION_LOST: &str = "Connection lost";
 
-pub async fn start_party_reader(
-  mut read: SplitStream<WsStream>,
-  incoming_tx: tokio::sync::mpsc::UnboundedSender<SyncMessage>,
+/// Whether silence after `msg` means a lost connection. Only a host that speaks the `party`
+/// object is known to talk every 2 s, also when it plays nothing: an older one may be quiet for
+/// as long as it likes. After the relay's welcome nothing is expected until the host spoke, so a
+/// host whose own machine is away costs its guests one try and not one after the other (the relay
+/// counts them).
+fn expects_more(msg: &SyncMessage, before: bool) -> bool {
+  match msg {
+    SyncMessage::JoinedRoom { .. } => false,
+    SyncMessage::SyncState { party, .. } => party.as_ref().is_some_and(|party| party.v > 0),
+    _ => before,
+  }
+}
+
+async fn run_socket(
+  url: url::Url,
+  guest: bool,
+  mut outgoing: UnboundedReceiver<String>,
+  incoming: UnboundedSender<SyncMessage>,
+  limits: SocketLimits,
 ) {
-  loop {
-    let Some(result) = read.next().await else {
-      // The socket ended without a close frame: the connection broke.
-      let _ = incoming_tx.send(SyncMessage::Error {
-        message: format!("{CONNECTION_LOST}: the connection ended"),
-      });
-      break;
-    };
-    match result {
-      Ok(Message::Text(text)) => {
-        if let Some(mut msg) = parse_sync_message(&text) {
-          if let SyncMessage::SyncState { received, .. } = &mut msg {
-            *received = Some(std::time::Instant::now());
-          }
-          if incoming_tx.send(msg).is_err() {
-            break;
-          }
+  let connected = tokio::select! {
+    connected = tokio::time::timeout(limits.connect, connect_async(url.as_str())) => connected,
+    // Left or cancelled meanwhile.
+    () = incoming.closed() => return,
+  };
+  let socket = match connected {
+    Ok(Ok((socket, _))) => socket,
+    failed => {
+      let message = match failed {
+        Ok(Err(e)) => format!("WebSocket connection failed: {e}"),
+        _ => "the relay did not answer".to_string(),
+      };
+      let _ = incoming.send(SyncMessage::ConnectFailed { message });
+      return;
+    }
+  };
+  let _ = incoming.send(SyncMessage::Connected);
+  let (mut write, mut read) = socket.split();
+  let mut heard = tokio::time::Instant::now();
+  let mut expects = guest;
+  let lost = loop {
+    tokio::select! {
+      json = outgoing.recv() => {
+        let Some(json) = json else {
+          let _ = tokio::time::timeout(Duration::from_secs(1), write.close()).await;
+          return;
+        };
+        match tokio::time::timeout(limits.connect, write.send(Message::Text(json.into()))).await {
+          Ok(Ok(())) => {}
+          Ok(Err(e)) => break e.to_string(),
+          Err(_) => break "the relay takes nothing".to_string(),
         }
       }
-      Ok(Message::Close(_)) => {
-        let _ = incoming_tx.send(SyncMessage::RoomClosed);
-        break;
+      frame = read.next() => {
+        heard = tokio::time::Instant::now();
+        match frame {
+          Some(Ok(Message::Text(text))) => {
+            if let Some(mut msg) = parse_sync_message(&text) {
+              if let SyncMessage::SyncState { received, .. } = &mut msg {
+                *received = Some(std::time::Instant::now());
+              }
+              expects = guest && expects_more(&msg, expects);
+              // Nobody listens any more: `outgoing` ends too and says goodbye.
+              let _ = incoming.send(msg);
+            }
+          }
+          Some(Ok(Message::Close(_))) => {
+            let _ = incoming.send(SyncMessage::RoomClosed);
+            return;
+          }
+          Some(Ok(_)) => {}
+          Some(Err(e)) => break e.to_string(),
+          // The socket ended without a close frame: the connection broke.
+          None => break "the connection ended".to_string(),
+        }
       }
-      Ok(_) => {}
-      Err(e) => {
-        error!("WebSocket read error: {}", e);
-        let _ = incoming_tx.send(SyncMessage::Error {
-          message: format!("{CONNECTION_LOST}: {e}"),
-        });
-        break;
+      () = tokio::time::sleep_until(heard + limits.silence), if expects => {
+        break "nothing heard any more".to_string();
       }
     }
-  }
+  };
+  warn!("the party's connection is lost: {lost}");
+  let _ = incoming.send(SyncMessage::Error {
+    message: format!("{CONNECTION_LOST}: {lost}"),
+  });
 }
 
 #[cfg(test)]

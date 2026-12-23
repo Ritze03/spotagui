@@ -8,8 +8,14 @@ pub(crate) const NEXT_MAX: usize = 20;
 pub(crate) const LIST_MAX: usize = 100;
 /// How many of them come before the picked song (so Previous works at the host).
 const LIST_BEFORE: usize = 10;
-/// The longest uri taken in or sent: only a song file's tags can make one this long.
+/// The longest uri taken in or sent.
 const URI_MAX: usize = 300;
+/// The same for a song file's tags. Why longer: they are percent-encoded, a Japanese letter takes
+/// nine characters, so an ordinary song was over the common limit and nobody was told. Three of
+/// this length (a pick, its list, the song it was made at) still fit in one message.
+const LOCAL_URI_MAX: usize = 1000;
+/// How long the songs of one add to the host's queue may be together.
+const QUEUE_ADD_MAX: usize = 3000;
 /// A Spotify id's length.
 const ID_LEN: usize = 22;
 
@@ -27,10 +33,12 @@ pub(crate) fn wire_uri(uri: &str) -> Option<String> {
 /// A song another person sent, as a canonical uri, or `None` when it is not one.
 pub(crate) fn read_uri(text: &str) -> Option<String> {
   use rspotify::prelude::Id;
-  if text.len() > URI_MAX || text.chars().any(char::is_control) {
+  let local = crate::core::local_entry::is_local_uri(text);
+  let max = if local { LOCAL_URI_MAX } else { URI_MAX };
+  if text.len() > max || text.chars().any(char::is_control) {
     return None;
   }
-  if crate::core::local_entry::is_local_uri(text) {
+  if local {
     return crate::core::local_entry::parse_uri(text).map(|_| text.to_string());
   }
   let uri = crate::infra::network::ids::playable_id(text)?.uri();
@@ -44,6 +52,31 @@ pub(crate) fn read_list(list: &[String], max: usize) -> Vec<String> {
     .take(max)
     .filter_map(|uri| read_uri(uri))
     .collect()
+}
+
+/// The songs of `list` one request can carry: the relay drops a longer message without a word.
+pub(crate) fn queue_add(list: impl Iterator<Item = String>) -> Vec<String> {
+  let mut length = 0;
+  list
+    .take(LIST_MAX)
+    .take_while(|uri| {
+      length += uri.len() + 3;
+      length <= QUEUE_ADD_MAX
+    })
+    .collect()
+}
+
+/// Under repeat one the song's end is next to its start: where the host is in the song, or `None`
+/// when a guest at `current_ms` is within `near_ms` of it around the loop.
+pub(crate) fn place_in_loop(
+  host_ms: u64,
+  current_ms: u64,
+  length_ms: u64,
+  near_ms: u64,
+) -> Option<u64> {
+  let host_ms = host_ms % length_ms.max(1);
+  let apart = host_ms.abs_diff(current_ms % length_ms.max(1));
+  (apart.min(length_ms.saturating_sub(apart)) > near_ms).then_some(host_ms)
 }
 
 /// Whether Spotify's player can play it (a song file is played by the app itself).
@@ -157,6 +190,9 @@ pub(crate) const GUEST_QUEUE_MAX: usize = 200;
 /// Requests a member may send in [`RATE_WINDOW`]; seeks are counted apart.
 const RATE_MAX: usize = 10;
 const SEEK_RATE_MAX: usize = 30;
+/// How many members' worth of requests all guests together may send. Why: the limit per member
+/// goes by name, and a guest can take a new name at the relay whenever it likes.
+const ROOM_RATE: usize = 3;
 const RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
 /// A skip for a song that changed this recently is late (another member's skip moved it).
 const SKIP_LATE: std::time::Duration = std::time::Duration::from_secs(5);
@@ -165,25 +201,35 @@ const SKIP_LATE: std::time::Duration = std::time::Duration::from_secs(5);
 #[derive(Debug, Default)]
 pub(crate) struct Limiter {
   sent: std::collections::HashMap<(String, bool), std::collections::VecDeque<std::time::Instant>>,
+  /// Everyone's together: requests, and seeks.
+  room: [std::collections::VecDeque<std::time::Instant>; 2],
 }
 
 impl Limiter {
   pub(crate) fn admit(&mut self, member: &str, seek: bool, now: std::time::Instant) -> bool {
-    if self.sent.len() > 64 {
-      self.sent.clear();
-    }
+    let old = |at: &std::time::Instant| now.saturating_duration_since(*at) >= RATE_WINDOW;
     let max = if seek { SEEK_RATE_MAX } else { RATE_MAX };
+    let room = &mut self.room[usize::from(seek)];
+    while room.front().is_some_and(old) {
+      room.pop_front();
+    }
+    if room.len() >= max * ROOM_RATE {
+      return false;
+    }
+    if self.sent.len() > 64 {
+      self
+        .sent
+        .retain(|_, sent| sent.back().is_some_and(|at| !old(at)));
+    }
     let sent = self.sent.entry((member.to_string(), seek)).or_default();
-    while sent
-      .front()
-      .is_some_and(|at| now.saturating_duration_since(*at) >= RATE_WINDOW)
-    {
+    while sent.front().is_some_and(old) {
       sent.pop_front();
     }
     if sent.len() >= max {
       return false;
     }
     sent.push_back(now);
+    room.push_back(now);
     true
   }
 }
@@ -320,7 +366,7 @@ mod tests {
   fn a_uri_from_others_is_one_song_or_nothing() {
     assert_eq!(read_uri(&id(7)), Some(uri(7)));
     assert_eq!(read_uri(&uri(7)), Some(uri(7)));
-    let long = format!("spotify:local:{}:b:c:1", "x".repeat(URI_MAX));
+    let long = format!("spotify:local:{}:b:c:1", "x".repeat(LOCAL_URI_MAX));
     for hostile in [
       "",
       "-",
@@ -396,6 +442,44 @@ mod tests {
     assert!(limiter.admit("Ben", false, t0));
     assert!(limiter.admit("Ana", true, t0));
     assert!(limiter.admit("Ana", false, t0 + RATE_WINDOW));
+  }
+
+  #[test]
+  fn a_guest_that_changes_its_name_does_not_get_past_the_limit_of_the_room() {
+    let t0 = std::time::Instant::now();
+    let mut limiter = Limiter::default();
+    let admitted = (0..500)
+      .filter(|n| limiter.admit(&format!("Guest {n}"), false, t0))
+      .count();
+    assert_eq!(admitted, RATE_MAX * ROOM_RATE);
+    // Seeks have a room of their own, and the time passes for everyone.
+    assert!(limiter.admit("Ana", true, t0));
+    assert!(limiter.admit("Ana", false, t0 + RATE_WINDOW));
+  }
+
+  #[test]
+  fn a_song_file_with_non_latin_tags_fits_and_one_add_stays_under_the_relays_limit() {
+    let entry = crate::core::local_entry::build_uri(
+      &"\u{4e00}".repeat(20),
+      &"\u{4e00}".repeat(20),
+      &"\u{4e00}".repeat(20),
+      200_000,
+    );
+    assert!(entry.len() > URI_MAX);
+    assert_eq!(wire_uri(&entry).as_deref(), Some(entry.as_str()));
+    let sent = queue_add((0..100).map(|_| entry.clone()));
+    assert!((4..8).contains(&sent.len()), "{}", sent.len());
+    assert_eq!(queue_add((0..200).map(id)).len(), LIST_MAX);
+  }
+
+  #[test]
+  fn places_on_both_sides_of_the_loop_are_near() {
+    assert_eq!(place_in_loop(1_000, 179_000, 180_000, 3_000), None);
+    assert_eq!(place_in_loop(179_000, 1_000, 180_000, 3_000), None);
+    // The host's place is estimated past the end: it is at the start again.
+    assert_eq!(place_in_loop(181_000, 500, 180_000, 3_000), None);
+    assert_eq!(place_in_loop(181_000, 90_000, 180_000, 3_000), Some(1_000));
+    assert_eq!(place_in_loop(5, 5, 0, 3_000), None);
   }
 
   #[test]

@@ -65,8 +65,8 @@ pub struct State {
   /// The code field takes the focus the next time it is drawn.
   focus: bool,
   copied: Option<Instant>,
-  /// Cancel was pressed while connecting: the connect still runs ahead of the leave in the
-  /// engine's queue, so the page says so until the party is gone.
+  /// Cancel was pressed while connecting: the page says so until the party is gone, and a failure
+  /// that crossed it is not shown.
   cancelling: bool,
   /// A host or join went out and the phase has not moved yet: the buttons wait, for a while.
   pending: Option<Instant>,
@@ -731,7 +731,7 @@ fn room(
       let line = if party.shared_control {
         "Everyone can control playback. Your play, pause, next and previous go to the host."
       } else {
-        "The host controls playback. If you pause or skip here, the party puts you back in step."
+        "The host controls playback. You can pause here; play goes on where the host is."
       };
       ui.label(
         RichText::new(line)

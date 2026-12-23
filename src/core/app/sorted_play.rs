@@ -360,6 +360,7 @@ impl App {
     if self.party_guest_pick(pick) {
       return;
     }
+    self.party_forget_provider();
     let at = start.offset.min(tracks.len() - 1);
     // A list with no context is ours to run (module docs). Only with the own queue's hand-over,
     // which carries the next song: the terminal frontend keeps the plain list start.
