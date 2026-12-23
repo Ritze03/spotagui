@@ -1167,7 +1167,7 @@ fn next_files(app: &App) -> Vec<std::path::PathBuf> {
   let mixed = app.mixed_upcoming(&[]).unwrap_or_default();
   let mixed = mixed.into_iter().filter_map(|next| match next {
     MixedNext::Local { file, .. } => Some(file),
-    MixedNext::Spotify(_) => None,
+    MixedNext::Spotify(_) | MixedNext::Named { .. } => None,
   });
   let listed = (app.local_playback.as_ref()).and_then(|local| local.queue.get(local.index + 1));
   (queued.take(2))
