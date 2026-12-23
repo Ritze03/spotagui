@@ -37,4 +37,11 @@
   `stop_detached_holding`, `spawn_blocking`): the runner takes that lock on
   every frame.
 
+- A file is decoded with its byte length (`open_with_gain`), which makes it seekable. *Why:*
+  `Decoder::new` leaves the length unknown, and symphonia then refuses every backward seek (the
+  scrubber and Previous did nothing) and cannot open an M4A with its index at the end. Gapless is
+  off there: with a known length symphonia estimates an MP3 without a Xing header from its first
+  frames, and gapless cuts the song at that estimate (a seek past the estimate still clamps to
+  it). The price is some tens of milliseconds of encoder silence at an MP3's start and end.
+  `seek` logs its own failure, because the source dispatchers drop the result.
 - `LocalPlayer::set_volume` is the one call here that `App` makes under its own lock (`App::commit_volume`, so the gain is immediate): it stores atomics and sets the rodio player's gain, never waits on the audio thread, and works on a lost or reopening sink. Keep it that way; a call that waits goes through `bounded`.

@@ -228,7 +228,19 @@ pub(super) fn open_with_gain(
   // On decode error the caller returns with the sink already empty (no old track playing).
   // The decode is long enough for the tick to have reopened the device, or for a later stage
   // to have taken the sink; `append_for_stage` refuses both.
-  let decoder = Decoder::new(BufReader::new(file))
+  // The length makes the file seekable: without it symphonia refuses every backward seek (the
+  // scrubber, Previous' restart). Gapless off, because with a known length symphonia guesses
+  // an MP3's length from its first frames when there is no Xing header, and gapless cuts the
+  // song off there.
+  let len = file
+    .metadata()
+    .with_context(|| format!("reading audio file {}", path.display()))?
+    .len();
+  let decoder = Decoder::builder()
+    .with_data(BufReader::new(file))
+    .with_byte_len(len)
+    .with_gapless(false)
+    .build()
     .with_context(|| format!("decoding audio file {}", path.display()))?;
   Ok(decoder.amplify(gain))
 }
@@ -685,7 +697,10 @@ impl LocalPlayer {
   pub fn seek(&self, pos: Duration) -> Result<()> {
     let sink = self.live_player()?;
     match self.bounded(move || sink.try_seek(pos)) {
-      Some(result) => result.map_err(|e| anyhow::anyhow!("seeking local audio: {e}")),
+      // Warned here: the dispatchers drop the result.
+      Some(result) => result
+        .map_err(|e| anyhow::anyhow!("seeking local audio: {e}"))
+        .inspect_err(|e| log::warn!("[audio] {e:#}")),
       None => anyhow::bail!("audio output device stopped responding"),
     }
   }
@@ -1133,5 +1148,73 @@ mod tests {
       after < Duration::from_secs(3),
       "position should not exceed the track duration, got {after:?}"
     );
+  }
+
+  /// The scrubber and Previous seek backwards: a decoder of a file must be able to.
+  #[test]
+  fn a_file_seeks_forward_and_back_to_the_start() {
+    use rodio::Source as _;
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("t.wav");
+    write_wav(&wav, 8_000, 8_000 * 4);
+    let mut files = vec![wav];
+    // A compressed format too, where ffmpeg is there to make one.
+    for name in [
+      "t.flac",
+      "cbr.mp3",
+      "vbr.mp3",
+      "noxing.mp3",
+      "quiet_tail.mp3",
+      "t.ogg",
+      "t.m4a",
+    ] {
+      let path = dir.path().join(name);
+      let mut cmd = std::process::Command::new("ffmpeg");
+      cmd.args(["-y", "-v", "error", "-f", "lavfi", "-i"]);
+      cmd.arg("sine=frequency=440:duration=4:sample_rate=44100");
+      match name {
+        "vbr.mp3" => {
+          cmd.args(["-q:a", "4"]);
+        }
+        "noxing.mp3" => {
+          cmd.args(["-b:a", "128k", "-write_xing", "0"]);
+        }
+        // Variable rate with no header, high first: a length guessed from the start is short.
+        "quiet_tail.mp3" => {
+          cmd.args([
+            "-f",
+            "lavfi",
+            "-i",
+            "anoisesrc=duration=4:sample_rate=44100",
+          ]);
+          cmd.args(["-filter_complex", "[1][0]concat=n=2:v=0:a=1"]);
+          cmd.args(["-q:a", "2", "-write_xing", "0"]);
+        }
+        _ => {}
+      }
+      if cmd.arg(&path).status().is_ok_and(|s| s.success()) {
+        files.push(path);
+      }
+    }
+    for path in files {
+      let name = path.file_name().unwrap().to_string_lossy().into_owned();
+      let whole = open_with_gain(&path, 1.0).unwrap().count();
+      let mut source = open_with_gain(&path, 1.0).unwrap();
+      let per_second = source.sample_rate().get() as usize * source.channels().get() as usize;
+      source.try_seek(Duration::from_secs(3)).expect(&name);
+      assert!(source.next().is_some(), "{name}");
+      source.try_seek(Duration::ZERO).expect(&name);
+      let after = source.count();
+      assert!(
+        after.abs_diff(whole) < per_second / 10,
+        "{name}: {after} of {whole}"
+      );
+      // Nothing is cut off the end.
+      let seconds = if name == "quiet_tail.mp3" { 8 } else { 4 };
+      assert!(
+        whole + per_second / 10 > seconds * per_second,
+        "{name}: {whole}"
+      );
+    }
   }
 }
