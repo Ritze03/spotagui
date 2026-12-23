@@ -2,7 +2,7 @@
 //! scrubber, and the scrubber with the elapsed and total time, its track 5 points tall and 14
 //! points above the bar's bottom edge.
 
-use super::logic::{clock, remaining_clock};
+use super::logic::{clock, remaining_clock, Head};
 use super::{cell, State, SCRUB_INSET};
 use crate::core::action::Action;
 use crate::egui_ui::link::Command;
@@ -152,8 +152,8 @@ pub(super) fn scrubber(
   let duration = item.map_or(0, |item| u64::from(item.duration_ms));
   let live = item.is_some_and(|item| item.is_live);
   let enabled = duration > 0 && !live;
-  let actual = view.position_now(now);
-  let before = state.seek.shown(actual, now).min(duration.max(actual));
+  let head = Head::of(view, now);
+  let before = state.seek.shown(head, now).min(duration.max(head.ms));
   let fraction = if duration > 0 {
     before as f32 / duration as f32
   } else {
@@ -173,7 +173,7 @@ pub(super) fn scrubber(
   .show(ui, palette, Id::unique("bar-seek"));
   ui.add_space(TIME_GAP);
   let (total, _) = ui.allocate_exact_size(vec2(TIME_WIDTH, TRACK_HEIGHT), egui::Sense::hover());
-  let (shown, seek) = state.seek.step(out.slide, actual, duration, now);
+  let (shown, seek) = state.seek.step(out.slide, head, duration, now);
   if let Some(ms) = seek {
     commands.push(Command::act(Action::SeekTo(ms)));
   }
@@ -182,7 +182,7 @@ pub(super) fn scrubber(
   painter.text(
     elapsed.right_center(),
     Align2::RIGHT_CENTER,
-    clock(shown.min(duration.max(shown))),
+    clock(shown.min(duration.max(head.ms))),
     font.clone(),
     palette.text_2,
   );

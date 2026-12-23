@@ -683,6 +683,9 @@ pub fn description(snapshot: &Snapshot, playlist: &str) -> Result<String, String
     .ok_or_else(|| "not known without a connection".to_owned())
 }
 
+/// The engine's default `behavior.volume_increment`.
+const VOLUME_KEY_STEP: u8 = 10;
+
 /// Applies what `action` would have done to the snapshot, as far as the echo knows.
 pub fn echo(snapshot: &mut Snapshot, action: &Action, now: Instant) {
   match action {
@@ -694,6 +697,13 @@ pub fn echo(snapshot: &mut Snapshot, action: &Action, now: Instant) {
     Action::Pause => set_playing(snapshot, false, now),
     Action::SeekTo(ms) => snapshot.position = Position::new(u64::from(*ms), now),
     Action::SetVolume(level) => Arc::make_mut(&mut snapshot.playback).volume_percent = *level,
+    Action::VolumeUp | Action::VolumeDown => {
+      let view = Arc::make_mut(&mut snapshot.playback);
+      view.volume_percent = match action {
+        Action::VolumeUp => view.volume_percent.saturating_add(VOLUME_KEY_STEP).min(100),
+        _ => view.volume_percent.saturating_sub(VOLUME_KEY_STEP),
+      };
+    }
     Action::ToggleSaveCurrentItem => {
       let view = Arc::make_mut(&mut snapshot.playback);
       view.liked = !view.liked;
@@ -983,6 +993,8 @@ mod tests {
     assert_eq!(snapshot.position_now(now), 90_000);
     echo(&mut snapshot, &Action::SetVolume(7), now);
     assert_eq!(snapshot.playback.volume_percent, 7);
+    echo(&mut snapshot, &Action::VolumeUp, now);
+    assert_eq!(snapshot.playback.volume_percent, 17);
     assert!(snapshot.playback.liked);
     echo(&mut snapshot, &Action::ToggleSaveCurrentItem, now);
     assert!(!snapshot.playback.liked);

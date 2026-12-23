@@ -186,9 +186,10 @@ pub(super) fn heart(
   now: Instant,
   commands: &mut Vec<Command>,
 ) {
-  let liked = Held::shown(state.liked, view.playback.liked, now, |held, actual| {
-    held == actual
-  });
+  let track = (view.playback.item.as_ref()).and_then(|item| item.uri.as_deref());
+  let actual = view.playback.liked;
+  let liked = Held::settle(&mut state.liked, track, now, |held| held.value == actual);
+  let liked = liked.unwrap_or(actual);
   let (icon, tone) = match (view.playback.item.is_some(), liked) {
     (false, _) => (Icon::Heart, Tone::Disabled),
     (true, true) => (Icon::HeartFilled, Tone::Liked),
@@ -203,7 +204,7 @@ pub(super) fn heart(
     .show(ui, palette, Id::unique("bar-heart"))
     .on_hover_text(tip);
   if response.clicked() {
-    state.liked = Some(Held::new(!liked, now));
+    state.liked = Some(Held::new(!liked, actual, track, now));
     commands.push(Command::act(Action::ToggleSaveCurrentItem));
   }
 }

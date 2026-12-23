@@ -14,7 +14,7 @@ pub mod sync;
 pub mod timing;
 
 use crate::core::action::Action;
-use crate::egui_ui::bar::logic::Held;
+use crate::egui_ui::bar::logic::{Head, Seek};
 use crate::egui_ui::cache::Covers;
 use crate::egui_ui::link::Command;
 use crate::egui_ui::model::{LyricsState, LyricsView, Snapshot};
@@ -44,8 +44,6 @@ const FADE_SECONDS: f64 = stack::GLIDE_SECONDS;
 const SCROLL_SECONDS: f64 = 0.8;
 /// How often a playing page repaints for the sweep and the drift.
 const FRAME: Duration = Duration::from_millis(33);
-/// The engine's position counts as having reached a click's target within this many ms.
-const SEEK_NEAR_MS: u64 = 800;
 /// `.ly-line:hover{opacity:.8}`.
 const HOVER_OPACITY: f32 = 0.8;
 /// Plain lyrics: every line the same, a little smaller and quieter than a current one.
@@ -182,7 +180,7 @@ pub struct State {
   levels: Vec<Tween>,
   backdrop: Backdrop,
   /// The target of a click on a line, shown until the engine's position gets there.
-  held: Option<Held<u64>>,
+  seek: Seek,
 }
 
 impl Default for State {
@@ -197,7 +195,7 @@ impl Default for State {
       built: None,
       levels: Vec::new(),
       backdrop: Backdrop::default(),
-      held: None,
+      seek: Seek::default(),
     }
   }
 }
@@ -263,10 +261,11 @@ impl State {
     &mut self,
     line: &crate::egui_ui::model::LyricLine,
     offset_ms: i64,
+    head: Head,
     at: Instant,
   ) -> Command {
     let target = timing::seek_target(line, offset_ms);
-    self.held = Some(Held::new(u64::from(target), at));
+    self.seek.hold(u64::from(target), head, at);
     self.resume();
     Command::act(Action::SeekTo(target))
   }
@@ -473,10 +472,8 @@ fn lines(
     .item
     .as_ref()
     .map_or(0, |item| u64::from(item.duration_ms));
-  let actual = view.position_now(at);
-  let position = Held::shown(state.held, actual, at, |target, actual| {
-    target.abs_diff(actual) <= SEEK_NEAR_MS
-  });
+  let head = Head::of(view, at);
+  let position = state.seek.shown(head, at);
   let lyric_time = timing::lyric_time(position, env.offset_ms);
   let active = if synced {
     timing::active_line(&lyrics.lines, lyric_time)
@@ -589,12 +586,12 @@ fn lines(
   state.built = Some(built);
   if synced {
     if let Some(k) = asked {
-      commands.push(state.clicked(&lyrics.lines[k], env.offset_ms, at));
+      commands.push(state.clicked(&lyrics.lines[k], env.offset_ms, head, at));
     }
     let by_words = lyrics.words.iter().any(|line| !line.is_empty());
     corner_button(ui, area, inset, palette, state, (env, by_words), commands);
   }
-  if let Some(wait) = Held::expires_in(state.held, at) {
+  if let Some(wait) = state.seek.expires_in(at) {
     ctx.request_repaint_after(wait + Duration::from_millis(5));
   }
 }
@@ -921,14 +918,20 @@ mod tests {
       text: "two".into(),
     };
     let at = Instant::now();
-    let command = state.clicked(&line, 500, at);
+    let head = |ms| Head {
+      ms,
+      playing: true,
+      track: Some("a"),
+    };
+    let command = state.clicked(&line, 500, head(1000), at);
     assert_eq!(command, Command::act(Action::SeekTo(5510)));
     assert!(!state.is_paused());
-    // The asked-for position is what the page times by until the engine reaches it.
-    let shown = Held::shown(state.held, 1000, at, |t, a| t.abs_diff(a) <= SEEK_NEAR_MS);
-    assert_eq!(shown, 5510);
-    let reached = Held::shown(state.held, 5400, at, |t, a| t.abs_diff(a) <= SEEK_NEAR_MS);
-    assert_eq!(reached, 5400);
+    // The asked-for position is what the page times by until the engine reaches it, and it never
+    // comes back once the engine did.
+    assert_eq!(state.seek.shown(head(1000), at), 5510);
+    let later = at + Duration::from_millis(1000);
+    assert_eq!(state.seek.shown(head(5530), at), 5530);
+    assert_eq!(state.seek.shown(head(6530), later), 6530);
   }
 
   // A real context: lay the page out, click the second line, and read the command that comes out.

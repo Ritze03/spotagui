@@ -160,7 +160,7 @@ pub fn show(
   let wake = [
     state.seek.expires_in(now),
     state.volume.expires_in(now),
-    Held::expires_in(state.liked, now),
+    Held::expires_in(&state.liked, now),
   ]
   .into_iter()
   .flatten()
@@ -403,7 +403,7 @@ mod tests {
     frame(vec![button(false)], &mut volume, &mut commands);
     frame(vec![], &mut volume, &mut commands);
     assert_eq!(commands, vec![Command::act(Action::SetVolume(50))]);
-    // Whichever slider asks, the shown level is the chosen one until the engine echoes it.
+    // Whichever slider asks, the shown level is the chosen one until the engine has it.
     assert_eq!(volume.shown(10, now), 50);
     assert_eq!(volume.shown(50, now), 50);
   }
@@ -428,7 +428,7 @@ mod tests {
       };
       let mut output = ctx.run_ui(input, |ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
-        let level = volume.shown_with(50, 100, now);
+        let level = volume.settle(50, now);
         volume_slider(
           ui,
           volume,

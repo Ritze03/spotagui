@@ -1,6 +1,7 @@
 //! The bar's decisions, as plain functions and small state machines over scalars: what time to
 //! show, when a seek or a volume change is sent, what a mute does. No `egui` in here.
 
+use crate::egui_ui::model::Snapshot;
 use crate::egui_ui::volume::{self, user_volume};
 use crate::egui_ui::widgets::Slide;
 use std::time::{Duration, Instant};
@@ -13,46 +14,60 @@ pub const VOLUME_EVERY: Duration = Duration::from_millis(80);
 pub const VOLUME_STEP: i32 = 5;
 /// The engine's position counts as having reached a seek target within this many milliseconds.
 const SEEK_NEAR_MS: u64 = 800;
+/// A position this far off the way it was on is another seek, not a late or corrected report.
+const SEEK_ELSEWHERE_MS: u64 = 3000;
 /// Points of pixel-precise wheel movement (a touchpad) that make one step. A mouse wheel's
 /// notch is reported in lines and is one step by itself.
 const SCROLL_NOTCH: f32 = 50.0;
 /// The volume restored by un-muting when nothing was remembered.
 const DEFAULT_VOLUME: u8 = 50;
 
-/// A value the user just set, kept on screen until the engine confirms it or the hold ends.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// A value the user just set, kept on screen until the engine has it. It ends at the first
+/// confirmation, when the engine's value goes somewhere else (another control, another client),
+/// with the track it was set for, and after [`HOLD`] at the latest. *Why at the first
+/// confirmation:* a playhead moves on, so a target compared again later no longer matches and
+/// would be shown a second time.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Held<T> {
   pub value: T,
-  pub until: Instant,
+  /// The engine's value when this one was set.
+  before: T,
+  track: Option<String>,
+  at: Instant,
 }
 
 impl<T: Copy> Held<T> {
-  pub fn new(value: T, now: Instant) -> Self {
+  pub fn new(value: T, before: T, track: Option<&str>, now: Instant) -> Self {
     Held {
       value,
-      until: now + HOLD,
+      before,
+      track: track.map(str::to_owned),
+      at: now,
     }
   }
 
-  /// The value to draw: the held one while it is fresh and `confirmed` says the engine has not
-  /// caught up with it, else the engine's.
-  pub fn shown(
-    held: Option<Held<T>>,
-    actual: T,
+  /// Drops the hold when it is over: its time is up, another track plays, or `over` says the
+  /// engine confirmed the value or went elsewhere. What is left is the value to draw.
+  pub fn settle(
+    held: &mut Option<Held<T>>,
+    track: Option<&str>,
     now: Instant,
-    confirmed: impl Fn(T, T) -> bool,
-  ) -> T {
-    match held {
-      Some(held) if now < held.until && !confirmed(held.value, actual) => held.value,
-      _ => actual,
+    over: impl Fn(&Held<T>) -> bool,
+  ) -> Option<T> {
+    if held.as_ref().is_some_and(|held| {
+      now.saturating_duration_since(held.at) >= HOLD || held.track.as_deref() != track || over(held)
+    }) {
+      *held = None;
     }
+    held.as_ref().map(|held| held.value)
   }
 
   /// When the window must look again to let go of this value, if it is still held.
-  pub fn expires_in(held: Option<Held<T>>, now: Instant) -> Option<Duration> {
+  pub fn expires_in(held: &Option<Held<T>>, now: Instant) -> Option<Duration> {
     held
-      .filter(|held| now < held.until)
-      .map(|held| held.until - now)
+      .as_ref()
+      .and_then(|held| (held.at + HOLD).checked_duration_since(now))
+      .filter(|left| !left.is_zero())
   }
 }
 
@@ -82,101 +97,160 @@ pub fn seek_target(fraction: f32, duration_ms: u64) -> Option<u32> {
   })
 }
 
-/// The scrubber's memory between frames.
+/// Where the engine says the playhead is, and what plays there.
+#[derive(Debug, Clone, Copy)]
+pub struct Head<'a> {
+  pub ms: u64,
+  pub playing: bool,
+  /// The playing item's uri.
+  pub track: Option<&'a str>,
+}
+
+impl<'a> Head<'a> {
+  pub fn of(view: &'a Snapshot, now: Instant) -> Head<'a> {
+    Head {
+      ms: view.position_now(now),
+      playing: view.is_playing(),
+      track: (view.playback.item.as_ref()).and_then(|item| item.uri.as_deref()),
+    }
+  }
+}
+
+/// A seek the user asked for, until the engine is there; the scrubber and the lyrics page each
+/// keep one. A seek and a drag belong to the track they began on.
 #[derive(Debug, Default)]
 pub struct Seek {
   held: Option<Held<u64>>,
+  /// The track the running drag began on.
+  drag: Option<Option<String>>,
 }
 
 impl Seek {
-  /// The playhead to draw before the slider has been asked: the target of a seek that has not
-  /// been confirmed yet, else the engine's position.
-  pub fn shown(&self, actual_ms: u64, now: Instant) -> u64 {
-    Held::shown(self.held, actual_ms, now, |target, actual| {
-      target.abs_diff(actual) <= SEEK_NEAR_MS
+  /// The playhead to draw: the target of a seek the engine has not reached yet, moving on while
+  /// the track plays, else the engine's position.
+  pub fn shown(&mut self, head: Head, now: Instant) -> u64 {
+    let ran = |held: &Held<u64>| match head.playing {
+      true => now.saturating_duration_since(held.at).as_millis() as u64,
+      false => 0,
+    };
+    // The engine may take the seek at any time since the click, so its playhead may be anywhere
+    // from the target to where the target would be by now.
+    let on_the_way_from = |from: u64, held: &Held<u64>, near: u64| {
+      (from.saturating_sub(near)..=from + ran(held) + near).contains(&head.ms)
+    };
+    let since = self.held.as_ref().map_or(0, ran);
+    Held::settle(&mut self.held, head.track, now, |held| {
+      on_the_way_from(held.value, held, SEEK_NEAR_MS)
+        || !on_the_way_from(held.before, held, SEEK_ELSEWHERE_MS)
     })
+    .map_or(head.ms, |target| target + since)
+  }
+
+  /// A seek to `ms` was sent.
+  pub fn hold(&mut self, ms: u64, head: Head, now: Instant) {
+    self.held = Some(Held::new(ms, head.ms, head.track, now));
   }
 
   /// What the slider saw this frame: the playhead to show and the seek to send. Dragging only
-  /// shows the position under the pointer; letting go sends exactly one seek and holds it.
+  /// shows the position under the pointer; letting go sends exactly one seek and holds it. A drag
+  /// the track changed under sends nothing: its place meant the song before.
   pub fn step(
     &mut self,
     slide: Slide,
-    actual_ms: u64,
+    head: Head,
     duration_ms: u64,
     now: Instant,
   ) -> (u64, Option<u32>) {
-    if self.held.is_some_and(|held| now >= held.until) {
-      self.held = None;
+    let (fraction, released) = match slide {
+      Slide::Idle => {
+        self.drag = None;
+        return (self.shown(head, now), None);
+      }
+      Slide::Dragging(fraction) => (fraction, false),
+      Slide::Released(fraction) => (fraction, true),
+    };
+    let track = head.track.map(str::to_owned);
+    let same = *self.drag.get_or_insert_with(|| track.clone()) == track;
+    if released {
+      self.drag = None;
     }
-    match slide {
-      Slide::Idle => (self.shown(actual_ms, now), None),
-      Slide::Dragging(fraction) => (
-        seek_target(fraction, duration_ms).map_or(actual_ms, u64::from),
-        None,
-      ),
-      Slide::Released(fraction) => match seek_target(fraction, duration_ms) {
-        Some(ms) => {
-          self.held = Some(Held::new(u64::from(ms), now));
-          (u64::from(ms), Some(ms))
+    match seek_target(fraction, duration_ms).filter(|_| same) {
+      Some(ms) => {
+        if released {
+          self.hold(u64::from(ms), head, now);
         }
-        None => (actual_ms, None),
-      },
+        (u64::from(ms), released.then_some(ms))
+      }
+      None => (self.shown(head, now), None),
     }
   }
 
   pub fn expires_in(&self, now: Instant) -> Option<Duration> {
-    Held::expires_in(self.held, now)
+    Held::expires_in(&self.held, now)
   }
 }
 
-/// The volume's memory between frames: what is shown until the engine echoes it, when the last
+/// The volume's memory between frames: what is shown until the engine has it, when the last
 /// change was sent, and the level a mute will restore.
 #[derive(Debug, Default)]
 pub struct Volume {
   held: Option<Held<u8>>,
-  sent: Option<(u8, Instant)>,
+  /// The levels sent since the engine last agreed: it passes through them on its way.
+  sent: Vec<u8>,
+  sent_at: Option<Instant>,
+  /// The engine's level on the user's scale, as last seen.
+  engine: Option<u8>,
   saved: Option<u8>,
   scroll: f32,
 }
 
 impl Volume {
   /// The level to draw before the slider has been asked: what the user chose until the engine
-  /// echoes it, else the engine's volume as the user's own scale shows it ([`user_volume`]).
-  pub fn shown(&self, actual: u8, now: Instant) -> u8 {
-    match (self.held, volume::slider()) {
-      // Soloist: the runtime's remembered slider, never one read off a (possibly stale) echo.
-      (Some(held), _) if now < held.until => held.value,
-      (_, Some(slider)) => slider,
-      _ => self.shown_with(actual, volume::cap(), now),
-    }
+  /// has it, else the engine's volume as the user's own scale shows it ([`user_volume`]).
+  pub fn shown(&mut self, actual: u8, now: Instant) -> u8 {
+    // Soloist: the runtime's remembered slider, never one read off a (possibly stale) echo.
+    let level = volume::slider().unwrap_or_else(|| user_volume(actual, volume::cap()));
+    self.settle(level, now)
   }
 
-  /// [`Volume::shown`] under the maximum volume `cap`.
-  pub fn shown_with(&self, actual: u8, cap: u8, now: Instant) -> u8 {
-    match self.held {
-      // Held while fresh, echoed or not: reading the echo back through the cap would move the
-      // knob by a rounding step (37 sent, 15 echoed, 38 read back).
-      Some(held) if now < held.until => held.value,
-      _ => user_volume(actual, cap),
+  /// [`Volume::shown`] with the engine's `level` already on the user's scale.
+  pub fn settle(&mut self, level: u8, now: Instant) -> u8 {
+    self.engine = Some(level);
+    let sent = &self.sent;
+    let shown = Held::settle(&mut self.held, None, now, |held| {
+      level == held.value || (level != held.before && !sent.contains(&level))
+    });
+    if self.held.is_none() {
+      self.sent.clear();
     }
+    shown.unwrap_or(level)
   }
 
   /// A level the user chose (the slider, the wheel, the mute button): the one to send now, if
   /// any. While dragging a change goes out at most every [`VOLUME_EVERY`]; the last one always
-  /// goes out on release.
+  /// goes out on release. Nothing is sent when the engine is at the level already, or was just
+  /// told it; what this control sent some time ago says nothing about where the engine is.
   pub fn choose(&mut self, target: u8, now: Instant, released: bool) -> Option<u8> {
     let target = target.min(100);
-    self.held = Some(Held::new(target, now));
-    let due = match self.sent {
-      None => true,
-      Some((sent, _)) if sent == target => false,
-      Some((_, at)) => released || now.duration_since(at) >= VOLUME_EVERY,
-    };
+    if self.sent.last().copied().or(self.engine) == Some(target) {
+      // Already there or on its way; a level held but never sent is given up.
+      self.held = (!self.sent.is_empty()).then(|| self.hold(target, now));
+      return None;
+    }
+    self.held = Some(self.hold(target, now));
+    let due = released
+      || self
+        .sent_at
+        .is_none_or(|at| now.saturating_duration_since(at) >= VOLUME_EVERY);
     due.then(|| {
-      self.sent = Some((target, now));
+      self.sent_at = Some(now);
+      self.sent.push(target);
       target
     })
+  }
+
+  fn hold(&self, target: u8, now: Instant) -> Held<u8> {
+    Held::new(target, self.engine.unwrap_or(target), None, now)
   }
 
   /// The speaker button: mute (remembering the level) or restore it.
@@ -227,7 +301,7 @@ impl Volume {
   }
 
   pub fn expires_in(&self, now: Instant) -> Option<Duration> {
-    Held::expires_in(self.held, now)
+    Held::expires_in(&self.held, now)
   }
 }
 
@@ -261,49 +335,116 @@ mod tests {
     assert_eq!(seek_target(0.5, 0), None);
   }
 
+  /// The engine's playhead at `ms` in song `track`, paused.
+  fn at(ms: u64, track: &str) -> Head<'_> {
+    Head {
+      ms,
+      playing: false,
+      track: Some(track),
+    }
+  }
+
+  fn after(start: Instant, ms: u64) -> Instant {
+    start + Duration::from_millis(ms)
+  }
+
   #[test]
   fn dragging_the_scrubber_sends_nothing_and_letting_go_sends_exactly_one_seek() {
     let now = Instant::now();
     let mut seek = Seek::default();
     let mut sent = Vec::new();
     for fraction in [0.2, 0.4, 0.6] {
-      let (shown, command) = seek.step(Slide::Dragging(fraction), 10_000, 200_000, now);
+      let (shown, command) = seek.step(Slide::Dragging(fraction), at(10_000, "a"), 200_000, now);
       assert_eq!(shown, (fraction * 200_000.0) as u64);
       sent.extend(command);
     }
     assert!(sent.is_empty());
-    let (shown, command) = seek.step(Slide::Released(0.6), 10_000, 200_000, now);
+    let (shown, command) = seek.step(Slide::Released(0.6), at(10_000, "a"), 200_000, now);
     sent.extend(command);
     assert_eq!((shown, sent.as_slice()), (120_000, &[120_000][..]));
     // The frames after: still the target, no more commands.
     for ms in [0, 100, 1000] {
-      let later = now + Duration::from_millis(ms);
       assert_eq!(
-        seek.step(Slide::Idle, 10_000, 200_000, later),
+        seek.step(Slide::Idle, at(10_000, "a"), 200_000, after(now, ms)),
         (120_000, None)
       );
     }
   }
 
   #[test]
-  fn the_seek_target_is_held_until_the_engine_reaches_it_or_a_second_and_a_half_pass() {
+  fn a_seek_the_engine_never_follows_is_given_up_after_a_second_and_a_half() {
     let now = Instant::now();
     let mut seek = Seek::default();
-    seek.step(Slide::Released(0.5), 10_000, 200_000, now);
-    assert_eq!(
-      seek.shown(10_000, now + Duration::from_millis(1499)),
-      100_000
-    );
-    assert_eq!(seek.shown(99_500, now + Duration::from_millis(100)), 99_500);
-    assert_eq!(seek.shown(10_000, now + HOLD), 10_000);
+    seek.step(Slide::Released(0.5), at(10_000, "a"), 200_000, now);
     assert_eq!(seek.expires_in(now), Some(HOLD));
+    assert_eq!(seek.shown(at(10_000, "a"), after(now, 1499)), 100_000);
+    assert_eq!(seek.shown(at(10_000, "a"), now + HOLD), 10_000);
     assert_eq!(seek.expires_in(now + HOLD), None);
+  }
+
+  #[test]
+  fn after_a_seek_the_playhead_only_goes_forward_whenever_the_engine_takes_it() {
+    // The engine is at the target `late` ms after the click and plays on from there.
+    for late in [30, 400, 1200] {
+      let start = Instant::now();
+      let mut seek = Seek::default();
+      let head = |ms| Head {
+        playing: true,
+        ..at(ms, "a")
+      };
+      seek.step(Slide::Released(0.5), head(10_000), 200_000, start);
+      let mut last = 100_000;
+      for ms in (0..3000).step_by(20) {
+        let actual = if ms < late {
+          10_000 + ms
+        } else {
+          100_000 + ms - late
+        };
+        let shown = seek.shown(head(actual), after(start, ms));
+        // The engine's lateness may cost what it cost, once; never more than it.
+        assert!(shown + late >= last, "{late}: {last} then {shown} at {ms}");
+        assert!(shown >= 100_000, "{late}: back to {shown} at {ms}");
+        last = shown;
+      }
+      assert_eq!(last, 100_000 + 2980 - late);
+    }
+  }
+
+  #[test]
+  fn another_seek_shows_while_the_first_is_held() {
+    let now = Instant::now();
+    let mut seek = Seek::default();
+    seek.step(Slide::Released(0.5), at(10_000, "a"), 200_000, now);
+    assert_eq!(seek.shown(at(10_900, "a"), after(now, 20)), 100_000);
+    assert_eq!(seek.shown(at(55_000, "a"), after(now, 40)), 55_000);
+    assert_eq!(seek.shown(at(10_900, "a"), after(now, 60)), 10_900);
+  }
+
+  #[test]
+  fn a_seek_and_a_drag_end_with_their_song() {
+    let now = Instant::now();
+    let mut seek = Seek::default();
+    // Held for song a, song b plays.
+    seek.step(Slide::Released(0.5), at(10_000, "a"), 200_000, now);
+    assert_eq!(seek.shown(at(0, "b"), now), 0);
+    // Dragged on song a, let go on song b: nothing is sent, song b's own place shows.
+    seek.step(Slide::Dragging(0.9), at(190_000, "a"), 200_000, now);
+    let drag = seek.step(Slide::Dragging(0.9), at(500, "b"), 300_000, now);
+    assert_eq!(drag, (500, None));
+    let release = seek.step(Slide::Released(0.9), at(600, "b"), 300_000, now);
+    assert_eq!(release, (600, None));
+    // The next drag is song b's.
+    seek.step(Slide::Idle, at(700, "b"), 300_000, now);
+    seek.step(Slide::Dragging(0.4), at(700, "b"), 300_000, now);
+    let release = seek.step(Slide::Released(0.5), at(700, "b"), 300_000, now);
+    assert_eq!(release, (150_000, Some(150_000)));
   }
 
   #[test]
   fn a_release_without_a_known_length_sends_nothing() {
     let mut seek = Seek::default();
-    let (shown, command) = seek.step(Slide::Released(0.5), 7_000, 0, Instant::now());
+    let now = Instant::now();
+    let (shown, command) = seek.step(Slide::Released(0.5), at(7_000, "a"), 0, now);
     assert_eq!((shown, command), (7_000, None));
   }
 
@@ -383,24 +524,60 @@ mod tests {
   }
 
   #[test]
-  fn the_slider_shows_the_users_scale_and_holds_a_chosen_value_until_the_engine_agrees() {
+  fn a_chosen_volume_is_shown_until_the_engine_has_it_and_no_longer() {
     let now = Instant::now();
     let mut volume = Volume::default();
-    assert_eq!(volume.shown_with(20, 40, now), 50);
-    volume.choose(37, now, true);
-    // The engine got 15 (37 % of 40): that is the echo, so no flicker to 38.
-    assert_eq!(volume.shown_with(15, 40, now), 37);
-    assert_eq!(volume.shown_with(30, 40, now), 37);
-    assert_eq!(volume.shown_with(30, 40, now + HOLD), 75);
+    assert_eq!(volume.settle(80, now), 80);
+    assert_eq!(volume.choose(30, now, true), Some(30));
+    assert_eq!(volume.settle(80, after(now, 100)), 30, "not there yet");
+    assert_eq!(volume.settle(30, after(now, 200)), 30);
+    // Confirmed: a key press right after it shows at once.
+    assert_eq!(volume.settle(40, after(now, 220)), 40);
+    // Never confirmed: the engine's level comes back.
+    volume.choose(10, now, true);
+    assert_eq!(volume.settle(40, now + HOLD), 40);
   }
 
   #[test]
-  fn a_chosen_volume_is_shown_until_the_engine_echoes_it() {
+  fn a_change_from_elsewhere_shows_at_once_and_the_levels_of_a_drag_do_not_end_it() {
     let now = Instant::now();
     let mut volume = Volume::default();
-    volume.choose(30, now, true);
-    assert_eq!(volume.shown(80, now), 30);
-    assert_eq!(volume.shown(30, now), 30);
-    assert_eq!(volume.shown(80, now + HOLD), 80);
+    volume.settle(50, now);
+    for (ms, level) in [(0, 55), (100, 60), (200, 65)] {
+      assert_eq!(volume.choose(level, after(now, ms), false), Some(level));
+    }
+    assert_eq!(volume.settle(55, after(now, 210)), 65);
+    assert_eq!(volume.settle(60, after(now, 220)), 65);
+    assert_eq!(volume.settle(20, after(now, 230)), 20, "a phone");
+    // The wheel counts from what is shown.
+    assert_eq!(volume.wheel(20, 1, after(now, 240)), Some(25));
+  }
+
+  #[test]
+  fn a_level_counts_as_sent_only_while_the_engine_is_there() {
+    let now = Instant::now();
+    let mut volume = Volume::default();
+    let mut engine = volume.settle(60, now);
+    let mute = |volume: &mut Volume, engine: &mut u8, ms| {
+      let shown = volume.settle(*engine, after(now, ms));
+      if let Some(level) = volume.toggle_mute(shown, after(now, ms)) {
+        *engine = level;
+      }
+      volume.settle(*engine, after(now, ms + 1))
+    };
+    assert_eq!(mute(&mut volume, &mut engine, 0), 0);
+    // The key raises it past the control; the next press mutes again.
+    engine = 10;
+    assert_eq!(mute(&mut volume, &mut engine, 100), 0);
+    assert_eq!(engine, 0);
+    assert_eq!(mute(&mut volume, &mut engine, 200), 10);
+    assert_eq!(engine, 10);
+    // The slider's own last level, after the keys moved on from it.
+    volume.choose(50, after(now, 300), true);
+    volume.settle(50, after(now, 310));
+    volume.settle(60, after(now, 320));
+    assert_eq!(volume.choose(50, after(now, 330), true), Some(50));
+    // Back to where the engine still is, with another level on its way: that is sent too.
+    assert_eq!(volume.choose(60, after(now, 340), true), Some(60));
   }
 }
