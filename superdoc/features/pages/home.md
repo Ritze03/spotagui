@@ -13,6 +13,7 @@ The first page of a fresh window: a serif greeting and up to three shelves of co
 
 ## Using it
 
+- **One card in two shelves.** A tile's and a wide card's widget ids hang on the surrounding `Ui`; a page with several shelves draws them through `Grid::shelf_row(shelf, ..)` (the wide cards push the same kind of scope), which gives each place an id scope of its own. *Why:* a saved album played lately is in "Jump back in" and "Recently played" at once, and egui sends the pointer only to the last widget drawn with an id: the upper tile was dead. The Library uses the plain `Grid::row`: a card is there once, and an id without the place survives a list that changes during a drag.
 - Click a card to open its page (`Pick::page` in `pages/mod.rs`: playlist, album, artist, podcast; a folder opens only inside the Library). The round play button that fades in on hover (tile: bottom right of the cover, 40 px; artist tiles have a circular cover and an inset button) plays the card's context. A play click wins over the open click of the same card (test `a_play_click_wins_over_the_open_click_of_the_same_card`).
 - Commands: open pushes a `Page`, which sends `Command::Restore(PageKey)` (read the saved page snapshot) then `Command::act(Action::Open(..))`; play sends `Command::act(Action::PlayContext { uri: card.uri, offset: None })`. Home itself asks the engine with `Command::Load(Load::Home)` (Made For You plus recent tracks) when opened, at most once per 60 s (`REFRESH_EVERY`); the playlists and albums come from the Library load.
 - A pinned card shows a pin badge on its cover.
@@ -26,6 +27,7 @@ The first page of a fresh window: a serif greeting and up to three shelves of co
 ## Invariants pinned by tests
 
 - `home.rs` `tests`: `the_greeting_follows_the_hour`; a play click beats an open click.
+- `home.rs` `tests`: `a_card_in_two_shelves_opens_from_either_tile`.
 - `card.rs` `tests`: grid column math at 315/316 px, 900 px fills the width, never zero columns, small tiles are 112 wide with 14 gaps.
 - `catalogue.rs` `tests`: Made For You shelves are capped and empty ones dropped; a missing source keeps the previous section.
 - `pages/mod.rs` `tests`: Home and Library refresh at most once a minute when opened; back from a collection to Home asks `Load::Home`.

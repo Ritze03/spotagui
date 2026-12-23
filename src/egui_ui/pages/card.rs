@@ -111,11 +111,27 @@ impl Grid {
     });
     ui.add_space(self.tile.gap_y());
   }
+
+  /// [`Grid::row`] for a page with several shelves: each tile gets an id scope of its own, so a
+  /// card that is in two shelves (or twice in one) is two widgets and both take their clicks.
+  pub fn shelf_row(
+    &self,
+    ui: &mut Ui,
+    shelf: &str,
+    row: usize,
+    len: usize,
+    mut paint: impl FnMut(&mut Ui, usize),
+  ) {
+    self.row(ui, row, len, |ui, index| {
+      ui.push_id((shelf, index), |ui| paint(ui, index));
+    });
+  }
 }
 
 /// A tile: cover, name and the quiet line. `round` is the artist's circle. `takes_tracks` makes
 /// the tile a drop target for dragged tracks (a playlist the user can edit); a folder tile opens
-/// when a drag rests on it.
+/// when a drag rests on it. Its ids hang on the surrounding `Ui`: a page that can show one card
+/// twice draws it through [`Grid::shelf_row`].
 pub fn tile(
   ui: &mut Ui,
   palette: &Palette,
@@ -130,7 +146,7 @@ pub fn tile(
     return Out::default();
   }
   let round = card.kind == CardKind::Artist;
-  let id = Id::unique(("tile", &card.uri, &card.name));
+  let id = ui.scope_id().with(("tile", &card.uri, &card.name));
   let response = ui.interact(rect, id, Sense::click_and_drag());
   let hovered = ui.rect_contains_pointer(rect);
   let lift = ui
@@ -395,7 +411,8 @@ pub(super) fn gradient_down(rect: Rect, radius: f32, top: Color32, bottom: Color
 }
 
 /// The wide card of the made-for-you shelves (`.mcard`): a 72 point cover, name and line, and a
-/// play button that shows on hover, on a fill taken from the cover's colours.
+/// play button that shows on hover, on a fill taken from the cover's colours. Its ids hang on the
+/// surrounding `Ui`, as a tile's do.
 pub fn wide(
   ui: &mut Ui,
   palette: &Palette,
@@ -409,7 +426,7 @@ pub fn wide(
   if !ui.is_rect_visible(rect) {
     return Out::default();
   }
-  let id = Id::unique(("wide", &card.uri, &card.name));
+  let id = ui.scope_id().with(("wide", &card.uri, &card.name));
   let response = ui.interact(rect, id, Sense::click());
   let hovered = ui.rect_contains_pointer(rect);
   let t = ui

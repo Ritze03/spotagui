@@ -560,7 +560,7 @@ fn grid<T>(
 ) -> bool {
   let grid = Grid::new(ui.available_width(), Tile::Grid);
   for row in 0..grid.rows(cards.len()) {
-    grid.row(ui, row, cards.len(), |ui, index| {
+    grid.shelf_row(ui, "results", row, cards.len(), |ui, index| {
       let card = &cards[index];
       push_pick(
         card::tile(ui, palette, covers, card, grid.width, Tile::Grid, false),
@@ -649,7 +649,7 @@ fn mix(
       state.tab = tab;
     }
     let shown = cards.len().min(grid.columns);
-    grid.row(ui, 0, shown, |ui, index| {
+    grid.shelf_row(ui, title, 0, shown, |ui, index| {
       let card = &cards[index];
       push_pick(
         card::tile(ui, palette, covers, card, grid.width, Tile::Grid, false),
