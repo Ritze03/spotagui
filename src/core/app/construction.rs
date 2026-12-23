@@ -112,6 +112,7 @@ impl Default for App {
       pending_api_seek: None,
       last_source_seek: None,
       pending_source_seek: None,
+      previous_pressed_at: None,
       track_table: Default::default(),
       episode_table_context: EpisodeTableContext::Full,
       selected_show_simplified: None,

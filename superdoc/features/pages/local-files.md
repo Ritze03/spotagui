@@ -36,6 +36,10 @@ The three lower switches only count while the first is on (`LocalSwitches::mixes
 - **Shuffle** is the window's own: `collection.rs:play_all` sends the songs in a random order (`shuffled`, a seeded Fisher-Yates) and no `SetShuffle`. *Why:* `Action::SetShuffle(true)` toggles Spotify's shuffle when no local song plays yet, and the engine shuffles a new decoded queue only when its own shuffle flag was already on (the first song would be the list's first). The bar's shuffle button stays as it was.
 - **Queue, history, bar, left column:** a song's cover is addressed by the key `localcover:` + its exact `file://` uri (`model.rs:local_cover_key`; the cover cache turns it into the embedded picture, [cover-cache](../shell/cover-cache.md)). `TrackRow::of_track` (queue and history rows) and `publish.rs:dress_song_file` (the playing item) add it; the list's songs carry it from the scan. "Playing from" says "Local files" for a playing `file:` song with no engine context (`now/playing.rs:local_files_context`). A `file:` uri is the test, never `TrackInfo.is_local` alone: a Spotify playlist's own `spotify:local:` rows are `is_local` with no uri and stay greyed as before.
 
+## Previous
+
+Past 3 s a press restarts the song, earlier it goes to the one before; a second press within 3 s of the last one always goes back (`transport.rs:App::previous_restarts_decoded`, also for a file in a mixed playlist). *Why the second rule:* the restart's `Seek(0)` waits in the serial pump, and until it is done the tick writes the old position back over the 0, so the position alone would restart again and again. A seek into the song ends the rule. Media keys take the same path. A paused song restarts paused; the step back plays. The seeking itself needs a seekable decoder: see `src/infra/audio/AGENTS.md`.
+
 ## What a local song offers (and never)
 
 No like, no share link, no Track info, no Go to artist or album (no ids), no "Show cover" (the picture may not exist). It does offer Play next, Add to queue, middle click and **Add to playlist** (below). Delete, Cut and Paste do nothing on this page (it is no playlist); Ctrl+C copies the songs' entries.

@@ -192,6 +192,22 @@ fn without_a_shuffle_back_and_next_around_a_local_song_follow_the_order() {
   assert_eq!(words(&rx), vec!["ctx s1"]);
 }
 
+#[test]
+fn a_second_previous_during_a_local_song_goes_back_even_after_a_tick() {
+  let order = vec![sp("s0"), lo("l1"), sp("s1")];
+  let (mut app, rx) = adopted(order, "s0");
+  at(&mut app, spotify_obs("s0", 300));
+  drain(&rx);
+  at(&mut app, file_obs("l1", false, false));
+  // What the tick read, before and after the first press.
+  app.song_progress_ms = 60_000;
+  assert!(app.mixed_transport(MixedTransport::Previous));
+  assert_eq!(words(&rx), vec!["seek0"]);
+  app.song_progress_ms = 60_000;
+  assert!(app.mixed_transport(MixedTransport::Previous));
+  assert_eq!(words(&rx), vec!["ctx s0"]);
+}
+
 // Walks over both kinds.
 
 #[test]

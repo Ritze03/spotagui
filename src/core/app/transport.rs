@@ -265,6 +265,17 @@ impl App {
     }
   }
 
+  /// Whether a Previous on a decoded song restarts it (`false`: it steps back). A press
+  /// soon after the last one steps back whatever `song_progress_ms` says: the restart's seek
+  /// waits in the pump, and until it is done the tick writes the old position back.
+  pub(super) fn previous_restarts_decoded(&mut self) -> bool {
+    let again = self
+      .previous_pressed_at
+      .is_some_and(|at| at.elapsed() < Duration::from_secs(3));
+    self.previous_pressed_at = Some(Instant::now());
+    !again && self.song_progress_ms >= 3_000
+  }
+
   pub fn previous_track(&mut self) {
     crate::core::skip_trace::note("app previous_track", None);
     if self.relay_party_transport(PlaybackAction::PrevTrack) {
@@ -308,7 +319,7 @@ impl App {
     // paused librespot. Preserve the ">= 3s restarts current, else previous"
     // semantics (radio no-ops both Seek and PreviousTrack).
     if self.active_decoded_source() {
-      if self.song_progress_ms >= 3_000 {
+      if self.previous_restarts_decoded() {
         self.dispatch(IoEvent::Seek(0));
       } else {
         self.dispatch(IoEvent::PreviousTrack);
@@ -962,6 +973,34 @@ mod tests {
 
     assert!(rx.try_recv().is_err());
     assert_eq!(app.status_message.as_deref(), Some(NOTHING_PLAYING_STATUS));
+  }
+
+  /// The restart's seek waits in the pump while the tick writes the old position back: a
+  /// second press must still go to the previous song.
+  #[test]
+  fn a_second_previous_on_a_decoded_song_goes_back_even_after_a_tick() {
+    let (tx, rx) = channel();
+    let mut app = App::new(tx, UserConfig::new(), Some(SystemTime::now()));
+    app.claim_decoded_sink(crate::core::source::Source::Local);
+    let mut press = |app: &mut App| {
+      app.song_progress_ms = 60_000; // what the tick read
+      app.previous_track();
+      rx.try_recv().unwrap()
+    };
+
+    assert!(matches!(press(&mut app), IoEvent::Seek(0)));
+    assert!(matches!(press(&mut app), IoEvent::PreviousTrack));
+    // Quick presses keep stepping back.
+    assert!(matches!(press(&mut app), IoEvent::PreviousTrack));
+
+    // Later, a press past 3 s restarts again.
+    app.previous_pressed_at = Instant::now().checked_sub(Duration::from_secs(4));
+    assert!(matches!(press(&mut app), IoEvent::Seek(0)));
+
+    // And so does one after a seek back into the song.
+    app.dispatch(IoEvent::Seek(90_000));
+    rx.try_recv().unwrap();
+    assert!(matches!(press(&mut app), IoEvent::Seek(0)));
   }
 
   /// MPRIS Pause/Play call these directly (#985): the playbar and the MPRIS

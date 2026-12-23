@@ -394,6 +394,8 @@ pub struct App {
   last_source_seek: Option<Instant>,
   /// Pending decoded-source seek position (throttled; drags coalesce to the last target)
   pending_source_seek: Option<u32>,
+  /// The last Previous on a decoded song; see [`App::previous_restarts_decoded`].
+  previous_pressed_at: Option<Instant>,
   pub track_table: Tracked<TrackTable>,
   pub episode_table_context: EpisodeTableContext,
   pub selected_show_simplified: Option<SelectedShow>,
@@ -876,6 +878,10 @@ impl App {
       self.invalidate_radio_restore();
     }
     self.mute_queue_check_for(&action);
+    // After a seek into the song, Previous restarts it again.
+    if matches!(action, IoEvent::Seek(position_ms) if position_ms > 0) {
+      self.previous_pressed_at = None;
+    }
     // A press for Soloist goes to its socket from here, after the bookkeeping every press gets.
     #[cfg(feature = "soloist")]
     if self.soloist_absent_takes(&action) || self.soloist_takes(&action) {

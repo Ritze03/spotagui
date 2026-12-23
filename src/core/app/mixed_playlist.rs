@@ -2837,7 +2837,7 @@ impl App {
         true
       }
       Transport::Previous | Transport::ForcePrevious => {
-        if key == Transport::Previous && self.song_progress_ms >= 3_000 {
+        if key == Transport::Previous && self.previous_restarts_decoded() {
           self.dispatch(IoEvent::Seek(0));
           self.song_progress_ms = 0;
           return true;
