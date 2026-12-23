@@ -1,10 +1,9 @@
 //! Loudness normalization for the decoded sources: the gain a song is played at, from the
-//! loudness tags in its file.
+//! loudness tags in its file, else from the measured songs (`measure.rs`, the user's own files).
 //!
-//! *Why tags and no analysis*: reading two tag fields is instant; measuring a song's loudness
-//! means decoding all of it before the first note. A file with no tag plays unchanged (known
-//! limit; an on-the-fly analysis would be a streaming EBU R128 meter, about 150 lines or one
-//! more crate, run before play or in the background with a late gain change).
+//! *Why a start never measures*: that means decoding the whole song before its first note, which
+//! was a gap of up to 1.5 s. The library and the next song are measured ahead in the background;
+//! a song played before its turn plays unchanged this once and is measured next.
 //!
 //! *Reference level*: Spotify's normalization (librespot, Soloist) targets about -14 LUFS.
 //! ReplayGain 2.0 tags are relative to -18 LUFS, so a tag gain is raised by 4 dB to land on
@@ -118,23 +117,21 @@ pub fn file_gain(path: &std::path::Path) -> f32 {
   }
   // A temp file is a download of a streaming source: tags only, nothing worth caching by path.
   let store = (!path.starts_with(std::env::temp_dir())).then(super::measure::global_store);
-  let gain = file_gain_with(path, true, store, super::measure::PLAY_WAIT);
+  let gain = file_gain_with(path, true, store);
   if gain.is_none() {
-    // Too slow to wait for: this song plays unchanged now, and is measured next at the front.
-    super::measure::measure_soon(path);
+    super::measure::measure_soon(vec![path.to_path_buf()]);
   }
   gain.unwrap_or(1.0)
 }
 
-/// `Some(gain)` when the song's gain is known (tags, the `store`, or measured within `budget`),
-/// `None` when measuring would take longer than `budget`. A song that cannot be decoded is
-/// `Some(1.0)`. Nothing is measured with `normalize` off or without a `store`.
+/// `Some(gain)` when the song's gain is known (tags or the `store`), `None` when it was not
+/// measured yet. `Some(1.0)` with `normalize` off, without a `store`, and for a song that cannot
+/// be measured.
 #[cfg(feature = "local-files")]
 pub(super) fn file_gain_with(
   path: &std::path::Path,
   normalize: bool,
   store: Option<&super::measure::Store>,
-  budget: std::time::Duration,
 ) -> Option<f32> {
   use lofty::config::ParseOptions;
   use lofty::file::TaggedFileExt;
@@ -169,7 +166,7 @@ pub(super) fn file_gain_with(
     }
   }
   match store {
-    Some(store) => store.gain_of(path, budget),
+    Some(store) => store.gain_of(path),
     None => Some(1.0),
   }
 }
@@ -266,7 +263,6 @@ mod tests {
     use super::super::*;
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::time::Duration;
 
     fn dir() -> PathBuf {
       let base = std::env::var_os("TMPDIR")
@@ -303,7 +299,7 @@ mod tests {
     }
 
     fn db_change(path: &Path, normalize: bool) -> f32 {
-      let gain = file_gain_with(path, normalize, None, Duration::ZERO).unwrap();
+      let gain = file_gain_with(path, normalize, None).unwrap();
       20.0 * (rms(path, gain) / rms(path, 1.0)).log10()
     }
 
@@ -377,7 +373,7 @@ mod tests {
       let Some(path) = make("plain.flac", &[]) else {
         return;
       };
-      assert_eq!(file_gain_with(&path, true, None, Duration::ZERO), Some(1.0));
+      assert_eq!(file_gain_with(&path, true, None), Some(1.0));
       assert!(db_change(&path, true).abs() < 0.05);
     }
 
@@ -387,7 +383,7 @@ mod tests {
       let Some(path) = make("r128.opus", &[("R128_TRACK_GAIN", "-2560")]) else {
         return;
       };
-      let gain = file_gain_with(&path, true, None, Duration::ZERO).unwrap();
+      let gain = file_gain_with(&path, true, None).unwrap();
       assert!((20.0 * gain.log10() + 1.0).abs() < 0.05, "gain {gain}");
     }
   }

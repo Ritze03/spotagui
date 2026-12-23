@@ -205,8 +205,6 @@ fn reopen_due(attempts: u8, since_last: Option<Duration>) -> bool {
 #[cfg(any(feature = "internet-radio", feature = "qobuz"))]
 pub struct PreparedStream(Box<dyn rodio::Source + Send>);
 
-/// The decoder of `path` with the loudness `gain` in its chain (the stage of
-/// [`LocalPlayer::stage_file`], without a device).
 /// Takes the next stage number, then runs `measure` (slow), then `then(stage, measure's result)`.
 /// The order is the point: a staging that overlaps a later one finds its number stale in `then`.
 fn staged_after<M, T>(
@@ -219,6 +217,8 @@ fn staged_after<M, T>(
   then(stage, measured)
 }
 
+/// The decoder of `path` with the loudness `gain` in its chain (the stage of
+/// [`LocalPlayer::stage_file`], without a device).
 pub(super) fn open_with_gain(
   path: &Path,
   gain: f32,
@@ -233,19 +233,26 @@ pub(super) fn open_with_gain(
   Ok(decoder.amplify(gain))
 }
 
+/// Paused and at volume 0, as a new player starts: a caller that plays before it sets the volume
+/// is silent for that moment. rodio's own start is full volume, which was a burst.
+fn silence(player: &Player) {
+  player.pause();
+  player.set_volume(0.0);
+}
+
 impl LocalPlayer {
   /// Open the default audio output device and return a ready player.
   ///
   /// **Blocking:** waits for the audio thread to open the device. Call once at
   /// setup, off any latency-sensitive path. Returns an error if no output
-  /// device is available (e.g. headless CI).
+  /// device is available (e.g. headless CI). The volume is 0 until [`set_volume`](Self::set_volume).
   pub fn new() -> Result<Self> {
     let sink = open_sink()?;
-    // Start silent; nothing is queued until the first `play_file`.
-    sink.player.pause();
+    // Nothing is queued until the first `play_file`.
+    silence(&sink.player);
     Ok(Self {
       sink: Mutex::new(sink),
-      volume_percent: AtomicU8::new(100),
+      volume_percent: AtomicU8::new(0),
       applied_gain: AtomicU32::new(0x3f80_0000),
       device_check: Mutex::new(None),
       reopen: Mutex::new(ReopenState::default()),
@@ -500,13 +507,20 @@ impl LocalPlayer {
     allow(dead_code)
   )]
   pub fn stage_file(&self, path: &Path) -> Result<()> {
-    // The stage number comes first: the gain can take a while (a song is measured), and a stage
+    // The stage number comes first: the gain can take a while (tags on a slow drive), and a stage
     // that started meanwhile must win. Nothing is stopped yet, so the previous song keeps playing.
     staged_after(
       || self.begin_stage(),
       || super::loudness::file_gain(path),
       |stage, gain| self.stage_file_at(stage, path, gain),
     )
+  }
+
+  /// [`stage_file`](Self::stage_file) with a loudness gain looked up before, for a start that
+  /// must have nothing slow left to do once it claims the sink.
+  #[cfg(feature = "local-files")]
+  pub fn stage_file_with(&self, path: &Path, gain: f32) -> Result<()> {
+    self.stage_file_at(self.begin_stage(), path, gain)
   }
 
   /// The staging of `stage`: gives up (before clearing anything) when a later stage started.
@@ -823,6 +837,20 @@ mod tests {
   }
 
   use super::*;
+
+  #[test]
+  fn a_new_player_is_silent_until_its_volume_is_set() {
+    let (player, output) = Player::new();
+    silence(&player);
+    let rate = rodio::nz!(44_100);
+    let ones = rodio::buffer::SamplesBuffer::new(rodio::nz!(1), rate, vec![1.0f32; 44_100]);
+    player.append(ones);
+    player.play();
+    let mut output = output;
+    assert!(output.by_ref().take(20_000).all(|sample| sample == 0.0));
+    player.set_volume(sink_gain(100, 1.0));
+    assert!(output.take(5_000).any(|sample| sample == 1.0));
+  }
 
   #[test]
   fn the_sink_gain_is_the_volume_curve_times_the_output_gain() {

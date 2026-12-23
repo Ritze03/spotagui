@@ -323,6 +323,7 @@ impl Library {
           Some(songs) => {
             // The files go to the loudness measurer (it does nothing with Normalize volume off).
             crate::infra::audio::measure::library_scanned(
+              self.root().unwrap_or_default(),
               songs
                 .iter()
                 .filter_map(|s| s.uri.as_deref())
@@ -346,15 +347,21 @@ impl Library {
     true
   }
 
-  /// The folders of `songs`, below the music folder the scan read (the setting, `~` expanded).
-  /// Built once per scan, here, so the window never walks the list for it.
-  fn tree_of(&mut self, songs: &[TrackInfo]) -> LocalTree {
-    let root = self
+  /// The music folder the scan read (the setting, `~` expanded).
+  fn root(&self) -> Option<PathBuf> {
+    self
       .folder
       .as_ref()
       .and_then(|setting| setting.as_deref())
-      .map(|text| expand_home(text, self.home.as_deref()));
-    let uri = root.and_then(|root| url::Url::from_file_path(root).ok());
+      .map(|text| expand_home(text, self.home.as_deref()))
+  }
+
+  /// The folders of `songs`, below the music folder the scan read (the setting, `~` expanded).
+  /// Built once per scan, here, so the window never walks the list for it.
+  fn tree_of(&mut self, songs: &[TrackInfo]) -> LocalTree {
+    let uri = self
+      .root()
+      .and_then(|root| url::Url::from_file_path(root).ok());
     let mut tree = LocalTree::build(uri.as_ref().map_or("", url::Url::as_str), songs);
     tree.set_covers(std::mem::take(&mut self.covers));
     tree

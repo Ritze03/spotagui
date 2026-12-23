@@ -323,22 +323,36 @@ async fn start_local_queue(app: &Arc<Mutex<App>>, queue: Vec<String>, start_idx:
   // refused before it: the previous owner keeps playing. The check runs off
   // the executor, with no `App` lock held, as the file may sit on a slow drive.
   let check_path = path.clone();
-  let openable = tokio::task::spawn_blocking(move || check_start_file(&check_path)).await;
-  let refusal = match openable {
-    Ok(Ok(())) => None,
-    Ok(Err(e)) => Some(
-      crate::infra::app_strings(app)
-        .await
-        .status
-        .infra
-        .local_play_failed(&e.to_string()),
+  // The tags and the loudness gain are read here too: once the claim has silenced the previous
+  // song, only the decoder is left to open.
+  let openable = tokio::task::spawn_blocking(move || {
+    check_start_file(&check_path).map(|()| {
+      let gain = crate::infra::audio::loudness::file_gain(&check_path);
+      (track_info_from_path(&check_path), gain)
+    })
+  })
+  .await;
+  let (ready, refusal) = match openable {
+    Ok(Ok(read)) => (Some(read), None),
+    Ok(Err(e)) => (
+      None,
+      Some(
+        crate::infra::app_strings(app)
+          .await
+          .status
+          .infra
+          .local_play_failed(&e.to_string()),
+      ),
     ),
-    Err(e) => Some(
-      crate::infra::app_strings(app)
-        .await
-        .status
-        .infra
-        .local_task_failed(&e.to_string()),
+    Err(e) => (
+      None,
+      Some(
+        crate::infra::app_strings(app)
+          .await
+          .status
+          .infra
+          .local_task_failed(&e.to_string()),
+      ),
     ),
   };
   if let Some(message) = refusal {
@@ -347,6 +361,7 @@ async fn start_local_queue(app: &Arc<Mutex<App>>, queue: Vec<String>, start_idx:
     app.lock().await.mixed_note_local_start_failed();
     return;
   }
+  let Some((info, gain)) = ready else { return };
 
   app.lock().await.claim_decoded_sink(Source::Local);
 
@@ -371,25 +386,20 @@ async fn start_local_queue(app: &Arc<Mutex<App>>, queue: Vec<String>, start_idx:
     }
   };
 
-  // Tag reading and decoder construction are blocking file I/O — keep them off
-  // the async executor.
-  let decode_path = path.clone();
+  // Decoder construction is blocking file I/O — keep it off the async executor.
   let decode_player = Arc::clone(&player);
-  let result = tokio::task::spawn_blocking(move || {
-    let info = track_info_from_path(&decode_path);
-    decode_player.play_file(&decode_path).map(|()| info)
-  })
-  .await;
+  let result =
+    tokio::task::spawn_blocking(move || decode_player.stage_file_with(&path, gain)).await;
 
   match result {
-    Ok(Ok(info)) => {
-      let volume = app.lock().await.runtime_state.volume_percent;
-      player.set_volume(volume);
-
+    Ok(Ok(())) => {
       // Publish the session exactly once, now that the source is decoding.
       // Publish-once covers the empty-sink race here: `local_playback` is `None`
       // throughout the decode above, so `advancing` starts `false`.
       let mut app = app.lock().await;
+      // The volume first, then the sound: the player may still hold the last session's level.
+      player.set_volume(app.runtime_state.volume_percent);
+      player.resume();
       let display_name = info.display_name(app.strings()).to_owned();
       let mut state = LocalPlaybackState {
         player,

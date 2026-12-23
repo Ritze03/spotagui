@@ -6,24 +6,21 @@
 //!
 //! Why this way: the music folders people have mostly carry no ReplayGain tags, so tags alone
 //! would change nothing. A low-priority background thread measures the library one file at a
-//! time (after a scan, at boot, on toggle); a song that is played before its turn is measured
-//! inline within [`PLAY_WAIT`] and otherwise plays unchanged this once (its level is never
-//! changed mid-song) and goes to the front of the queue. Nothing here runs on the UI thread, the
-//! IoEvent pump or an audio callback: the play-time call is made on the blocking thread that
-//! stages the file.
+//! time (after a scan, on toggle), the songs that play next first ([`measure_soon`]). A song that
+//! is played before its turn plays unchanged this once (its level is never changed mid-song). A
+//! start only looks up: nothing is measured on the UI thread, the IoEvent pump, an audio callback
+//! or the thread that stages a file.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use super::loudness::{gain_from_measure, normalize_on};
 
-/// The longest a song's start waits for its own measurement.
-pub const PLAY_WAIT: Duration = Duration::from_millis(1500);
 /// Pause between two background measurements, so the thread stays out of the way.
 const BACKGROUND_PAUSE: Duration = Duration::from_millis(40);
 /// Results between two writes of the cache file.
@@ -37,31 +34,20 @@ pub struct Measured {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum MeasureError {
-  TooSlow,
   Cancelled,
   Failed,
 }
 
-/// Decode `path` and measure it. Stops with `TooSlow` after `deadline` and with `Cancelled` when
-/// `cancel` says so, checked about every 4096 frames.
+/// Decode `path` and measure it. Stops with `Cancelled` when `cancel` says so, checked about every
+/// 4096 frames.
 ///
 /// A decoder that panics on a broken file is a `Failed` file, not a dead background thread.
-pub fn measure_file(
-  path: &Path,
-  deadline: Option<Instant>,
-  cancel: &dyn Fn() -> bool,
-) -> Result<Measured, MeasureError> {
-  std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-    measure_inner(path, deadline, cancel)
-  }))
-  .unwrap_or(Err(MeasureError::Failed))
+pub fn measure_file(path: &Path, cancel: &dyn Fn() -> bool) -> Result<Measured, MeasureError> {
+  std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| measure_inner(path, cancel)))
+    .unwrap_or(Err(MeasureError::Failed))
 }
 
-fn measure_inner(
-  path: &Path,
-  deadline: Option<Instant>,
-  cancel: &dyn Fn() -> bool,
-) -> Result<Measured, MeasureError> {
+fn measure_inner(path: &Path, cancel: &dyn Fn() -> bool) -> Result<Measured, MeasureError> {
   use rodio::Source as _;
   let file = std::fs::File::open(path).map_err(|_| MeasureError::Failed)?;
   let mut decoder =
@@ -91,9 +77,6 @@ fn measure_inner(
     frames += (buf.len() / channels as usize) as u64;
     if cancel() {
       return Err(MeasureError::Cancelled);
-    }
-    if deadline.is_some_and(|d| Instant::now() > d) {
-      return Err(MeasureError::TooSlow);
     }
   }
   if frames == 0 {
@@ -218,33 +201,52 @@ impl Store {
     self.inner.lock().unwrap().unsaved
   }
 
-  /// The gain of `path`: from the cache, else measured here within `budget`. `None` when the
-  /// measuring took longer than `budget` (the caller plays unchanged and queues it); `Some(1.0)`
-  /// for a song that cannot be measured.
-  pub fn gain_of(&self, path: &Path, budget: Duration) -> Option<f32> {
-    if let Some(e) = self.lookup(path) {
-      return Some(if e.ok {
-        gain_from_measure(e.lufs, e.peak)
-      } else {
-        1.0
-      });
-    }
-    match measure_file(path, Some(Instant::now() + budget), &|| false) {
-      Ok(m) => {
-        self.put(path, Some(m));
-        self.save_if_due();
-        Some(gain_from_measure(m.lufs, m.peak))
-      }
-      Err(MeasureError::TooSlow) => None,
-      Err(_) => {
+  /// The gain of `path` when it was measured; `Some(1.0)` for a song that cannot be.
+  pub fn gain_of(&self, path: &Path) -> Option<f32> {
+    self.lookup(path).map(|e| match e.ok {
+      true => gain_from_measure(e.lufs, e.peak),
+      false => 1.0,
+    })
+  }
+
+  /// Measures `path` and keeps the result, a failure too.
+  fn measure(&self, path: &Path, cancel: &dyn Fn() -> bool) {
+    match measure_file(path, cancel) {
+      Ok(m) => self.put(path, Some(m)),
+      Err(MeasureError::Cancelled) => return,
+      Err(MeasureError::Failed) => {
         self.put(path, None);
         // The extension only: a path is the user's business.
         log::debug!(
           "loudness: could not measure a .{} file",
           path.extension().and_then(|e| e.to_str()).unwrap_or("?")
         );
-        Some(1.0)
       }
+    }
+    self.save_if_due();
+  }
+
+  /// Drops the entries of files that are gone from the music folder `root`, whose complete scan
+  /// found `songs`. A scan that found nothing says nothing: the folder may be an unmounted drive.
+  /// So does a file the disk does not plainly call missing.
+  fn prune(&self, root: &Path, songs: &[PathBuf]) {
+    if songs.is_empty() {
+      return;
+    }
+    let found: HashSet<String> = songs.iter().map(|song| key(song)).collect();
+    let keys: Vec<String> = {
+      let inner = self.inner.lock().unwrap();
+      inner.map.keys().cloned().collect()
+    };
+    let gone: Vec<String> = keys
+      .into_iter()
+      .filter(|key| !found.contains(key) && Path::new(key).starts_with(root))
+      .filter(|key| std::fs::metadata(key).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+      .collect();
+    let mut inner = self.inner.lock().unwrap();
+    for key in gone {
+      inner.map.remove(&key);
+      inner.unsaved += 1;
     }
   }
 
@@ -265,6 +267,17 @@ pub fn global_store() -> &'static Store {
 #[derive(Default)]
 struct Queue {
   items: VecDeque<PathBuf>,
+  /// A complete scan has finished: the entries of files that are gone can go.
+  prune: bool,
+}
+
+impl Queue {
+  fn put_first(&mut self, paths: Vec<PathBuf>) {
+    self.items.retain(|item| !paths.contains(item));
+    for path in paths.into_iter().rev() {
+      self.items.push_front(path);
+    }
+  }
 }
 
 struct Worker {
@@ -287,14 +300,15 @@ fn worker() -> &'static Arc<Worker> {
   })
 }
 
-static LIBRARY: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// The music folder of the last finished scan and its song files.
+static LIBRARY: Mutex<(PathBuf, Vec<PathBuf>)> = Mutex::new((PathBuf::new(), Vec::new()));
 static LIBRARY_SEEN: AtomicBool = AtomicBool::new(false);
 
-/// The song files of a finished library scan. With Normalize on, the unmeasured and changed
+/// The song files of a finished scan of the music folder `root`. With Normalize on, the unmeasured and changed
 /// ones are measured in the background; the list is kept for a later toggle.
 #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
-pub fn library_scanned(paths: Vec<PathBuf>) {
-  *LIBRARY.lock().unwrap() = paths;
+pub fn library_scanned(root: PathBuf, paths: Vec<PathBuf>) {
+  *LIBRARY.lock().unwrap() = (root, paths);
   LIBRARY_SEEN.store(true, Ordering::Relaxed);
   if normalize_on() {
     measure_library_in_background();
@@ -306,19 +320,24 @@ pub fn measure_library_in_background() {
   if !LIBRARY_SEEN.load(Ordering::Relaxed) {
     return;
   }
-  let paths = LIBRARY.lock().unwrap().clone();
+  let paths = LIBRARY.lock().unwrap().1.clone();
   let w = worker();
   let mut q = w.queue.lock().unwrap();
   q.items.clear();
   q.items.extend(paths);
+  q.prune = true;
   drop(q);
   w.wake.notify_all();
 }
 
-/// A song that was played before it was measured: next in line.
-pub fn measure_soon(path: &Path) {
+/// The songs that play next (or one that was just played unmeasured): the front of the line, in
+/// this order.
+pub fn measure_soon(paths: Vec<PathBuf>) {
+  if paths.is_empty() || !normalize_on() {
+    return;
+  }
   let w = worker();
-  w.queue.lock().unwrap().items.push_front(path.to_path_buf());
+  w.queue.lock().unwrap().put_first(paths);
   w.wake.notify_all();
 }
 
@@ -340,6 +359,13 @@ fn run(w: &Worker) {
       loop {
         if !normalize_on() {
           q.items.clear();
+          q.prune = false;
+        }
+        if std::mem::take(&mut q.prune) {
+          drop(q);
+          let (root, songs) = LIBRARY.lock().unwrap().clone();
+          store.prune(&root, &songs);
+          q = w.queue.lock().unwrap();
         }
         if let Some(p) = q.items.pop_front() {
           break p;
@@ -355,12 +381,7 @@ fn run(w: &Worker) {
     if store.has(&path) {
       continue;
     }
-    match measure_file(&path, None, &|| !normalize_on()) {
-      Ok(m) => store.put(&path, Some(m)),
-      Err(MeasureError::Failed) => store.put(&path, None),
-      Err(_) => {}
-    }
-    store.save_if_due();
+    store.measure(&path, &|| !normalize_on());
     std::thread::sleep(BACKGROUND_PAUSE);
   }
 }
@@ -437,7 +458,7 @@ mod tests {
       let Some(path) = tone(name, amp, &[]) else {
         return;
       };
-      let ours = measure_file(&path, None, &none).unwrap();
+      let ours = measure_file(&path, &none).unwrap();
       let theirs = ffmpeg_lufs(&path);
       eprintln!(
         "{name}: ours {:.2} LUFS, ffmpeg {theirs:.2} LUFS, peak {:.3}",
@@ -458,7 +479,8 @@ mod tests {
       let Some(path) = tone(name, amp, &[]) else {
         return;
       };
-      let gain = file_gain_with(&path, true, Some(&store), Duration::from_secs(20)).unwrap();
+      store.measure(&path, &none);
+      let gain = file_gain_with(&path, true, Some(&store)).unwrap();
       let out = lufs_after_gain(&path, gain);
       eprintln!("{name}: gain {gain:.3}, output {out:.2} LUFS");
       assert!((out - TARGET_LUFS).abs() < 0.5, "{name}: {out}");
@@ -481,20 +503,18 @@ mod tests {
     let _ = std::fs::remove_file(&cache);
     let first = Store::open(Some(cache.clone()));
     assert!(!first.has(&path));
-    let g1 = first.gain_of(&path, Duration::from_secs(20)).unwrap();
+    first.measure(&path, &none);
+    let g1 = first.gain_of(&path).unwrap();
     first.save();
     let second = Store::open(Some(cache.clone()));
     assert!(second.has(&path), "the entry came back from disk");
-    assert_eq!(
-      second.gain_of(&path, Duration::ZERO),
-      Some(g1),
-      "a hit needs no measuring"
-    );
+    assert_eq!(second.gain_of(&path), Some(g1), "a hit needs no measuring");
     // A different file under the same path (other size and mtime) is not the cached one.
     let louder = tone("cache2.flac", 0.4, &[]).unwrap();
     std::fs::copy(&louder, &path).unwrap();
     assert!(!second.has(&path));
-    let g2 = second.gain_of(&path, Duration::from_secs(20)).unwrap();
+    second.measure(&path, &none);
+    let g2 = second.gain_of(&path).unwrap();
     assert!(g2 < g1);
   }
 
@@ -509,7 +529,7 @@ mod tests {
     std::fs::write(&bad, b"{ not json \x00").unwrap();
     let store = Store::open(Some(bad));
     assert!(!store.has(&path));
-    assert!(store.gain_of(&path, Duration::from_secs(20)).is_some());
+    store.measure(&path, &none);
     assert!(store.has(&path));
   }
 
@@ -519,10 +539,7 @@ mod tests {
       return;
     };
     let store = Store::open(None);
-    assert_eq!(
-      file_gain_with(&path, false, Some(&store), Duration::from_secs(20)),
-      Some(1.0)
-    );
+    assert_eq!(file_gain_with(&path, false, Some(&store)), Some(1.0));
     assert!(!store.has(&path));
   }
 
@@ -539,7 +556,7 @@ mod tests {
       return;
     };
     let store = Store::open(None);
-    let g = file_gain_with(&path, true, Some(&store), Duration::from_secs(20)).unwrap();
+    let g = file_gain_with(&path, true, Some(&store)).unwrap();
     assert!(
       (20.0 * g.log10() + 2.0).abs() < 0.05,
       "tag -6 + 4 = -2 dB, got {g}"
@@ -548,12 +565,12 @@ mod tests {
   }
 
   #[test]
-  fn a_song_that_takes_longer_than_the_wait_plays_unchanged_and_is_not_cached() {
+  fn a_start_never_measures_a_song() {
     let Some(path) = tone("slow.flac", 0.1, &[]) else {
       return;
     };
     let store = Store::open(None);
-    assert_eq!(store.gain_of(&path, Duration::ZERO), None);
+    assert_eq!(file_gain_with(&path, true, Some(&store)), None);
     assert!(!store.has(&path));
   }
 
@@ -562,8 +579,45 @@ mod tests {
     let path = dir().join("junk.mp3");
     std::fs::write(&path, b"this is not audio").unwrap();
     let store = Store::open(None);
-    assert_eq!(store.gain_of(&path, Duration::from_secs(5)), Some(1.0));
+    store.measure(&path, &none);
+    assert_eq!(store.gain_of(&path), Some(1.0));
     assert!(store.has(&path));
+  }
+
+  #[test]
+  fn the_songs_that_play_next_are_measured_first_and_once() {
+    let path = |name: &str| PathBuf::from(name);
+    let mut queue = Queue::default();
+    queue.items.extend(["a", "b", "c"].map(path));
+    queue.put_first(vec![path("c"), path("x")]);
+    assert_eq!(queue.items, ["c", "x", "a", "b"].map(path));
+  }
+
+  #[test]
+  fn only_files_gone_from_a_scanned_folder_lose_their_entry() {
+    let root = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let file = |dir: &Path, name: &str| {
+      let path = dir.join(name);
+      std::fs::write(&path, b"x").unwrap();
+      path
+    };
+    let (kept, gone) = (file(root.path(), "kept"), file(root.path(), "gone"));
+    let (unlisted, away) = (file(root.path(), "unlisted"), file(other.path(), "away"));
+    let store = Store::open(None);
+    for path in [&kept, &gone, &unlisted, &away] {
+      store.put(path, None);
+    }
+    std::fs::remove_file(&gone).unwrap();
+    std::fs::remove_file(&away).unwrap();
+    let known = |path: &Path| store.inner.lock().unwrap().map.contains_key(&key(path));
+
+    store.prune(root.path(), &[]);
+    assert!(known(&gone), "an empty folder may be an unmounted one");
+    store.prune(root.path(), std::slice::from_ref(&kept));
+    assert!(known(&kept) && !known(&gone));
+    assert!(known(&unlisted), "still there");
+    assert!(known(&away), "outside the folder");
   }
 
   /// Timing, not a check: `cargo test --release ... -- --ignored decode_time --nocapture`.
@@ -594,8 +648,8 @@ mod tests {
         path
       }
     };
-    let t = Instant::now();
-    let m = measure_file(&path, None, &none).unwrap();
+    let t = std::time::Instant::now();
+    let m = measure_file(&path, &none).unwrap();
     eprintln!(
       "decode+measure took {:?}, {:.2} LUFS, peak {:.3}",
       t.elapsed(),

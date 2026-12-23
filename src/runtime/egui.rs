@@ -9,7 +9,7 @@ use super::instance;
 use super::library_sync;
 use super::startup::{prepare_frontend, shutdown_frontend, FrontendHandles};
 use crate::core::action::Action;
-use crate::core::app::{App, PlaybackOwner};
+use crate::core::app::{App, DisplayDomain, MixedNext, PlaybackOwner};
 use crate::core::driver::{Driver, TickEnv, VizNeed};
 use crate::core::i18n::system_language;
 use crate::core::state::PersistedRuntimeState;
@@ -518,6 +518,7 @@ async fn serve_until_quit(
   crate::infra::audio::normalise_input(true);
   let mut feed = Feed::default();
   let mut volume_watch = egui_ui::volume::Watch::default();
+  let mut measured_for = None;
   let mut stream_gain = crate::infra::soloist::stream_gain::Controller::default();
   let mut frames = tokio::time::interval(VIZ_FRAME);
   frames.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -569,6 +570,11 @@ async fn serve_until_quit(
         let need = feed.wants_capture(available, now).then_some(VizNeed::Samples);
         driver.tick(&mut app, now - last_tick, tick_env(now, need));
         sync_volume(&mut app, &mut volume_watch, &mut stream_gain, now);
+        let revisions = app.display_revisions();
+        let revision = [DisplayDomain::Queue, DisplayDomain::Playback].map(|d| revisions.get(d));
+        if measured_for.replace(revision) != Some(revision) {
+          crate::infra::audio::measure::measure_soon(next_files(&app));
+        }
         shared.viz.set_capture(feed.status(available, now));
         if !app.audio_capture_active {
           shared.viz.clear();
@@ -1150,6 +1156,25 @@ fn sync_volume(
   }
   #[cfg(not(all(feature = "mpris", target_os = "linux")))]
   let _ = watch.mpris(engine);
+}
+
+/// The song files that can play after the playing song: a queued one, the playlist's next, the
+/// next of the Local files page. They are measured while the playing song still runs.
+fn next_files(app: &App) -> Vec<std::path::PathBuf> {
+  let queued = (app.native_queue.iter()).filter_map(|track| track.uri.clone());
+  // With no list of Spotify's: only the files that follow at once.
+  let mixed = app.mixed_upcoming(&[]).unwrap_or_default();
+  let mixed = mixed.into_iter().filter_map(|next| match next {
+    MixedNext::Local { file, .. } => Some(file),
+    MixedNext::Spotify(_) => None,
+  });
+  let listed = (app.local_playback.as_ref()).and_then(|local| local.queue.get(local.index + 1));
+  (queued.take(2))
+    .chain(mixed.take(2))
+    .chain(listed.cloned())
+    .filter(|uri| uri.starts_with("file:"))
+    .filter_map(|uri| crate::infra::local::file_uri_to_path(&uri).ok())
+    .collect()
 }
 
 /// Whether this process makes sound the capture would hear: a player here owns playback, it is
