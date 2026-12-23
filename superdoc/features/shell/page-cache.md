@@ -12,7 +12,7 @@
 
 ## What is saved and when
 
-`publish.rs:Publisher`: playback (with the playhead, `SavedPlayback`) on change and at `finish`, but never an item-less engine view (the remembered track must survive an idle engine); queue, history, home, library on change; a collection page when it opens (its first rows) and again once complete (`!has_more`), not after every page of a long playlist (it would be encoded dozens of times). The probe window writes nothing.
+`publish.rs:Publisher`: playback (with the playhead, `SavedPlayback`) on change, every 15 s while it plays (`keep_playhead`, `PLAYHEAD_SAVE`: a crash loses at most that; nothing while paused) and at `finish`, but never an item-less engine view (the remembered track must survive an idle engine); queue, history, home, library on change; a collection page when it opens (its first rows) and again once complete (`!has_more`), not after every page of a long playlist (it would be encoded dozens of times). The probe window writes nothing.
 
 **The Local files list has no snapshot** (`collections::page_key(Kind::Local, _)` is `None`: a snapshot would show the old folder's songs after a change), see [local-files](../pages/local-files.md). A saved *playlist* page keeps a local row's entry (`CollectionView.locals`) and never its matched file; an older page without the field loads with no local rows.
 

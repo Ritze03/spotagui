@@ -109,7 +109,7 @@ pub fn run_window(mode: Mode, began: Instant) -> Result<()> {
     viewport,
     ..Default::default()
   };
-  eframe::run_native(
+  let shown = eframe::run_native(
     "spotagui",
     options,
     Box::new(move |cc| {
@@ -175,7 +175,9 @@ pub fn run_window(mode: Mode, began: Instant) -> Result<()> {
       Ok(Box::new(window))
     }),
   )
-  .map_err(|e| anyhow!("the window failed: {e}"))?;
+  .map_err(|e| anyhow!("the window failed: {e}"));
+  // A window that failed (a logout or a compositor crash takes the display away) still waits:
+  // the engine is saving the playhead and the settings right now.
   let engine = engine_slot
     .lock()
     .unwrap_or_else(PoisonError::into_inner)
@@ -189,7 +191,7 @@ pub fn run_window(mode: Mode, began: Instant) -> Result<()> {
     };
     wait_for_engine(&engine.stopped, grace, stop_soloist);
   }
-  Ok(())
+  shown
 }
 
 /// How long the explicit Soloist stop may take, at most, when the engine did not stop in time.

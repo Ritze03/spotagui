@@ -25,7 +25,7 @@ use crate::core::plugin_api::{
 use rspotify::model::RepeatState;
 use rspotify::prelude::Id as _;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// What reading the first tracks of a playlist in the background came to.
 #[derive(Debug, PartialEq, Eq)]
@@ -266,7 +266,12 @@ pub struct Publisher {
   /// The engine's `track_info_revision` at the last build: a playlist page's local entries arrive
   /// under it, after the rows themselves.
   info_revision: Option<u64>,
+  /// When the playhead was last saved.
+  playhead_saved: Option<Instant>,
 }
+
+/// How often a playing song's playhead is saved.
+const PLAYHEAD_SAVE: Duration = Duration::from_secs(15);
 
 /// What [`InfoView`] depends on, cheap to compare.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -302,6 +307,7 @@ impl Publisher {
       matcher: Matcher::default(),
       locals_moved: false,
       info_revision: None,
+      playhead_saved: None,
       shared,
       pages,
       seen: None,
@@ -447,6 +453,23 @@ impl Publisher {
     self.pages.flush();
   }
 
+  /// Saves the playhead of a playing song every [`PLAYHEAD_SAVE`]; a paused one was saved when it
+  /// paused.
+  ///
+  /// Why: a process that is killed or crashes runs no `finish`, and the views only change with
+  /// the song, so the next start resumed minutes back.
+  fn keep_playhead(&mut self, app: &App, now: Instant) {
+    let due = (self.playhead_saved).is_none_or(|at| now.duration_since(at) >= PLAYHEAD_SAVE);
+    let playing = |view: &&PlaybackView| view.item.as_ref().is_some_and(|item| item.is_playing);
+    let Some(view) = self.playback.as_deref().filter(|view| due && playing(view)) else {
+      return;
+    };
+    if app.playback_position_ms().is_some() {
+      self.store_playback(view, app);
+      self.playhead_saved = Some(now);
+    }
+  }
+
   fn store_playback(&self, view: &PlaybackView, app: &App) {
     let position_ms = app.playback_position_ms().map_or(0, |ms| ms as u64);
     self
@@ -542,6 +565,7 @@ impl Publisher {
     self.publish_info(app);
     self.publish_search_page(app);
     self.publish_position(app, now);
+    self.keep_playhead(app, now);
   }
 
   fn publish_views(&mut self, app: &App, now: Instant) {
@@ -634,6 +658,7 @@ impl Publisher {
     if let Some((view, _)) = &playback {
       if view.item.is_some() {
         self.store_playback(view, app);
+        self.playhead_saved = Some(now);
       }
       self.playback = Some(Arc::clone(view));
     }
@@ -2224,6 +2249,43 @@ mod tests {
     assert_eq!(snapshot.playback.item.as_ref().unwrap().title, "Cover Song");
     assert!(snapshot.is_playing());
     assert!(!snapshot.stale.playback);
+  }
+
+  #[test]
+  fn a_playing_songs_playhead_is_saved_every_fifteen_seconds_and_a_paused_ones_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let pages = Arc::new(super::tests::saved_pages(dir.path()));
+    let saved = || {
+      pages.flush();
+      pages
+        .load::<SavedPlayback<PlaybackView>>(&PageKey::Playback)
+        .unwrap()
+        .position_ms
+    };
+    let shared = Shared::new(eframe::egui::Context::default());
+    let mut publisher = Publisher::new(shared, Arc::clone(&pages));
+    let mut app = App::default();
+    app.current_playback_context = Some(crate::core::test_helpers::playing_with_art("a", "u"));
+    app.note_display_changes();
+    let start = Instant::now();
+    let after = |seconds| start + Duration::from_secs(seconds);
+    app.song_progress_ms = 1_000;
+    publisher.publish(&app, start);
+    assert_eq!(saved(), 1_000);
+    app.song_progress_ms = 11_000;
+    publisher.publish(&app, after(10));
+    assert_eq!(saved(), 1_000, "not on every tick");
+    app.song_progress_ms = 17_000;
+    publisher.publish(&app, after(16));
+    assert_eq!(saved(), 17_000);
+    let mut paused = crate::core::test_helpers::playing_with_art("a", "u");
+    paused.is_playing = false;
+    app.current_playback_context = Some(paused);
+    app.note_display_changes();
+    publisher.publish(&app, after(17));
+    app.song_progress_ms = 99_000;
+    publisher.publish(&app, after(60));
+    assert_eq!(saved(), 17_000, "a paused song is not written again");
   }
 
   #[test]

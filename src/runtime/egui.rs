@@ -477,6 +477,34 @@ enum Stop {
   Signal,
 }
 
+/// Completes at Ctrl-C or, on Unix, at SIGTERM (`kill`, the end of a desktop session): both save
+/// and stop in order. Never completes when no handler can register, because a completed future
+/// must not be polled again.
+async fn stop_signal() {
+  let ctrl_c = async {
+    if let Err(e) = tokio::signal::ctrl_c().await {
+      log::warn!("Ctrl-C handler unavailable: {e}");
+      std::future::pending::<()>().await;
+    }
+  };
+  let terminate = async {
+    #[cfg(unix)]
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+      Ok(mut asked) => {
+        if asked.recv().await.is_some() {
+          return;
+        }
+      }
+      Err(e) => log::warn!("SIGTERM handler unavailable: {e}"),
+    }
+    std::future::pending::<()>().await;
+  };
+  tokio::select! {
+    () = ctrl_c => {}
+    () = terminate => {}
+  }
+}
+
 /// Ticks the driver, applies the window's actions and publishes what changed, until a quit.
 async fn serve_until_quit(
   app: &Arc<Mutex<App>>,
@@ -535,14 +563,8 @@ async fn serve_until_quit(
   let mut stream_gain = crate::infra::soloist::stream_gain::Controller::default();
   let mut frames = tokio::time::interval(VIZ_FRAME);
   frames.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-  // Never completes when the handler cannot register: a completed future must not be polled again.
-  let ctrl_c = async {
-    if let Err(e) = tokio::signal::ctrl_c().await {
-      log::warn!("Ctrl-C handler unavailable: {e}");
-      std::future::pending::<()>().await;
-    }
-  };
-  tokio::pin!(ctrl_c);
+  let stop_signal = stop_signal();
+  tokio::pin!(stop_signal);
   let (lookups_tx, mut lookups) = tokio::sync::mpsc::unbounded_channel::<(String, Lookup)>();
   // The view the record was last taught from: every change of an open page is a new view.
   let mut member_seen: Option<Arc<egui_ui::model::CollectionView>> = None;
@@ -882,7 +904,7 @@ async fn serve_until_quit(
         }
         Some(Inbound::Quit) | None => return Stop::Window,
       },
-      () = &mut ctrl_c => return Stop::Signal,
+      () = &mut stop_signal => return Stop::Signal,
     }
   }
 }

@@ -90,7 +90,7 @@ spotagui therefore shows what it remembers. The last published track, with its c
 - The queue and the history are kept the same way while playback is still waiting (queue) or the engine has not loaded the list (history): an empty engine list never replaces a non-empty stale one.
 - Play and Space send exactly what they sent before: the bar's button reads `is_playing`, which is false.
 
-The track is only as old as the last clean quit or track change: the playhead is saved on each playback view change and again in `Publisher::finish`. With no saved file (a first run, or a file that is damaged: `Pages::load` removes it), the column reads "Nothing playing" as before.
+The place is at most 15 s old even after a crash: the playhead is saved on each playback view change, every 15 s while playing and again in `Publisher::finish`. With no saved file (a first run, or a file that is damaged: `Pages::load` removes it), the column reads "Nothing playing" as before.
 
 Tests (`publish.rs`): `an_idle_engine_keeps_the_remembered_track_paused_and_does_not_overwrite_the_saved_one`, `real_playback_replaces_the_remembered_track_and_clears_the_stale_marks`, `nothing_remembered_and_nothing_playing_shows_nothing_playing`, `a_damaged_remembered_file_is_ignored`.
 

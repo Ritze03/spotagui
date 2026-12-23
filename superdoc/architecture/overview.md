@@ -40,7 +40,8 @@ Two threads and one hand-off, all started from `src/runtime/egui.rs:run_spotagui
 4. **`serve_until_quit`** is the tick loop: a `tokio::select!` over the tick (`Driver::tick`, then
    `Publisher::publish`), the visualizer frame clock, the pump's "events handled" notification
    (publish at once), the window's inbox (`Inbound::{Action, Load, DismissError, Quit}`), the
-   cover-lookup results and Ctrl-C. When the window closes, the engine saves the playhead
+   cover-lookup results and Ctrl-C or SIGTERM (`stop_signal`: a session's end or `kill` saves like a
+   normal quit). When the window closes, or fails because the display went away, the engine saves the playhead
    (`Publisher::finish`), closes the IO channel and shuts the frontend down; the window waits for
    it for a bounded time (`ENGINE_STOP_GRACE` in `egui_ui/mod.rs`).
 
