@@ -7,8 +7,9 @@
 //! - Escape and a click on empty space clear it.
 //!
 //! A row is keyed by its index in the list plus its URI, so two copies of one track in a
-//! playlist stay two rows, and an index whose row now holds another track (the list changed
-//! under the selection) no longer counts as selected ([`Selection::prune`]). The selection
+//! playlist stay two rows. When the list changes, a table moves the selection with its songs
+//! ([`Selection::remap`]); in the other lists an index whose row now holds another track no
+//! longer counts as selected ([`Selection::prune`]). The selection
 //! belongs to one list at a time (`owner`): selecting in another list starts it over. It is a
 //! single value in egui's memory ([`with`]), so the lists need no plumbing between them, and
 //! it holds rows scrolled out of view as the table only draws, never owns, them.
@@ -117,6 +118,24 @@ impl Selection {
       return;
     }
     self.rows.retain(|&row, uri| valid(row, uri));
+    if self.rows.is_empty() {
+      self.clear();
+    }
+  }
+
+  /// The list changed: each selected row moves to where its item is now (`to` gives the new index
+  /// for `(index, uri)`), and a row whose item is gone leaves the selection.
+  pub fn remap(&mut self, owner: Id, to: impl Fn(usize, &str) -> Option<usize>) {
+    if self.owner != Some(owner) {
+      return;
+    }
+    self.anchor = self
+      .anchor
+      .and_then(|row| to(row, self.rows.get(&row).map_or("", String::as_str)));
+    self.rows = std::mem::take(&mut self.rows)
+      .into_iter()
+      .filter_map(|(row, uri)| Some((to(row, &uri)?, uri)))
+      .collect();
     if self.rows.is_empty() {
       self.clear();
     }

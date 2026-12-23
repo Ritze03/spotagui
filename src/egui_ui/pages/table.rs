@@ -25,7 +25,7 @@ use eframe::egui::{
   self, pos2, vec2, Align, Color32, CornerRadius, FontId, Id, Layout, Rect, Sense, Stroke, Ui,
   UiBuilder,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// `.tr{height:54px}` and `.th{height:34px}`.
 pub const ROW: f32 = 54.0;
@@ -1000,10 +1000,9 @@ pub fn show(
 ) -> Out {
   let mut out = Out::default();
   let view = props.view;
+  // The same key a click stores: a local row's is its entry.
   select::sync(ui.ctx(), props.id, |index, uri| {
-    view
-      .line(index)
-      .is_some_and(|line| line.uri.unwrap_or("") == uri)
+    index < view.len() && key_in(view, index) == uri
   });
   if props.select_all {
     select::with(ui.ctx(), |selection| {
@@ -1116,11 +1115,42 @@ fn drag_line(ui: &Ui, palette: &Palette, props: &Props, top: f32, clip: Rect, ou
 
 /// What a row is keyed by in the selection, next to its index: its URI.
 fn key_of(view: &CollectionView, index: usize) -> String {
+  key_in(view, index).to_owned()
+}
+
+/// Where a row of `old` is in `new`, the same list after a change: the song decides, not the
+/// number. Of several copies of one song the nth stays the nth. `None` when the row is gone, or
+/// when copies came or went so that it cannot be told which one this was: a key pressed next must
+/// not hit another copy.
+pub(super) fn follow<'a>(
+  old: &'a CollectionView,
+  new: &'a CollectionView,
+) -> impl Fn(usize) -> Option<usize> + 'a {
+  let places = |view: &'a CollectionView| {
+    let mut places: HashMap<&'a str, Vec<usize>> = HashMap::new();
+    for row in 0..view.len() {
+      places.entry(key_in(view, row)).or_default().push(row);
+    }
+    places
+  };
+  let (was, is) = (places(old), places(new));
+  move |row| {
+    let was = was.get(key_in(old, row))?;
+    let is = is.get(key_in(old, row))?;
+    match is.len().cmp(&was.len()) {
+      std::cmp::Ordering::Equal => is.get(was.iter().position(|&at| at == row)?).copied(),
+      std::cmp::Ordering::Greater => is.contains(&row).then_some(row),
+      std::cmp::Ordering::Less => None,
+    }
+  }
+}
+
+/// [`key_of`] without a copy.
+fn key_in(view: &CollectionView, index: usize) -> &str {
   view
     .line(index)
     .and_then(|line| line.uri.or(line.local.map(|local| local.uri.as_str())))
     .unwrap_or_default()
-    .to_owned()
 }
 
 /// What a click with `mode` on row `index` does to the table's selection.
@@ -2128,6 +2158,34 @@ mod tests {
       ("d", "x", "m", 1),
       ("e", "x", "m", 1),
     ])
+  }
+
+  #[test]
+  fn a_row_is_followed_by_its_song_and_never_to_another_copy() {
+    let view = five();
+    let mut moved = view.clone();
+    edit::move_block(&mut moved.tracks, 0, 1, 4);
+    let to = follow(&view, &moved);
+    assert_eq!(
+      (0..5).map(to).collect::<Vec<_>>(),
+      [3, 0, 1, 2, 4].map(Some)
+    );
+    // Two copies of "a", at 0 and 4.
+    let mut twice = view.clone();
+    twice.tracks[4] = twice.tracks[0].clone();
+    let mut fewer = twice.clone();
+    fewer.tracks.remove(0);
+    fewer.positions = None;
+    assert_eq!(
+      follow(&twice, &fewer)(4),
+      None,
+      "which copy went is unknown"
+    );
+    assert_eq!(follow(&twice, &fewer)(1), Some(0));
+    let mut swapped = twice.clone();
+    edit::move_block(&mut swapped.tracks, 1, 1, 0);
+    assert_eq!(follow(&twice, &swapped)(4), Some(4), "the second stays it");
+    assert_eq!(follow(&twice, &swapped)(0), Some(1));
   }
 
   fn move_of(call: &Call) -> (String, usize, usize, usize) {
@@ -3473,6 +3531,40 @@ mod local_row_tests {
       })
       .collect();
     assert_eq!(positions, vec![12, 10]);
+  }
+
+  #[test]
+  fn a_selected_local_row_stays_selected() {
+    let view = mixed();
+    let ctx = egui::Context::default();
+    let id = Id::unique("local-select");
+    select::with(&ctx, |selection| {
+      selection.apply(id, Mode::Replace, &[0, 1, 2, 3], 3, |row| {
+        key_of(&view, row)
+      })
+    });
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+      let props = Props {
+        view: &view,
+        shown: &[0, 1, 2, 3],
+        added: &[],
+        sort: Sort::default(),
+        liked: &HashSet::new(),
+        liked_in_page: None,
+        keep: None,
+        playing: None,
+        library: &Default::default(),
+        id,
+        menu_key: false,
+        select_all: false,
+        keys: &[],
+        reorder: false,
+      };
+      show(ui, &Palette::NEUTRAL, &Covers::off(), &props, &mut None);
+    });
+    output.textures_delta.clear();
+    let rows = select::with(&ctx, |selection| selection.ordered(id, &[0, 1, 2, 3]));
+    assert_eq!(rows, [3]);
   }
 
   #[test]

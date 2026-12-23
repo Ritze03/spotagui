@@ -527,7 +527,7 @@ fn songs_table(
     state.sort = state.sort.clicked(column);
   }
   if let Some((index, anchor)) = out.add_to {
-    state.songs.open_picker(index, anchor);
+    state.songs.open_picker(&view, index, anchor);
   }
   let play_at = out.play.or_else(|| {
     enter

@@ -16,6 +16,7 @@ use crate::core::action::{Action, ListTarget};
 use crate::egui_ui::cache::{Covers, Size};
 use crate::egui_ui::catalogue::count_label;
 use crate::egui_ui::collections::page_key;
+use crate::egui_ui::edit;
 use crate::egui_ui::glyphs;
 use crate::egui_ui::link::{Call, Command};
 use crate::egui_ui::menu;
@@ -144,6 +145,9 @@ pub struct State {
   /// The album footer asked for its first track's details (once per page).
   footer_asked: bool,
   popup: Option<Popup>,
+  /// The song the open playlist picker adds, kept from the press that opened it: the list may
+  /// change while the picker is open.
+  picker_song: Option<String>,
   /// The "Rename playlist" dialog while it is open.
   renaming: Option<NameDialog>,
   picker_filter: String,
@@ -222,7 +226,7 @@ impl Shown {
   }
 }
 
-/// The open popup: the "more" menu, or the playlist picker for a row.
+/// The open popup: the "more" menu, or the playlist picker for a row (which the table lights).
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Popup {
   More(Rect),
@@ -237,12 +241,13 @@ impl State {
 
   /// The "add to playlist" picker of row `index` opens under `anchor` (the row's button). The
   /// search page's song table has no page of its own and borrows this picker.
-  pub(super) fn open_picker(&mut self, index: usize, anchor: Rect) {
+  pub(super) fn open_picker(&mut self, view: &CollectionView, index: usize, anchor: Rect) {
     // A press on the button that closed the picker is not a request for another.
     if std::mem::take(&mut self.swallow) {
       self.popup = None;
     } else {
       self.popup = Some(Popup::Add(index, anchor));
+      self.picker_song = view.playlist_uri(index);
       self.picker_filter.clear();
       self.picker_added.clear();
     }
@@ -253,6 +258,28 @@ impl State {
     match self.popup {
       Some(Popup::Add(row, _)) => Some(row),
       _ => None,
+    }
+  }
+
+  /// The list of the page changed (an edit, a reload): the selection, the clicked row and the
+  /// picker's row go with their songs. *Why:* they are row numbers, and a number means another
+  /// song after a move, so Delete or Enter would hit the wrong one.
+  fn follow(&mut self, ctx: &egui::Context, view: &Arc<CollectionView>, table: Id) {
+    let Some(old) = self.shown.view.as_ref() else {
+      return;
+    };
+    if Arc::ptr_eq(old, view) || old.kind != view.kind || old.key != view.key {
+      return;
+    }
+    let marked = select::with(ctx, |selection| selection.count(table)) > 0;
+    if !marked && self.selected.is_none() && self.popup.is_none() {
+      return;
+    }
+    let to = table::follow(old, view);
+    select::with(ctx, |selection| selection.remap(table, |row, _| to(row)));
+    self.selected = self.selected.and_then(&to);
+    if let Some(Popup::Add(row, _)) = self.popup.as_mut() {
+      *row = to(*row).unwrap_or(usize::MAX);
     }
   }
 
@@ -698,6 +725,8 @@ pub fn show(
       .iter()
       .find(|card| card.uri == view.key && view.kind == Kind::Playlist)
       .map(|card| card.pinned);
+    let table_id = Id::unique(("collection-table", &key));
+    state.follow(ui.ctx(), view, table_id);
     actions(ui, palette, view, pinned, state, commands);
     // A new filter ends the selection: rows it hides must not be acted on unseen.
     if state.shown.filter != state.filter {
@@ -718,6 +747,7 @@ pub fn show(
       commands.extend(play_shown(view, shown, state.sort, filtering, shuffle));
     }
     let artist = view.kind == Kind::Artist;
+    let mut add_to = None;
     // A folder that only has subfolders shows no empty table, nor a line saying it is empty.
     let tiles_only = !filtering && folder.as_ref().is_some_and(|folder| folder.only_folders());
     if shown.is_empty() {
@@ -781,7 +811,7 @@ pub fn show(
         },
         playing,
         library: &snapshot.library,
-        id: Id::unique(("collection-table", &key)),
+        id: table_id,
         menu_key,
         // Ctrl+A over the page selects the rows shown.
         select_all: select::select_all_pressed(ui.ctx(), ui.rect_contains_pointer(ui.clip_rect())),
@@ -825,16 +855,7 @@ pub fn show(
       if let Some(column) = out.sort {
         state.sort = state.sort.clicked(column);
       }
-      if let Some((index, anchor)) = out.add_to {
-        // A press on the button that closed the picker is not a request for another.
-        if std::mem::take(&mut state.swallow) {
-          state.popup = None;
-        } else {
-          state.popup = Some(Popup::Add(index, anchor));
-          state.picker_filter.clear();
-          state.picker_added.clear();
-        }
-      }
+      add_to = out.add_to;
       let reordered = !state.sort.is_original() || !state.filter.trim().is_empty();
       let play_at = out.play.or_else(|| {
         enter
@@ -878,6 +899,9 @@ pub fn show(
         &mut state.footer_asked,
         commands,
       );
+    }
+    if let Some((index, anchor)) = add_to {
+      state.open_picker(view, index, anchor);
     }
     popups(ui, palette, snapshot, view, state, commands);
     rename_dialog(ui.ctx(), palette, view, state, commands);
@@ -1561,13 +1585,13 @@ fn popups(
               close = true;
             }
           }
-          Popup::Add(index, _) => {
+          Popup::Add(..) => {
             if let Some(chosen) = picker(
               ui,
               palette,
               snapshot,
               view,
-              index,
+              state.picker_song.as_deref(),
               (&mut state.picker_filter, &mut state.picker_added),
             ) {
               commands.extend(chosen.commands);
@@ -1635,7 +1659,7 @@ fn picker(
   palette: &Palette,
   snapshot: &Snapshot,
   view: &CollectionView,
-  index: usize,
+  song: Option<&str>,
   (filter, added): (&mut String, &mut Vec<String>),
 ) -> Option<Chosen> {
   let library = &snapshot.library;
@@ -1674,8 +1698,7 @@ fn picker(
     );
     return None;
   }
-  let track = view.playlist_uri(index);
-  let tracks: Vec<String> = track.iter().cloned().collect();
+  let tracks: Vec<String> = song.iter().map(|uri| (*uri).to_owned()).collect();
   let record = crate::egui_ui::cache::membership_of(ui.ctx());
   let listed: Vec<String> = choices.iter().map(|card| card.uri.clone()).collect();
   let mut picked = None;
@@ -1709,7 +1732,7 @@ fn picker(
     }
   }
   let subject = menu::Subject {
-    playlist_uri: track,
+    playlist_uri: song.map(str::to_owned),
     ..menu::Subject::default()
   };
   let place = menu::Place::Playlist {
@@ -1770,6 +1793,40 @@ mod tests {
     library.owned = vec!["own".into()];
     assert!(can_rename(&snapshot, "own"));
     assert!(!can_rename(&snapshot, "shared"));
+  }
+
+  #[test]
+  fn a_change_of_the_list_moves_the_selection_the_cursor_and_the_picker_with_their_songs() {
+    let old = Arc::new(own_playlist());
+    let mut moved = (*old).clone();
+    edit::move_block(&mut moved.tracks, 0, 1, 3);
+    let new = Arc::new(moved);
+    let ctx = egui::Context::default();
+    let id = Id::unique("t");
+    let mut state = State::default();
+    state.shown.view = Some(Arc::clone(&old));
+    state.selected = Some(0);
+    state.open_picker(&old, 0, Rect::NOTHING);
+    let song = old.playlist_uri(0);
+    select::with(&ctx, |selection| {
+      let key = |row| old.playlist_uri(row).unwrap();
+      selection.apply(id, select::Mode::Replace, &[0, 1, 2], 0, key);
+    });
+    state.follow(&ctx, &new, id);
+    let rows = |ctx: &egui::Context| select::with(ctx, |s| s.ordered(id, &[0, 1, 2]));
+    assert_eq!(rows(&ctx), [2]);
+    assert_eq!(state.selected, Some(2));
+    assert_eq!(state.picker_row(), Some(2));
+    assert_eq!(state.picker_song, song);
+    // The song leaves the list: nothing is selected, the picker still adds it.
+    let mut without = (*new).clone();
+    without.tracks.truncate(2);
+    without.positions = Some(vec![0, 1]);
+    state.shown.view = Some(Arc::clone(&new));
+    state.follow(&ctx, &Arc::new(without), id);
+    assert!(rows(&ctx).is_empty());
+    assert_eq!(state.selected, None);
+    assert_eq!(state.picker_song, song);
   }
 
   fn dragged(view: &CollectionView, rows: &[usize], own: bool) -> dnd::Tracks {
