@@ -35,6 +35,9 @@ mod local_library;
 mod mixed_read;
 #[path = "playlist_edits.rs"]
 mod playlist_edits;
+#[cfg(test)]
+#[path = "playtest/mod.rs"]
+mod playtest;
 #[path = "smart_dj.rs"]
 mod smart_dj;
 
@@ -331,6 +334,9 @@ async fn engine(link: EngineLink) -> Result<()> {
     discord,
     history_collector,
   } = prepare_frontend(boot).await;
+  // The live playtest reads the player's state from the engine it started.
+  #[cfg(test)]
+  playtest::note_app(&app);
   shared.update(|snapshot| snapshot.phase = Arc::new(Phase::Running));
   // The engine's Global Song Counter became off by default; a config written earlier keeps its
   // old `true`, so it is switched off once (the Preferences row turns it on again).
@@ -481,6 +487,11 @@ enum Stop {
 /// and stop in order. Never completes when no handler can register, because a completed future
 /// must not be polled again.
 async fn stop_signal() {
+  // The live playtest restores the player first, so Ctrl+C is its own.
+  #[cfg(test)]
+  if playtest::owns_signals() {
+    std::future::pending::<()>().await;
+  }
   let ctrl_c = async {
     if let Err(e) = tokio::signal::ctrl_c().await {
       log::warn!("Ctrl-C handler unavailable: {e}");

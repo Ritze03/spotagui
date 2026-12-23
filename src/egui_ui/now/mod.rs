@@ -10,6 +10,9 @@ mod rail;
 mod tabs;
 pub mod typing;
 pub mod words;
+// The queue rows' clicks, for the playtest.
+#[cfg(test)]
+pub(crate) use lists::{move_commands, play_entry, remove_entry};
 
 use super::cache::Covers;
 use super::link::Command;

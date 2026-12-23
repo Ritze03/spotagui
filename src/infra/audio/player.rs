@@ -67,6 +67,10 @@ use rodio::{Decoder, Player, Source as _};
 
 use super::volume_gain;
 
+#[cfg(test)]
+#[path = "player_headless.rs"]
+mod headless;
+
 /// A linear gain (0.0 to 1.0, as `f32` bits) on top of the volume percent: the window's
 /// "maximum volume" lowers the real output without changing the volume the app reports.
 static OUTPUT_GAIN: AtomicU32 = AtomicU32::new(0x3f80_0000);
@@ -713,6 +717,10 @@ impl LocalPlayer {
 /// Open the default output device on a dedicated thread and return the live
 /// [`Sink`] (dropping its keepalive releases the device).
 fn open_sink() -> Result<Sink> {
+  #[cfg(test)]
+  if let Some(sink) = headless::sink() {
+    return Ok(sink);
+  }
   use rodio::cpal::traits::HostTrait;
   use rodio::cpal::StreamError;
   use rodio::DeviceSinkBuilder;
