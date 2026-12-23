@@ -290,7 +290,9 @@ impl LocalIndex {
   /// any case and spacing.
   ///
   /// Several hits in a tier: copies of one song (same title, artists, album and seconds) give the
-  /// first. Otherwise the file whose length is closest to the entry's wins, where "distance" is
+  /// first. Files that all carry the entry's own title, artists and album (tier 1, an MP3 and a
+  /// FLAC of one song, say) are copies of it too, however long each is: the one closest in length,
+  /// else the first. Otherwise the file whose length is closest to the entry's wins, where "distance" is
   /// how far the file's length lies outside `[entry - 3 %, entry]`: an entry may be up to about 3 %
   /// too long (Spotify's own app over-counts MP3s), never too short. If the best two are within
   /// 2 s of equally close, or the entry has no length, there is no answer.
@@ -381,17 +383,22 @@ impl LocalIndex {
           if copies {
             return Some(*first);
           }
-          return self.closest(&found, entry.seconds);
+          let title = normalise(&entry.title);
+          let named =
+            |item: &Indexed| item.title == title && item.artist == artist && item.album == album;
+          let same = !album.is_empty() && found.iter().all(|&at| named(&self.items[at]));
+          return self.ranked(&found, entry.seconds, same);
         }
       }
     }
     None
   }
 
-  /// The one of `found` whose length is clearly closest to `seconds`, or none (see [`Self::find`]).
-  fn closest(&self, found: &[usize], seconds: u64) -> Option<usize> {
+  /// The one of `found` whose length is clearly closest to `seconds`, or none; with `same` (they
+  /// are copies of one song) the closest or first in any case (see [`Self::find`]).
+  fn ranked(&self, found: &[usize], seconds: u64, same: bool) -> Option<usize> {
     if seconds == 0 {
-      return None;
+      return found.first().copied().filter(|_| same);
     }
     let low = seconds * (100 - ENTRY_TOO_LONG_PERCENT) / 100;
     let distance = |at: usize| {
@@ -405,7 +412,9 @@ impl LocalIndex {
     let mut ranked: Vec<(u64, usize)> = found.iter().map(|&at| (distance(at), at)).collect();
     ranked.sort_unstable();
     match ranked.as_slice() {
-      [(best, at), (next, _), ..] if next.abs_diff(*best) > CLEAR_MARGIN_SECONDS => Some(*at),
+      [(best, at), (next, _), ..] if same || next.abs_diff(*best) > CLEAR_MARGIN_SECONDS => {
+        Some(*at)
+      }
       _ => None,
     }
   }
@@ -784,6 +793,21 @@ mod tests {
       find_match(&entry("X", "Album", "Song", 200), &files),
       Some(0)
     );
+  }
+
+  #[test]
+  fn an_mp3_and_a_flac_with_the_entrys_own_tags_give_the_closer_one_and_never_none() {
+    let a = artists(&["X"]);
+    let files = [
+      file("Song", &a, "Album", 202_000),
+      file("Song", &a, "Album", 201_000),
+    ];
+    let find = |seconds| find_match(&entry("X", "Album", "Song", seconds), &files);
+    assert_eq!(find(201), Some(1));
+    assert_eq!(find(202), Some(0), "both fit: the first");
+    assert_eq!(find(0), Some(0));
+    // Without the album the lengths still have to settle it.
+    assert_eq!(find_match(&entry("X", "Other", "Song", 201), &files), None);
   }
 
   #[test]

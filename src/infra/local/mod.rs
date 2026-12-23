@@ -304,20 +304,21 @@ impl MediaSource for LocalSource {
     for entry in entries {
       let entry = entry.context("reading directory entry")?;
       if let Some(ScanEntry::Audio(path)) = classify(&entry) {
-        tracks.push(track_info_from_path(&path));
+        tracks.push(read_track(&path));
       }
     }
 
-    // Sort by track_number, then by name.
+    // Sort by disc, then by track_number, then by name.
     // track_number = 0 means "no tag" — sort those after all explicitly
     // numbered tracks (so track 1, 2, ... N appear before untagged files).
-    tracks.sort_by(|a, b| {
+    tracks.sort_by(|(a, a_disc), (b, b_disc)| {
       let key = |n: u32| if n == 0 { u32::MAX } else { n };
-      key(a.track_number)
-        .cmp(&key(b.track_number))
+      disc_rank(*a_disc, a.track_number)
+        .cmp(&disc_rank(*b_disc, b.track_number))
+        .then_with(|| key(a.track_number).cmp(&key(b.track_number)))
         .then_with(|| name_order(&a.name, &b.name))
     });
-    Ok(tracks)
+    Ok(tracks.into_iter().map(|(info, _)| info).collect())
   }
 }
 
@@ -329,7 +330,8 @@ impl LocalSource {
   /// hidden entries, unreadable folders skipped), so the two never disagree on what is a song.
   /// A path is listed once. A file whose tags cannot be read is still listed, named by its
   /// file name, exactly as [`tracks`](MediaSource::tracks) does it. Only an unreadable root is an
-  /// error. The order is folder by folder (case-insensitive), then track number, then title.
+  /// error. The order is folder by folder (case-insensitive), then disc, then track number, then
+  /// title.
   ///
   /// `cancelled` is polled between files so a superseded scan stops early (the list is then
   /// partial and the caller drops it); `progress(done, total)` is called as tags are read, from
@@ -349,7 +351,7 @@ impl LocalSource {
     progress(0, total);
     let done = std::sync::atomic::AtomicUsize::new(0);
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let slots: Vec<std::sync::Mutex<Option<TrackInfo>>> =
+    let slots: Vec<std::sync::Mutex<Option<(TrackInfo, u32)>>> =
       files.iter().map(|_| std::sync::Mutex::new(None)).collect();
     let workers = std::thread::available_parallelism()
       .map_or(2, |n| n.get())
@@ -363,8 +365,8 @@ impl LocalSource {
             return;
           }
           // A tag reader that panics on a damaged file costs that file's tags, not the scan.
-          let info = std::panic::catch_unwind(|| track_info_from_path(path))
-            .unwrap_or_else(|_| bare_track_info(path));
+          let info = std::panic::catch_unwind(|| read_track(path))
+            .unwrap_or_else(|_| (bare_track_info(path), 0));
           if let Ok(mut slot) = slots[at].lock() {
             *slot = Some(info);
           }
@@ -375,12 +377,12 @@ impl LocalSource {
         });
       }
     });
-    let mut tracks: Vec<(PathBuf, TrackInfo)> = files
+    let mut tracks: Vec<(PathBuf, (TrackInfo, u32))> = files
       .into_iter()
       .zip(slots)
       .filter_map(|(path, slot)| Some((path, slot.into_inner().ok()??)))
       .collect();
-    tracks.sort_by(|(a_path, a), (b_path, b)| {
+    tracks.sort_by(|(a_path, (a, a_disc)), (b_path, (b, b_disc))| {
       let key = |n: u32| if n == 0 { u32::MAX } else { n };
       let folder = |path: &Path| {
         path
@@ -389,11 +391,12 @@ impl LocalSource {
           .unwrap_or_default()
       };
       name_order(&folder(a_path), &folder(b_path))
+        .then_with(|| disc_rank(*a_disc, a.track_number).cmp(&disc_rank(*b_disc, b.track_number)))
         .then_with(|| key(a.track_number).cmp(&key(b.track_number)))
         .then_with(|| name_order(&a.name, &b.name))
         .then_with(|| a_path.cmp(b_path))
     });
-    Ok(tracks.into_iter().map(|(_, info)| info).collect())
+    Ok(tracks.into_iter().map(|(_, (info, _))| info).collect())
   }
 }
 
@@ -408,9 +411,25 @@ const PROGRESS_EVERY: usize = 64;
 // Tag-reading helpers
 // ---------------------------------------------------------------------------
 
-/// Build a [`TrackInfo`] by reading ID3/Vorbis/etc. tags from `path` via
-/// `lofty`. All fields fall back gracefully when tags are absent.
+/// Where a disc goes in its folder: a numbered song with no disc tag belongs to the first disc,
+/// a song with neither number comes after them all.
+fn disc_rank(disc: u32, track_number: u32) -> u32 {
+  match (disc, track_number) {
+    (0, 0) => u32::MAX,
+    (0, _) => 1,
+    (disc, _) => disc,
+  }
+}
+
+/// The [`TrackInfo`] of [`read_track`].
 fn track_info_from_path(path: &Path) -> TrackInfo {
+  read_track(path).0
+}
+
+/// Build a [`TrackInfo`] by reading ID3/Vorbis/etc. tags from `path` via
+/// `lofty`, and read the disc number beside it (0: no tag). All fields fall back gracefully when
+/// tags are absent.
+fn read_track(path: &Path) -> (TrackInfo, u32) {
   let uri = path_to_file_uri(path);
 
   // Default fallback name: the filename without extension.
@@ -432,7 +451,7 @@ fn track_info_from_path(path: &Path) -> TrackInfo {
   }) {
     Ok(t) => t,
     Err(_) => {
-      return TrackInfo {
+      let info = TrackInfo {
         generated_name,
         uri: Some(uri),
         name: fallback_name,
@@ -451,6 +470,7 @@ fn track_info_from_path(path: &Path) -> TrackInfo {
         image_url: None,
         release_date: None,
       };
+      return (info, 0);
     }
   };
 
@@ -460,6 +480,7 @@ fn track_info_from_path(path: &Path) -> TrackInfo {
   // Prefer the primary tag; fall back to any tag.
   let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
 
+  let disc = tag.and_then(|t| t.disk()).unwrap_or(0);
   let (name, artist_name, album, track_number, release_date) = if let Some(t) = tag {
     let name = t
       .title()
@@ -496,7 +517,7 @@ fn track_info_from_path(path: &Path) -> TrackInfo {
     })
     .collect();
 
-  TrackInfo {
+  let info = TrackInfo {
     generated_name,
     uri: Some(uri),
     name,
@@ -512,7 +533,8 @@ fn track_info_from_path(path: &Path) -> TrackInfo {
     explicit: false,
     image_url: None,
     release_date,
-  }
+  };
+  (info, disc)
 }
 
 /// Split an artist string on `";"`, `" / "`, or `" & "` — common multi-artist
@@ -1486,6 +1508,35 @@ mod tests {
     // Folder by folder, then by title: the root's own file first, then each folder in path order.
     assert_eq!(names, vec!["loose", "a", "b", "deep"]);
     assert!(tracks.iter().all(|t| t.is_local && t.uri.is_some()));
+  }
+
+  #[test]
+  fn an_album_of_two_discs_in_one_folder_plays_disc_by_disc() {
+    use lofty::config::WriteOptions;
+    use lofty::tag::{Tag, TagExt, TagType};
+    let dir = tempfile::tempdir().unwrap();
+    // (title, disc, track); 0 leaves the tag out.
+    for (title, disc, track) in [
+      ("two-one", 2, 1),
+      ("one-two", 0, 2),
+      ("loose", 0, 0),
+      ("one-one", 1, 1),
+      ("two-two", 2, 2),
+    ] {
+      let path = dir.path().join(format!("{title}.wav"));
+      write_wav(&path, 44100, 100);
+      let mut tag = Tag::new(TagType::Id3v2);
+      tag.set_title(title.to_owned());
+      if disc > 0 {
+        tag.set_disk(disc);
+      }
+      if track > 0 {
+        tag.set_track(track);
+      }
+      tag.save_to_path(&path, WriteOptions::default()).unwrap();
+    }
+    let names: Vec<String> = all(dir.path()).into_iter().map(|t| t.name).collect();
+    assert_eq!(names, ["one-one", "one-two", "two-one", "two-two", "loose"]);
   }
 
   #[test]
