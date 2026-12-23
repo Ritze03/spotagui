@@ -342,28 +342,29 @@ pub fn poll(ctx: &Context, was_typing: bool) -> Vec<Cmd> {
       if typing && !bind.anywhere {
         continue;
       }
-      let down = if bind.key == Key::Escape {
-        input.key_pressed(Key::Escape)
-      } else if bind.no_shift || bind.no_repeat {
-        let at = input.events.iter().position(|event| {
-          matches!(event, Event::Key { key, pressed: true, repeat, modifiers, .. }
-          if *key == bind.key
-            && !(bind.no_repeat && *repeat)
-            && if bind.no_shift {
-              modifiers.is_none()
-            } else {
-              modifiers.matches_logically(bind.mods)
-            })
-        });
-        at.map(|at| input.events.remove(at)).is_some()
-      } else {
-        input.consume_key(bind.mods, bind.key)
+      let asks = |event: &Event| {
+        matches!(event, Event::Key { key, pressed: true, repeat, modifiers, .. }
+        if *key == bind.key
+          && !(bind.no_repeat && *repeat)
+          // egui's own matching ignores an extra Alt: Alt+N is another program's key, not `n`.
+          && (!modifiers.alt || bind.mods.alt)
+          && if bind.no_shift {
+            modifiers.is_none()
+          } else {
+            modifiers.matches_logically(bind.mods)
+          })
       };
+      let down = input.events.iter().any(asks);
+      if down && bind.key != Key::Escape {
+        input.events.retain(|event| !asks(event));
+      }
       if down {
         asked.push(bind.cmd);
       }
     }
-    if !typing {
+    // Alt alone is another program's key here too; with Ctrl it is AltGr, which types.
+    let alt = input.modifiers.alt && !input.modifiers.ctrl;
+    if !typing && !alt {
       for event in &input.events {
         if let Event::Text(text) = event {
           let found = TEXT_BINDS.iter().find(|(typed, _)| typed == text);
@@ -471,6 +472,25 @@ mod tests {
       let _ = ui.button("x");
     });
     assert_eq!(asked, vec![Cmd::PlayPause]);
+  }
+
+  #[test]
+  fn a_key_with_alt_is_not_the_plain_shortcut_and_is_left_for_others() {
+    for entry in ENTRIES {
+      for bind in entry.binds {
+        let ctx = Context::default();
+        let mut left = false;
+        let asked = frame(
+          &ctx,
+          vec![press(bind.key, bind.mods | Modifiers::ALT)],
+          |ui| {
+            left = ui.input(|input| input.key_pressed(bind.key));
+          },
+        );
+        assert!(asked.is_empty(), "Alt with {}: {asked:?}", entry.what);
+        assert!(left, "Alt with {}: taken", entry.what);
+      }
+    }
   }
 
   #[test]
