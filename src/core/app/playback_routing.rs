@@ -411,7 +411,6 @@ impl App {
 
   /// Another Spotify device (a phone, a speaker) has the sound: the volume shown and set is that
   /// device's own. Before this computer's device has its id (Soloist still starts) its name tells.
-  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
   pub(crate) fn another_device_sounds(&self) -> bool {
     let Some(device) = self.current_playback_context.as_ref().map(|c| &c.device) else {
       return false;

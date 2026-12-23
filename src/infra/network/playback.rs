@@ -94,6 +94,25 @@ pub trait PlaybackNetwork {
   async fn fetch_cover_art(&mut self, request: crate::core::art::CoverArtRequest);
 }
 
+/// Spotify took a volume. `ours`: the device it was for is this app's own player.
+///
+/// Why: the saved volume is what the next song here starts at; a phone's or a speaker's level
+/// says nothing about that.
+fn settle_api_volume(app: &mut crate::core::app::App, volume: u8, ours: bool) {
+  if let Some(ctx) = &mut app.current_playback_context {
+    ctx.device.volume_percent = Some(volume.into());
+  }
+  if ours {
+    app.runtime_state.volume_percent = volume.min(100);
+    app.schedule_state_save(crate::core::state::PersistedRuntimeState::volume_percent(
+      volume.min(100),
+    ));
+  }
+  app.is_volume_change_in_flight = false;
+  app.last_dispatched_volume = Some(volume);
+  // pending_volume stays set: get_current_playback clears it when it confirms.
+}
+
 fn trim_api_playback_uris(
   track_uris: Vec<PlayableId<'static>>,
   offset: Option<usize>,
@@ -2718,6 +2737,7 @@ impl PlaybackNetwork for Network {
       return;
     }
 
+    let ours = !self.app.lock().await.another_device_sounds();
     match player_command_with_saved_device_retry(
       self,
       Method::PUT,
@@ -2727,19 +2747,7 @@ impl PlaybackNetwork for Network {
     )
     .await
     {
-      Ok(_) => {
-        let mut app = self.app.lock().await;
-        if let Some(ctx) = &mut app.current_playback_context {
-          ctx.device.volume_percent = Some(volume.into());
-        }
-        app.runtime_state.volume_percent = volume.min(100);
-        app.schedule_state_save(crate::core::state::PersistedRuntimeState::volume_percent(
-          volume.min(100),
-        ));
-        app.is_volume_change_in_flight = false;
-        app.last_dispatched_volume = Some(volume);
-        // Keep pending_volume set — cleared when get_current_playback confirms
-      }
+      Ok(_) => settle_api_volume(&mut *self.app.lock().await, volume, ours),
       Err(e) => {
         self.app.lock().await.cancel_volume_change();
         #[cfg(feature = "streaming")]
@@ -3303,6 +3311,17 @@ mod tests {
 
   fn playable_track(id: &str) -> PlayableId<'static> {
     PlayableId::Track(TrackId::from_id(id).unwrap().into_static())
+  }
+
+  #[test]
+  fn a_phones_volume_is_not_kept_as_this_apps_own() {
+    let mut app = crate::core::app::App::default();
+    app.runtime_state.volume_percent = 60;
+    settle_api_volume(&mut app, 15, false);
+    assert_eq!(app.runtime_state.volume_percent, 60);
+    assert_eq!(app.last_dispatched_volume, Some(15));
+    settle_api_volume(&mut app, 25, true);
+    assert_eq!(app.runtime_state.volume_percent, 25);
   }
 
   #[test]

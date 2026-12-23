@@ -1176,8 +1176,8 @@ fn sync_volume(
   egui_ui::volume::set_elsewhere(elsewhere);
   let engine = app.desired_volume().min(100) as u8;
   if elsewhere {
-    // A volume sent to the phone is saved as the app's own; under Soloist the next local song
-    // or Soloist run would start at it, past the maximum.
+    // The maximum may change while the phone plays; under Soloist it scales the volume the next
+    // local song or Soloist run starts at, so the saved one follows it.
     let own = watch.look_away(egui_ui::volume::user_cap());
     if let Some(own) = own.filter(|own| soloist && app.runtime_state.volume_percent != *own) {
       app.runtime_state.volume_percent = own;
