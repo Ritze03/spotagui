@@ -34,7 +34,7 @@ pub enum Lookup {
   Covers { covers: Vec<String>, complete: bool },
   /// This playlist cannot be read; go on with the others.
   Skip,
-  /// The request failed in a way that may repeat: end the run.
+  /// The request failed in a way that may repeat: pause the run.
   Stop,
 }
 
@@ -2827,17 +2827,17 @@ mod tests {
   }
 
   #[test]
-  fn a_failed_lookup_ends_the_run() {
+  fn a_failed_lookup_pauses_the_run() {
     let dir = tempfile::tempdir().unwrap();
     let (mut publisher, _) = publisher(dir.path());
     let app = app_with_playlists(&[None, None]);
     let t0 = Instant::now();
     let uri = publisher.backfill_next(&app, t0).unwrap();
     publisher.backfill_done(&uri, Lookup::Stop, t0);
-    assert_eq!(
-      publisher.backfill_next(&app, t0 + std::time::Duration::from_secs(600)),
-      None
-    );
+    let soon = t0 + crate::egui_ui::cache::BACKFILL_EVERY * 60;
+    assert_eq!(publisher.backfill_next(&app, soon), None);
+    let later = t0 + std::time::Duration::from_secs(600);
+    assert_eq!(publisher.backfill_next(&app, later), Some(uri));
   }
 
   #[test]
