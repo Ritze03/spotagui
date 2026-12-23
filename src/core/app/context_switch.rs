@@ -1,7 +1,9 @@
 use super::*;
 
 /// The Liked Songs and Local files targets of a switch (no context of their own).
+#[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
 pub const LIKED_TARGET: &str = "spotify:collection:tracks";
+#[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
 pub const LOCAL_TARGET: &str = "local:files";
 
 /// How a pending switch starts its target: what the target's own Play button sends.

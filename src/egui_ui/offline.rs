@@ -662,9 +662,8 @@ pub fn echo_call(snapshot: &mut Snapshot, call: &Call, now: Instant) {
     let queue = Arc::make_mut(&mut snapshot.queue);
     queue.native.splice(0..0, tracks.iter().cloned());
   }
-  match call {
-    Call::RetryLyrics => snapshot.lyrics = Arc::new(demo::lyrics(true)),
-    _ => {}
+  if matches!(call, Call::RetryLyrics) {
+    snapshot.lyrics = Arc::new(demo::lyrics(true));
   }
   if let Call::TrackDetails { uri } = call {
     let info = Arc::make_mut(&mut snapshot.info);
