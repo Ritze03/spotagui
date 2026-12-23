@@ -27,6 +27,8 @@ const FOREIGN_WAITS: u8 = 3;
 const NEXT_PATIENCE: Duration = Duration::from_secs(5);
 /// A song this close to its end when another one starts has ended by itself.
 const NATURAL_END_MS: u64 = 3_000;
+/// A skip to the own queue's head explains another press for this long.
+const SKIP_ON_ITS_WAY: Duration = Duration::from_secs(5);
 /// How long before a song's end the own queue acts, on top of one tick (as the sorted list).
 const LEAD_MS: u64 = 150;
 /// At most this many handed songs are remembered.
@@ -103,6 +105,10 @@ pub(super) struct HandOver {
   recheck_at: Option<Instant>,
   /// "Play now": skip to this song as soon as the player has it.
   play_when_taken: Option<String>,
+  /// The head a skip went out for, and when; it leaves the queue when it shows.
+  skipping: Option<(String, Instant)>,
+  /// A head a further press took off the queue before it showed: its report is ours.
+  passed: Option<String>,
   asked: Option<Asked>,
   /// A song change was seen since the last start was asked for.
   start_shown: bool,
@@ -338,8 +344,15 @@ impl App {
     if self.soloist_is_target() && self.soloist_reported_uri().is_none() {
       return;
     }
-    self.queue_push_pending = false;
     let uris = self.delegated_queue_uris();
+    // The head is being started by name: handed over too, it would play twice. A player that
+    // held a file reports its old song first, which looks like the start having shown.
+    if self.hand.asked_now().is_some_and(|asked| {
+      !asked.taken && asked.target.is_some() && asked.target.as_ref() == uris.first()
+    }) {
+      return;
+    }
+    self.queue_push_pending = false;
     // An edit that leaves the head alone (an add at the end) changes nothing for Spotify.
     if uris == self.queue_pushed && !self.hand.force {
       return;
@@ -587,6 +600,7 @@ impl App {
     if !repeats_one && self.native_queue.is_empty() && self.context_switch.is_some() {
       // Not left to the next song change: after the last song of a list there is none, and a
       // list that starts its next song itself would hide it.
+      self.queue_hush();
       self.start_pending_context_switch();
       return;
     }
@@ -602,6 +616,19 @@ impl App {
     }
     if self.native_queue.is_empty() {
       self.queue_resume_context();
+    }
+  }
+
+  /// Silences the player just before a song of another list is asked for: the start takes a
+  /// request, and the old list's next song would be heard meanwhile.
+  fn queue_hush(&mut self) {
+    #[cfg(feature = "soloist")]
+    if let Some(link) = self
+      .soloist_link
+      .as_ref()
+      .filter(|_| self.soloist_is_target())
+    {
+      link.pause();
     }
   }
 
@@ -650,7 +677,16 @@ impl App {
     if shown.is_some() {
       self.hand.shown = Some((uri.to_owned(), Instant::now()));
     }
-    let muted = asked || self.party_pick_settles();
+    if self
+      .hand
+      .skipping
+      .as_ref()
+      .is_some_and(|(head, _)| head == uri)
+    {
+      self.hand.skipping = None;
+    }
+    let passed = self.hand.passed.take_if(|head| head == uri).is_some();
+    let muted = asked || passed || self.party_pick_settles();
     self.queue_push_retries = 0;
     self.hand.refused = 0;
     self.queue_push_pending |= self.hand.stage == Stage::Failed;
@@ -687,7 +723,9 @@ impl App {
       }
       Started::Pop(at) => {
         // Only the played entry leaves: an out-of-order start must not drop the ones before it.
-        self.native_queue.remove(at);
+        let played = self.native_queue.remove(at);
+        // Its title and cover are known to the window before the poll names it.
+        self.remember_played_track(played);
         self.hand.queued = Some(uri.to_owned());
         if shown.is_some() || swapped {
           // Started by us, or under another uri: the player may still hold its copy.
@@ -788,10 +826,81 @@ impl App {
       self.hand.force = true;
       self.hand.asked = None;
       self.note_user_queue_edit();
+      // Out now, not at the next tick: the skip waits for its answer.
+      self.flush_user_queue();
     }
   }
 
+  fn queue_note_skip(&mut self) {
+    self.hand.skipping = self
+      .delegated_queue_uris()
+      .pop()
+      .map(|uri| (uri, Instant::now()));
+  }
+
+  /// Next again while the own queue's head is still on its way: that song counts as passed, and
+  /// the one after it is started by name (a second skip would reach the playlist, the player
+  /// holds only one song of the queue). Returns whether the press is done with that.
+  ///
+  /// Why: "it should be fast in the GUI and handle the rest in the back": quick presses add up.
+  pub(super) fn queue_next_passes_head(&mut self) -> bool {
+    if self.playback_owner() != PlaybackOwner::Spotify || !self.queue_delegating() {
+      return false;
+    }
+    let Some(head) = self.native_queue.first().and_then(|t| t.uri.clone()) else {
+      return false;
+    };
+    let skipped = self
+      .hand
+      .skipping
+      .as_ref()
+      .is_some_and(|(uri, at)| *uri == head && at.elapsed() < SKIP_ON_ITS_WAY);
+    let awaited = self.hand.play_when_taken.as_ref() == Some(&head);
+    let started = !self.hand.start_shown
+      && self
+        .hand
+        .asked_now()
+        .is_some_and(|asked| !asked.taken && asked.target.as_ref() == Some(&head));
+    if !(skipped || awaited || started) {
+      return false;
+    }
+    let passed = self.native_queue.remove(0);
+    self.remember_played_track(passed);
+    self.hand.skipping = None;
+    self.hand.play_when_taken = None;
+    if let Some(asked) = self.hand.asked.as_mut() {
+      asked.taken = true;
+    }
+    self.hand.queued = Some(head.clone());
+    self.hand.passed = Some(head.clone());
+    self.mixed_note_queued_start(&head);
+    self.sorted_note_queued_start(&head);
+    self.queue_push_pending = true;
+    self
+      .plugin_data_generations
+      .bump(crate::core::app::PluginDataKind::Queue);
+    self.display_revisions.bump(DisplayDomain::Queue);
+    if !self.queue_head_is_delegated() {
+      // Given the passed song by name, the player has left the playlist: go on with it from here.
+      if started && self.native_queue.is_empty() && self.hand.resume.is_some() {
+        self.hand.seen = Some(head);
+        return self.queue_resume_context();
+      }
+      return false;
+    }
+    let Some(next) = self.delegated_queue_uris().pop() else {
+      return false;
+    };
+    if self.mixed_context().is_some() {
+      self.mixed_play_queue_head(next);
+    } else {
+      self.start_queue_head("");
+    }
+    true
+  }
+
   fn queue_skip_to_head(&mut self) {
+    self.queue_note_skip();
     let paused = crate::infra::media_metadata::raw_playback_snapshot(self)
       .is_some_and(|snapshot| !snapshot.is_playing);
     self.dispatch(IoEvent::NextTrack);
@@ -808,7 +917,12 @@ impl App {
       return false;
     }
     if self.queue_head_is_delegated() {
-      if self.hand.seen.is_none() || self.queue_head_is_held() {
+      if self.hand.seen.is_none() {
+        return false;
+      }
+      if self.queue_head_is_held() {
+        // The usual skip goes out: it plays the head.
+        self.queue_note_skip();
         return false;
       }
       self.queue_play_head_now();

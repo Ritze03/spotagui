@@ -2608,7 +2608,7 @@ impl App {
   /// A queued Spotify song is next: it starts as the corrective start does (the song and the
   /// playlist's following Spotify songs as one list), and the playlist goes on behind it. Why a
   /// list and not the queue's own hand-over: the player under a decoded start has no handed head.
-  fn mixed_play_queue_head(&mut self, head: String) {
+  pub(super) fn mixed_play_queue_head(&mut self, head: String) {
     let Some(session) = self.mixed.session.as_mut() else {
       return;
     };
@@ -2928,9 +2928,10 @@ impl App {
     }
     // A step of ours that has not shown yet does not hold the next press back: quick presses add up.
     // In a shown (sorted or filtered) list the press counts from the place that start aimed at.
-    if session.on_queued
-      || (session.expect.is_some() && session.walk.is_none() && session.shown.is_none())
-    {
+    // So does Next while a start by row is on its way, and after a queued song: the player's own
+    // skip knows no song file.
+    let on_the_way = session.expect.is_some() && session.walk.is_none() && session.shown.is_none();
+    if key != Transport::Next && (session.on_queued || on_the_way) {
       return false;
     }
     let shuffle = session.rolls();
@@ -2968,8 +2969,9 @@ impl App {
             self.mixed_start_local(Some(next), None, "next pressed");
             true
           }
-          // A sorted or filtered list: the shown list's next, never the player's own.
-          Step::To(next) if session.shown.is_some() => {
+          // A sorted or filtered list: the shown list's next, never the player's own. And with a
+          // start on its way, the song after the one it aims at, by name, so presses add up.
+          Step::To(next) if session.shown.is_some() || on_the_way => {
             log::info!("[mixed] next pressed: entry {next} of the shown list");
             self.mixed_resume_context(next);
             true
@@ -3647,6 +3649,19 @@ mod tests {
     app.mixed_note_queued_start(&track("q"));
     at(&mut app, spotify_obs("q", 100_000));
     at(&mut app, spotify_obs("q", 300));
+    assert!(is_file_start(&drain(&rx)[0], "r3"));
+  }
+
+  #[test]
+  fn next_from_a_queued_song_plays_the_local_row_the_players_own_skip_would_pass() {
+    let (mut app, rx) = adopted(two_in_a_row(), "r2");
+    app.native_queue.push(queued_track(&track("q"), "q"));
+    at(&mut app, spotify_obs("r2", 300));
+    app.native_queue.clear();
+    app.mixed_note_queued_start(&track("q"));
+    at(&mut app, spotify_obs("q", 100_000));
+    drain(&rx);
+    assert!(app.mixed_transport(Transport::Next));
     assert!(is_file_start(&drain(&rx)[0], "r3"));
   }
 

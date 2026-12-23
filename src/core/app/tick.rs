@@ -59,6 +59,18 @@ impl App {
     self.command_poll_at = Some(Instant::now() + REMOTE_SETTLE);
   }
 
+  /// [`App::poll_playback_soon`] for news that names no command of ours: a poll already asked
+  /// for keeps its time.
+  ///
+  /// Why: Soloist's context report follows its track report, and pushed the poll that brings the
+  /// new song's title from 250 ms back to 1.5 s.
+  #[cfg_attr(not(feature = "soloist"), allow(dead_code))]
+  pub(crate) fn poll_playback_soon_unless_due(&mut self) {
+    if self.command_poll_at.is_none() {
+      self.poll_playback_soon();
+    }
+  }
+
   /// Soloist reported another track: poll [`SOLOIST_TRACK_POLL`] from now (its push already told
   /// the uri, so the cluster is only moments behind), and again up to [`SOLOIST_REPOLLS`] times
   /// while the polled item still is not the reported one.

@@ -32,6 +32,19 @@ worth knowing before adding an event:
   reads (the login, the search limits). A detached task (the playlist sort and
   search walks) is the other way off the pump; it needs a staleness check of its
   own before it writes `App`.
+- **Read lanes** (window only, `App::reads_beside_pump`): `Network::is_player_read` (the playback
+  poll, the queue read) and `is_page_read` (lists and lookups) leave the pump for three workers: the
+  poll, the queue read, the lists. They keep their order behind the actions dispatched before them.
+  *Why:* "queue management has to work flawlessly with no delays": a Pause, a file start or a push
+  waited for whatever read was in flight, and the next Spotify song was audible before a local row.
+  A read an action crossed is not written (`core/app/reads.rs`: a guard, not an order, because a
+  lane has none against the pump); a poll still counts when it names the song Soloist reports.
+  The librespot poll stays on the pump (it shares `native_idle_recovery` with the starts). A new
+  event that only reads belongs in one of the two lists, and if it writes what an action also
+  writes, it needs the same guard.
+- **Superseded starts** (window only): a `StartPlayback` with a context or uris is not sent when a
+  newer one already waits behind it (`App::start_is_superseded`). The shuffle request after a start
+  runs beside the pump and is taken as applied.
 - **Auth gate**: `Network::event_bypasses_spotify_auth` lists events whose handlers
   never need a Spotify session.
 - **Replay**: `Network::event_is_transport` lists events that drive whoever owns

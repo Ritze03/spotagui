@@ -441,6 +441,11 @@ impl App {
       }
       return;
     }
+    // A queued head that is already on its way counts as passed first: quick presses add up.
+    if self.queue_next_passes_head() {
+      self.song_progress_ms = 0;
+      return;
+    }
     // The list the user asked for next starts at once when nothing is queued before it,
     // whatever plays: the old list's next song would be heard first.
     if self.switch_on_next() {

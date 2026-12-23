@@ -158,7 +158,7 @@ impl App {
         if matches!(event, Event::Track { .. }) {
           self.poll_playback_after_soloist_track();
         } else {
-          self.poll_playback_soon();
+          self.poll_playback_soon_unless_due();
         }
         // The new item's uri is known now: a frontend reads it at once (`soloist_reported_uri`).
         self.display_revisions.bump(DisplayDomain::Playback);

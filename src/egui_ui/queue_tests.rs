@@ -1262,3 +1262,49 @@ fn a_switch_during_a_spotify_song_of_a_mixed_playlist_starts_before_its_local_ne
   );
   assert!(b.app.pending_context_switch().is_none());
 }
+
+// ---- presses that do not wait ----
+
+#[test]
+fn next_three_times_without_waiting_takes_two_queued_songs_and_then_the_playlist() {
+  let mut b = x_handed();
+  b.queue("y");
+  b.settle();
+  // Nothing comes back between the presses.
+  b.app.next_track();
+  b.app.next_track();
+  b.app.next_track();
+  b.pump();
+  b.settle();
+  assert_eq!((b.now(), b.own()), ("c1".into(), vec![]));
+}
+
+#[test]
+fn a_hand_over_goes_out_with_play_now_and_not_at_the_next_tick() {
+  let mut b = Bench::new();
+  b.queue("x");
+  b.queue("y");
+  b.settle();
+  b.later();
+  b.settle();
+  b.play_row("y", 1);
+  // No tick in between.
+  assert!(std::iter::from_fn(|| b.rx.try_recv().ok())
+    .any(|event| matches!(event, IoEvent::SetUserQueue(uris) if uris == [uri("y")])));
+}
+
+#[test]
+fn a_queued_song_that_is_started_by_name_is_not_handed_over_too() {
+  let mut b = x_handed();
+  b.app
+    .dispatch(IoEvent::StartPlayback(None, Some(vec![uri("x")]), Some(0)));
+  b.rx.try_iter().count();
+  // The player still names the song before the start, as after a song file.
+  b.event(Event::Playback(Status::Paused));
+  b.app.queue_track_started(&uri("c0"), true);
+  b.app.flush_user_queue();
+  assert!(!b
+    .rx
+    .try_iter()
+    .any(|event| matches!(event, IoEvent::SetUserQueue(uris) if !uris.is_empty())));
+}

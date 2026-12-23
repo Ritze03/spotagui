@@ -72,6 +72,13 @@ pub(crate) struct SoloistPress {
   clock: Option<(Instant, i64)>,
 }
 
+impl SoloistPress {
+  /// A transport or queue edit was dispatched and the pump is not done with it.
+  pub(super) fn waits_in_pump(&self) -> bool {
+    self.transports > 0 || self.queue_edits > 0
+  }
+}
+
 impl App {
   /// The pump got `event`: presses that must not overtake it go behind it.
   pub(crate) fn pump_took(&mut self, event: &IoEvent) {

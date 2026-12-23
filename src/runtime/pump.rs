@@ -105,6 +105,41 @@ async fn run_spotify_lane(mut lane_rx: tokio::sync::mpsc::UnboundedReceiver<(IoE
   }
 }
 
+/// A lane of the window's reads: one ordered worker beside the pump, with a `Network` of its own
+/// that lives on (the poll counts its own failed logins).
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+async fn run_read_lane(mut lane_rx: tokio::sync::mpsc::UnboundedReceiver<(IoEvent, Network)>) {
+  let _watch = DeathWatch(died());
+  let mut own: Option<Network> = None;
+  while let Some((io_event, pumps)) = lane_rx.recv().await {
+    let lane = match own.as_mut() {
+      Some(lane) => {
+        lane.follow(pumps);
+        lane
+      }
+      None => own.insert(pumps),
+    };
+    lane.handle_network_event(io_event).await;
+    events_handled().notify_one();
+    lane.flush_deferred().await;
+  }
+}
+
+/// Whether the librespot player is absent. Its poll shares the pump's idle-device bookkeeping with
+/// the starts, so it stays in order with them.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+fn no_native_player(app: &crate::core::app::App) -> bool {
+  #[cfg(feature = "streaming")]
+  {
+    app.streaming_player.is_none()
+  }
+  #[cfg(not(feature = "streaming"))]
+  {
+    let _ = app;
+    true
+  }
+}
+
 // CLI mode never starts the pump; only a frontend launch does.
 #[cfg_attr(not(feature = "tui"), allow(dead_code))]
 pub(super) async fn start_tokio(
@@ -138,6 +173,14 @@ pub(super) async fn start_tokio(
   let apple_music = crate::infra::apple_music::dispatch::Router::new(&network.app);
   let (lane_tx, lane_rx) = tokio::sync::mpsc::unbounded_channel();
   tokio::spawn(run_spotify_lane(lane_rx));
+  // The window's reads (`App::reads_beside_pump`): what plays, the queue, and lists. A lane each,
+  // so the poll that shows a started song does not wait for a queue read.
+  let (player_reads, player_rx) = tokio::sync::mpsc::unbounded_channel();
+  let (queue_reads, queue_rx) = tokio::sync::mpsc::unbounded_channel();
+  let (page_reads, page_rx) = tokio::sync::mpsc::unbounded_channel();
+  tokio::spawn(run_read_lane(player_rx));
+  tokio::spawn(run_read_lane(queue_rx));
+  tokio::spawn(run_read_lane(page_rx));
 
   // What the event of the last round made later Soloist presses wait for; it ends with the round,
   // whichever way the round ended.
@@ -205,6 +248,35 @@ pub(super) async fn start_tokio(
       if let Some(io_event) = network.hold_back_if_rate_limited(io_event).await {
         let _ = lane_tx.send((io_event, network.spotify_lane_network()));
       }
+      continue;
+    }
+
+    // Handed over here, after every write dispatched before it has run: an action of the user's
+    // then never waits behind it.
+    let player_read = Network::is_player_read(&io_event);
+    if player_read || Network::is_page_read(&io_event) {
+      let beside = {
+        let app = network.app.lock().await;
+        app.reads_beside_pump()
+          && (!matches!(io_event, IoEvent::GetCurrentPlayback) || no_native_player(&app))
+      };
+      if beside {
+        if let Some(io_event) = network.hold_back_if_rate_limited(io_event).await {
+          let lane = match io_event {
+            IoEvent::GetQueue => &queue_reads,
+            _ if player_read => &player_reads,
+            _ => &page_reads,
+          };
+          let _ = lane.send((io_event, network.spotify_lane_network()));
+        }
+        continue;
+      }
+    }
+
+    if matches!(io_event, IoEvent::StartPlayback(..))
+      && network.app.lock().await.start_is_superseded(&io_event)
+    {
+      events_handled().notify_one();
       continue;
     }
 
