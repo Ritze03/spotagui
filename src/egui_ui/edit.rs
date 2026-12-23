@@ -346,6 +346,7 @@ pub fn optimistic(
     Call::DeletePlaylist { .. }
     | Call::ReadDescription { .. }
     | Call::TrackDetails { .. }
+    | Call::RetryLyrics
     | Call::SmartDj(_)
     | Call::QueueNext(_)
     | Call::SwitchContext { .. }

@@ -16,7 +16,7 @@ pub mod timing;
 use crate::core::action::Action;
 use crate::egui_ui::bar::logic::{Head, Seek};
 use crate::egui_ui::cache::Covers;
-use crate::egui_ui::link::Command;
+use crate::egui_ui::link::{Call, Command};
 use crate::egui_ui::model::{LyricsState, LyricsView, Snapshot};
 use crate::egui_ui::style::{self, Palette};
 use backdrop::Backdrop;
@@ -59,6 +59,10 @@ pub enum Situation {
   Episode,
   Loading,
   NoLyrics,
+  /// The lookup failed: there may be some.
+  Failed,
+  /// The lyrics are switched off.
+  Off,
   /// Lyrics without timing: shown as text to read.
   Plain,
   Synced,
@@ -85,6 +89,8 @@ pub fn situation(view: &Snapshot) -> Situation {
   match lyrics.state {
     LyricsState::NotStarted | LyricsState::Loading => Situation::Loading,
     LyricsState::NotFound => Situation::NoLyrics,
+    LyricsState::Failed => Situation::Failed,
+    LyricsState::Off => Situation::Off,
     LyricsState::Found if lyrics.lines.is_empty() => Situation::NoLyrics,
     LyricsState::Found if lyrics.synced => Situation::Synced,
     LyricsState::Found => Situation::Plain,
@@ -168,6 +174,10 @@ struct Built {
 pub struct State {
   /// The view follows the playing line.
   follow: bool,
+  /// The song the page last showed: another one is followed again, from its start.
+  song: Option<String>,
+  /// The page shows timed lyrics: only those are followed.
+  synced: bool,
   scroll: f32,
   glide: Option<Glide>,
   /// The line that was current last frame (outer `None`: not seen yet).
@@ -187,6 +197,8 @@ impl Default for State {
   fn default() -> Self {
     State {
       follow: true,
+      song: None,
+      synced: false,
       scroll: 0.0,
       glide: None,
       last_active: None,
@@ -212,9 +224,21 @@ impl State {
     self.backdrop.enter();
   }
 
-  /// Whether following is paused by the user's scrolling.
+  /// Whether following is paused by the user's scrolling. Never on a page that follows nothing.
   pub fn is_paused(&self) -> bool {
-    !self.follow
+    self.synced && !self.follow
+  }
+
+  /// The song that plays, each frame. A new one starts at its top and is followed, whatever the
+  /// user did to the one before.
+  fn song_plays(&mut self, song: Option<&str>) {
+    if self.song.as_deref() != song {
+      self.song = song.map(str::to_owned);
+      self.follow = true;
+      self.snap = true;
+      self.glide = None;
+      self.scroll = 0.0;
+    }
   }
 
   /// Resume following: the view glides back to the current line.
@@ -343,6 +367,9 @@ pub fn show(
     None => state.backdrop.clear(),
   }
   let situation = situation(view);
+  let item = view.playback.item.as_ref();
+  state.song_plays(item.map(|item| item.uri.as_deref().unwrap_or(&item.title)));
+  state.synced = situation == Situation::Synced;
   match situation {
     Situation::Synced | Situation::Plain => lines(
       ui,
@@ -356,7 +383,7 @@ pub fn show(
       situation == Situation::Synced,
       commands,
     ),
-    other => message(ui, area, palette, other),
+    other => message(ui, area, palette, other, commands),
   }
   if state.animating(time) {
     ui.ctx().request_repaint();
@@ -366,7 +393,13 @@ pub fn show(
 }
 
 /// The title and the line under it, in the middle of the page.
-fn message(ui: &mut Ui, area: Rect, palette: &Palette, situation: Situation) {
+fn message(
+  ui: &mut Ui,
+  area: Rect,
+  palette: &Palette,
+  situation: Situation,
+  commands: &mut Vec<Command>,
+) {
   let (title, sub) = match situation {
     Situation::Nothing => (
       "Nothing is playing",
@@ -377,6 +410,14 @@ fn message(ui: &mut Ui, area: Rect, palette: &Palette, situation: Situation) {
       "Lyrics are for songs; this is an episode.",
     ),
     Situation::Loading => ("Loading lyrics…", "Asking Spotify, then LRCLIB."),
+    Situation::Failed => (
+      "The lyrics could not be loaded",
+      "Spotify or LRCLIB did not answer.",
+    ),
+    Situation::Off => (
+      "Lyrics are switched off",
+      "The setting behavior.enable_lyrics in config.yml turns them on.",
+    ),
     _ => (
       "No lyrics for this track",
       "Spotify has none yet, and LRCLIB has no match.",
@@ -398,6 +439,12 @@ fn message(ui: &mut Ui, area: Rect, palette: &Palette, situation: Situation) {
         .font(style::regular(14.0))
         .color(palette.text_2),
     );
+    if situation == Situation::Failed {
+      ui.add_space(12.0);
+      if super::artist::link(ui, palette, "Try again") {
+        commands.push(Command::Call(Call::RetryLyrics));
+      }
+    }
   });
 }
 
@@ -696,6 +743,14 @@ mod tests {
     view
   }
 
+  /// The page's state while it shows timed lyrics.
+  fn timed() -> State {
+    State {
+      synced: true,
+      ..State::default()
+    }
+  }
+
   fn lyrics_for(title: &str, artist: &str, synced: bool) -> Arc<LyricsView> {
     Arc::new(LyricsView {
       track: Some((title.into(), artist.into())),
@@ -776,6 +831,43 @@ mod tests {
   }
 
   #[test]
+  fn a_failed_lookup_and_switched_off_lyrics_are_not_called_none() {
+    let mut view = playing("Song", "Band");
+    for (state, screen) in [
+      (LyricsState::Failed, Situation::Failed),
+      (LyricsState::Off, Situation::Off),
+    ] {
+      view.lyrics = Arc::new(LyricsView {
+        track: Some(("Song".into(), "Band".into())),
+        state,
+        ..LyricsView::default()
+      });
+      assert_eq!(situation(&view), screen);
+    }
+  }
+
+  #[test]
+  fn the_next_song_is_followed_again_after_a_scroll_by_hand() {
+    let mut state = timed();
+    state.song_plays(Some("a"));
+    state.follow_step(Some(3), 300.0, 900.0, 1.0);
+    state.scrolled(40.0, 900.0);
+    state.song_plays(Some("a"));
+    assert!(
+      state.is_paused(),
+      "the same song stays where the hand left it"
+    );
+    state.song_plays(Some("b"));
+    assert!(!state.is_paused());
+    state.follow_step(Some(0), 80.0, 900.0, 2.0);
+    assert_eq!(state.scroll, 80.0);
+    // Plain lyrics follow nothing, so Escape has nothing to resume there.
+    state.scrolled(40.0, 900.0);
+    state.synced = false;
+    assert!(!state.is_paused());
+  }
+
+  #[test]
   fn lines_fade_and_shrink_with_their_distance_from_the_current_one() {
     assert_eq!(level_style(3.0), (1.0, 1.0));
     // The neighbours are the visualizer stack's: 0.72 at half brightness.
@@ -815,7 +907,7 @@ mod tests {
   #[test]
   fn a_page_key_moves_the_view_nine_tenths_of_a_page_and_pauses_following_like_the_wheel() {
     use crate::egui_ui::pagescroll::{key_target, Move};
-    let mut state = State::default();
+    let mut state = timed();
     state.follow_step(Some(3), 300.0, 2000.0, 1.0);
     assert_eq!(state.scroll, 300.0);
     let target = key_target(Move::PageDown, state.scroll, 2000.0, 500.0, None);
@@ -853,7 +945,7 @@ mod tests {
 
   #[test]
   fn scrolling_by_hand_pauses_following_and_resuming_brings_it_back_to_the_line() {
-    let mut state = State::default();
+    let mut state = timed();
     assert!(!state.is_paused());
     // The view follows line 3, centred at 300.
     state.follow_step(Some(3), 300.0, 900.0, 1.0);
@@ -910,7 +1002,7 @@ mod tests {
 
   #[test]
   fn a_click_on_a_line_seeks_to_its_time_under_the_offset_and_resumes_following() {
-    let mut state = State::default();
+    let mut state = timed();
     state.scrolled(10.0, 100.0);
     assert!(state.is_paused());
     let line = LyricLine {

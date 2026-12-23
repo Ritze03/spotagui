@@ -9,6 +9,15 @@ pub enum LyricsStatus {
   NotFound,
 }
 
+/// Why [`LyricsStatus::NotFound`] is not "there are none".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LyricsGap {
+  /// Nobody could be asked, or not everybody answered: asking again may find some.
+  Failed,
+  /// The user switched the lyrics off.
+  Off,
+}
+
 /// One word (or syllable) of a lyric line with its timing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LyricWord {
@@ -167,6 +176,18 @@ impl App {
     self.lyrics_extra.sync_type.as_deref()
   }
 
+  /// Why there are no lyrics, when it is not that the track has none.
+  pub fn lyrics_gap(&self) -> Option<LyricsGap> {
+    self.lyrics_gap
+  }
+
+  /// No lyrics for the current track, and why: "not found" for every reader that does not ask
+  /// for the reason.
+  pub(crate) fn set_lyrics_gap(&mut self, gap: LyricsGap) {
+    self.set_lyrics(LyricsStatus::NotFound, None, false);
+    self.lyrics_gap = Some(gap);
+  }
+
   /// Attach word timing and colours to the lyrics `set_lyrics` just stored.
   pub(crate) fn set_lyrics_extra(&mut self, extra: LyricsExtra) {
     self.lyrics_extra = extra;
@@ -183,6 +204,7 @@ impl App {
     self.lyrics = lyrics;
     self.lyrics_synced = synced;
     self.lyrics_extra = LyricsExtra::default();
+    self.lyrics_gap = None;
     self.display_revisions.bump(DisplayDomain::Lyrics);
   }
 

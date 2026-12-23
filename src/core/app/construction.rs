@@ -153,6 +153,7 @@ impl Default for App {
       desired_lyrics_identity: None,
       lyrics_synced: false,
       lyrics_extra: LyricsExtra::default(),
+      lyrics_gap: None,
       track_info: TrackInfoState::default(),
       search_page: SearchPageState::default(),
       global_song_count: None,

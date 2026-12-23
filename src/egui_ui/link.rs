@@ -140,6 +140,8 @@ pub enum Call {
   /// `App::request_track_details`: everything Spotify says about the track, for the Info dialog;
   /// the runtime also starts publishing it.
   TrackDetails { uri: String },
+  /// `core::driver::retry_lyrics`: the lyrics lookup of the playing track failed, ask again.
+  RetryLyrics,
   /// A Smart DJ click (start or stop, a new order, continue the stored one) for the playing
   /// playlist or album. Run by the runtime, which owns the session.
   SmartDj(super::smartdj::DjCmd),
@@ -279,6 +281,10 @@ pub fn run_call(app: &mut crate::core::app::App, call: Call) {
       app.note_display_changes();
     }
     Call::TrackDetails { uri } => app.request_track_details(&uri),
+    Call::RetryLyrics => {
+      crate::core::driver::retry_lyrics(app);
+      app.note_display_changes();
+    }
     Call::MoveLibraryItem { item, before, into } => app.move_library_item(item, before, into),
     Call::PlayMixed(play) => app.mixed_play(play),
     Call::PlaySorted(start) => {

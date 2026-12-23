@@ -109,6 +109,24 @@ fn apply_lyrics_response(app: &mut App, lrc_resp: Option<LrcResponse>, duration:
   publish_lyrics(app, found);
 }
 
+/// Publish what LRCLIB came to. Nothing found counts as "none" only when Spotify and LRCLIB both
+/// answered.
+fn settle_lyrics(
+  app: &mut App,
+  answer: anyhow::Result<Option<LrcResponse>>,
+  spotify_failed: bool,
+  duration: f64,
+) {
+  match answer {
+    Ok(None) if spotify_failed => publish_lyrics_failure(app),
+    Ok(found) => apply_lyrics_response(app, found, duration),
+    Err(e) => {
+      log::debug!("LRCLIB lookup failed: {e:#}");
+      publish_lyrics_failure(app);
+    }
+  }
+}
+
 /// Publish lyrics lines for the current track, or not found.
 fn publish_lyrics(app: &mut App, found: Option<(Vec<(u128, String)>, bool)>) {
   match found {
@@ -120,27 +138,33 @@ fn publish_lyrics(app: &mut App, found: Option<(Vec<(u128, String)>, bool)>) {
     .bump(crate::core::app::PluginDataKind::Lyrics);
 }
 
-/// Spotify's lyrics for a Spotify track; `None` sends the lookup to LRCLIB.
+/// Publish a lookup that found nothing because not everybody answered.
+fn publish_lyrics_failure(app: &mut App) {
+  app.set_lyrics_gap(crate::core::app::LyricsGap::Failed);
+  app
+    .plugin_data_generations
+    .bump(crate::core::app::PluginDataKind::Lyrics);
+}
+
+/// Spotify's lyrics for a Spotify track; `None` and an error send the lookup to LRCLIB.
 async fn spotify_lyrics(
   spotify_id: Option<&str>,
   duration: f64,
-) -> Option<((Vec<(u128, String)>, bool), crate::core::app::LyricsExtra)> {
+) -> anyhow::Result<Option<((Vec<(u128, String)>, bool), crate::core::app::LyricsExtra)>> {
   #[cfg(feature = "spotify-session")]
   if let Some(id) = spotify_id {
     let path = format!("tracks/{id}/lyrics");
     // The funnel already logs a failed request.
-    let value = super::requests::spotify_api_request_json_for(Method::GET, &path, &[], None).await;
-    match value
-      .ok()
-      .and_then(crate::infra::spotify::lyrics::parse_lyrics)
-    {
+    let value =
+      super::requests::spotify_api_request_json_for(Method::GET, &path, &[], None).await?;
+    match crate::infra::spotify::lyrics::parse_lyrics(value) {
       Some(lyrics) if lyrics.synced => {
         let extra = crate::core::app::LyricsExtra {
           sync_type: Some(lyrics.sync_type),
           words: lyrics.words,
           colors: lyrics.colors,
         };
-        return Some(((lyrics.lines, true), extra));
+        return Ok(Some(((lyrics.lines, true), extra)));
       }
       Some(lyrics) => {
         let extra = crate::core::app::LyricsExtra {
@@ -149,17 +173,17 @@ async fn spotify_lyrics(
           colors: lyrics.colors,
         };
         let text: Vec<String> = lyrics.lines.into_iter().map(|(_, line)| line).collect();
-        return Some((
+        return Ok(Some((
           (synthesize_plain_lyrics(&text.join("\n"), duration), false),
           extra,
-        ));
+        )));
       }
       None => log::debug!("No Spotify lyrics for {id}; trying LRCLIB"),
     }
   }
   #[cfg(not(feature = "spotify-session"))]
   let _ = (spotify_id, duration);
-  None
+  Ok(None)
 }
 
 impl UtilsNetwork for Network {
@@ -185,7 +209,9 @@ impl UtilsNetwork for Network {
       app.set_lyrics(LyricsStatus::Loading, None, false);
     }
 
-    if let Some((found, extra)) = spotify_lyrics(spotify_id.as_deref(), duration).await {
+    let from_spotify = spotify_lyrics(spotify_id.as_deref(), duration).await;
+    let spotify_failed = from_spotify.is_err();
+    if let Ok(Some((found, extra))) = from_spotify {
       let mut app = self.app.lock().await;
       if app.desired_lyrics_identity.as_ref() == Some(&request_identity) {
         publish_lyrics(&mut app, Some(found));
@@ -194,13 +220,13 @@ impl UtilsNetwork for Network {
       return;
     }
 
-    let lrc_resp = fetch_lrclib_lyrics(client, &track, &artists, duration).await;
+    let lrc_resp = fetch_lrclib_lyrics(client, LRCLIB, &track, &artists, duration).await;
 
     let mut app = self.app.lock().await;
     if app.desired_lyrics_identity.as_ref() != Some(&request_identity) {
       return;
     }
-    apply_lyrics_response(&mut app, lrc_resp, duration);
+    settle_lyrics(&mut app, lrc_resp, spotify_failed, duration);
   }
 
   async fn increment_global_song_count(&mut self) {
@@ -382,27 +408,49 @@ impl UtilsNetwork for Network {
 /// [`artist_query_candidates`]): all `/api/get` candidates first, then all
 /// `/api/search` candidates, so an exact hit on the primary artist always beats
 /// a fuzzy hit on the full multi-artist credit.
+///
+/// An error only when nothing was found and at least one request went unanswered: then the track
+/// may have lyrics after all.
 async fn fetch_lrclib_lyrics(
   client: &reqwest::Client,
+  base: &str,
   track: &str,
   artists: &[String],
   duration: f64,
-) -> Option<LrcResponse> {
+) -> anyhow::Result<Option<LrcResponse>> {
   let candidates = artist_query_candidates(artists);
+  let mut failed = None;
 
   for artist in &candidates {
-    if let Some(lrc_resp) = lrclib_get(client, track, artist, duration).await {
-      return Some(lrc_resp);
+    match lrclib_get(client, base, track, artist, duration).await {
+      Ok(Some(lrc_resp)) => return Ok(Some(lrc_resp)),
+      Ok(None) => {}
+      Err(e) => failed = Some(e),
     }
   }
 
   for artist in &candidates {
-    if let Some(lrc_resp) = lrclib_search(client, track, artist, duration).await {
-      return Some(lrc_resp);
+    match lrclib_search(client, base, track, artist, duration).await {
+      Ok(Some(lrc_resp)) => return Ok(Some(lrc_resp)),
+      Ok(None) => {}
+      Err(e) => failed = Some(e),
     }
   }
 
-  None
+  failed.map_or(Ok(None), Err)
+}
+
+const LRCLIB: &str = "https://lrclib.net";
+
+/// One LRCLIB answer; `None` for its 404, which is how it says it has no such track.
+async fn lrclib_answer<T: serde::de::DeserializeOwned>(
+  request: reqwest::RequestBuilder,
+) -> anyhow::Result<Option<T>> {
+  let resp = request.send().await?;
+  if resp.status() == reqwest::StatusCode::NOT_FOUND {
+    return Ok(None);
+  }
+  Ok(Some(resp.error_for_status()?.json().await?))
 }
 
 /// The LRCLIB artist strings to try, in order. LRCLIB indexes each track under a
@@ -431,51 +479,37 @@ fn artist_query_candidates(artists: &[String]) -> Vec<String> {
 /// the request succeeds and it actually carries lyrics.
 async fn lrclib_get(
   client: &reqwest::Client,
+  base: &str,
   track: &str,
   artist: &str,
   duration: f64,
-) -> Option<LrcResponse> {
+) -> anyhow::Result<Option<LrcResponse>> {
   let query = [
     ("track_name", track.to_string()),
     ("artist_name", artist.to_string()),
     ("duration", (duration.round() as u64).to_string()),
   ];
-  let resp = client
-    .get("https://lrclib.net/api/get")
-    .query(&query)
-    .send()
-    .await
-    .ok()?;
-  if !resp.status().is_success() {
-    return None;
-  }
-  let lrc_resp = resp.json::<LrcResponse>().await.ok()?;
-  lrc_resp.has_lyrics().then_some(lrc_resp)
+  let request = client.get(format!("{base}/api/get")).query(&query);
+  let found = lrclib_answer::<LrcResponse>(request).await?;
+  Ok(found.filter(LrcResponse::has_lyrics))
 }
 
 /// Fuzzy `/api/search` lookup for one artist string, reduced to the best hit via
 /// [`pick_search_result`].
 async fn lrclib_search(
   client: &reqwest::Client,
+  base: &str,
   track: &str,
   artist: &str,
   duration: f64,
-) -> Option<LrcResponse> {
+) -> anyhow::Result<Option<LrcResponse>> {
   let query = [
     ("track_name", track.to_string()),
     ("artist_name", artist.to_string()),
   ];
-  let resp = client
-    .get("https://lrclib.net/api/search")
-    .query(&query)
-    .send()
-    .await
-    .ok()?;
-  if !resp.status().is_success() {
-    return None;
-  }
-  let results = resp.json::<Vec<LrcResponse>>().await.ok()?;
-  pick_search_result(results, duration)
+  let request = client.get(format!("{base}/api/search")).query(&query);
+  let results = lrclib_answer::<Vec<LrcResponse>>(request).await?;
+  Ok(results.and_then(|results| pick_search_result(results, duration)))
 }
 
 /// Pick the best `/api/search` hit: prefer synced lyrics over plain-only, then
@@ -611,8 +645,8 @@ fn parse_announcement_level(level: Option<&str>) -> AnnouncementLevel {
 #[cfg(test)]
 mod tests {
   use super::{
-    apply_lyrics_response, artist_query_candidates, parse_synced_lyrics, pick_search_result,
-    synthesize_plain_lyrics, LrcResponse,
+    apply_lyrics_response, artist_query_candidates, fetch_lrclib_lyrics, parse_synced_lyrics,
+    pick_search_result, settle_lyrics, synthesize_plain_lyrics, LrcResponse,
   };
   use crate::core::app::{App, DisplayDomain, LyricsStatus};
 
@@ -749,6 +783,54 @@ mod tests {
     assert_eq!(app.lyrics_status(), LyricsStatus::Found);
     assert_eq!(app.lyrics(), Some(&[(1_000u128, "hi".to_string())][..]));
     assert!(app.lyrics_synced());
+  }
+
+  /// An LRCLIB that gives every request `reply` (a whole HTTP answer), and its address.
+  async fn lrclib_that_says(reply: &'static str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+      while let Ok((mut socket, _)) = listener.accept().await {
+        let mut request = [0; 4096];
+        let _ = socket.read(&mut request).await;
+        let _ = socket.write_all(reply.as_bytes()).await;
+      }
+    });
+    base
+  }
+
+  #[tokio::test]
+  async fn a_failed_lookup_is_told_from_a_track_without_lyrics() {
+    use crate::core::app::LyricsGap;
+    let gap = |answer: anyhow::Result<Option<LrcResponse>>, spotify_failed| {
+      let mut app = App::default();
+      settle_lyrics(&mut app, answer, spotify_failed, 180.0);
+      assert_eq!(app.lyrics_status(), LyricsStatus::NotFound);
+      app.lyrics_gap()
+    };
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let ask = |base: String| {
+      let client = client.clone();
+      async move { fetch_lrclib_lyrics(&client, &base, "Song", &["X".to_string()], 180.0).await }
+    };
+    let head = "Connection: close\r\nContent-Length:";
+    let none: &str = Box::leak(format!("HTTP/1.1 404 Not Found\r\n{head} 0\r\n\r\n").into());
+    let down: &str = Box::leak(format!("HTTP/1.1 503 Down\r\n{head} 0\r\n\r\n").into());
+    let junk: &str = Box::leak(format!("HTTP/1.1 200 OK\r\n{head} 2\r\n\r\nhm").into());
+
+    assert_eq!(gap(ask(lrclib_that_says(none).await).await, false), None);
+    assert_eq!(
+      gap(ask(lrclib_that_says(none).await).await, true),
+      Some(LyricsGap::Failed),
+      "Spotify was not heard"
+    );
+    for broken in [down, junk] {
+      let answer = ask(lrclib_that_says(broken).await).await;
+      assert_eq!(gap(answer, false), Some(LyricsGap::Failed), "{broken}");
+    }
+    let nobody = ask("http://127.0.0.1:1".to_string()).await;
+    assert_eq!(gap(nobody, false), Some(LyricsGap::Failed));
   }
 
   #[test]

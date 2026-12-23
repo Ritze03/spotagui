@@ -1244,6 +1244,10 @@ pub enum LyricsState {
   Loading,
   Found,
   NotFound,
+  /// Spotify or LRCLIB did not answer: there may be lyrics.
+  Failed,
+  /// The user switched the lyrics off.
+  Off,
 }
 
 /// One line of lyrics and when it starts.

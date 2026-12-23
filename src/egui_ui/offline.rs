@@ -21,7 +21,9 @@ use std::time::Instant;
 /// Marks the restored pages as stale (dimmed) when set, to look at that state.
 pub(super) const STALE_ENV: &str = "SPOTAGUI_OFFLINE_STALE";
 
-/// What the lyrics page shows, a comma separated list: `none` (no lyrics found), `loading`,
+/// What the lyrics page shows, a comma separated list: `none` (no lyrics found), `failed` (the
+/// lookup failed; "Try again" finds them), `off` (switched off), `loading`, `long` (every other
+/// line is long and has no spaces),
 /// `unsynced` (plain text), `episode`, `nothing` (nothing plays), `playing` (the playhead runs),
 /// `at=MS` (the playhead starts there). Without the variable the demo track has synced lyrics.
 const LYRICS_ENV: &str = "SPOTAGUI_OFFLINE_LYRICS";
@@ -127,6 +129,10 @@ fn seed_lyrics(snapshot: &mut Snapshot, flags: &[&str], now: Instant) {
   }
   let state = if has("none") {
     Some(LyricsState::NotFound)
+  } else if has("failed") {
+    Some(LyricsState::Failed)
+  } else if has("off") {
+    Some(LyricsState::Off)
   } else if has("loading") {
     Some(LyricsState::Loading)
   } else {
@@ -657,6 +663,7 @@ pub fn echo_call(snapshot: &mut Snapshot, call: &Call, now: Instant) {
     queue.native.splice(0..0, tracks.iter().cloned());
   }
   match call {
+    Call::RetryLyrics => snapshot.lyrics = Arc::new(demo::lyrics(true)),
     Call::SwitchContext { uri, name } => {
       Arc::make_mut(&mut snapshot.queue).switch = Some((uri.clone(), name.clone()));
     }

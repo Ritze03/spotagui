@@ -85,11 +85,31 @@ fn request_track_lyrics(
       spotify_lyrics_id(item_uri),
     ));
   } else {
-    app.set_lyrics(crate::core::app::LyricsStatus::NotFound, None, false);
+    app.set_lyrics_gap(crate::core::app::LyricsGap::Off);
     app
       .plugin_data_generations
       .bump(crate::core::app::PluginDataKind::Lyrics);
   }
+}
+
+/// Asks again for the playing track's lyrics after a lookup that failed or was switched off;
+/// does nothing in any other state (a lookup under way included).
+pub fn retry_lyrics(app: &mut App) {
+  if app.lyrics_gap().is_none() || !app.user_config.behavior.enable_lyrics {
+    return;
+  }
+  let Some(playing) = crate::infra::media_metadata::tracking_playback_snapshot(app) else {
+    return;
+  };
+  // Loading at once, so a second press asks nothing.
+  app.set_lyrics(crate::core::app::LyricsStatus::Loading, None, false);
+  request_track_lyrics(
+    app,
+    playing.metadata.title,
+    playing.metadata.artists,
+    playing.metadata.duration_ms as f64 / 1000.0,
+    playing.item_uri.as_deref(),
+  );
 }
 
 /// Resolve what cover art to fetch for the track described by `snapshot`.
@@ -1086,6 +1106,38 @@ mod tests {
       app.desired_lyrics_identity,
       Some(("One".to_string(), "Two".to_string()))
     );
+  }
+
+  #[test]
+  fn lyrics_that_failed_or_were_off_are_asked_for_again_and_only_once() {
+    use crate::core::app::LyricsGap;
+    let (mut app, rx) = app_on(RouteId::Home, ActiveBlock::Home, false);
+    app.current_playback_context = Some(crate::core::test_helpers::playing_with_art("a", "u"));
+    let asked = |rx: &Receiver<IoEvent>| {
+      rx.try_iter()
+        .filter(|event| matches!(event, IoEvent::GetLyrics(..)))
+        .count()
+    };
+    asked(&rx);
+    app.set_lyrics(crate::core::app::LyricsStatus::NotFound, None, false);
+    retry_lyrics(&mut app);
+    assert_eq!(asked(&rx), 0, "the track has none");
+
+    app.set_lyrics_gap(LyricsGap::Failed);
+    retry_lyrics(&mut app);
+    retry_lyrics(&mut app);
+    assert_eq!(asked(&rx), 1);
+
+    app.user_config.behavior.enable_lyrics = false;
+    request_track_lyrics(&mut app, "One".into(), vec!["Two".into()], 180.0, None);
+    assert_eq!(app.lyrics_gap(), Some(LyricsGap::Off));
+    retry_lyrics(&mut app);
+    assert_eq!(asked(&rx), 0, "still off");
+    app.apply(crate::core::action::Action::SetSetting {
+      id: "behavior.enable_lyrics".to_owned(),
+      value: crate::core::action::SettingInput::Bool(true),
+    });
+    assert_eq!(asked(&rx), 1, "switched on: the playing song is looked up");
   }
 
   #[test]

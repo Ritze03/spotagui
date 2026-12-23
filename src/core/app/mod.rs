@@ -499,6 +499,7 @@ pub struct App {
   lyrics_synced: bool,
   /// Word timing, sync type and cover colours of the current lyrics (additive).
   lyrics_extra: LyricsExtra,
+  lyrics_gap: Option<LyricsGap>,
   /// On-demand track details, sound features and playlist-row metadata (additive).
   track_info: TrackInfoState,
   search_page: SearchPageState,

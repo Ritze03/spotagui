@@ -1021,6 +1021,10 @@ impl App {
     } else if self.user_config.behavior.normalize_volume != normalize_before {
       self.soloist_normalize_changed();
     }
+    // Switched on again: the playing song's lyrics are looked up now.
+    if self.lyrics_gap() == Some(LyricsGap::Off) {
+      crate::core::driver::retry_lyrics(self);
+    }
     self.refresh_language();
     self.refresh_settings_labels();
     #[cfg(feature = "art-decode")]
