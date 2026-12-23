@@ -202,16 +202,18 @@ impl VolumeEcho {
     }
   }
 
-  /// Once the window has passed: ends the hold and returns the echo kept back (a change made
-  /// elsewhere), if any. `None` while the request is still pending or when nothing was pending.
-  pub fn settle(&mut self, now: Instant) -> Option<Option<u8>> {
-    let (_, at) = self.wanted?;
+  /// Once the window has passed: ends the hold and returns the volume it settled at, the echo
+  /// kept back (a change made elsewhere), else the one asked for. *Why:* a missing answer is no
+  /// answer, so what Soloist said before the request says nothing about now. `None` while the
+  /// request is still pending or when nothing was pending.
+  pub fn settle(&mut self, now: Instant) -> Option<u8> {
+    let (wanted, at) = self.wanted?;
     if now.saturating_duration_since(at) < VOLUME_ECHO {
       return None;
     }
-    let held = self.held.take();
+    let settled = self.held.unwrap_or(wanted);
     self.clear();
-    Some(held)
+    Some(settled)
   }
 
   fn clear(&mut self) {
@@ -467,21 +469,19 @@ impl SoloistLink {
     self.volume_echo.lock().ok()?.hold(Instant::now())
   }
 
-  /// Ends a settled volume request and takes in the change made elsewhere that its window held
-  /// back. True when the hold ended (the shown volume may have changed).
+  /// Ends a settled volume request with the volume it settled at ([`VolumeEcho::settle`]) in the
+  /// snapshot. True when the hold ended (the shown volume may have changed).
   pub fn settle_volume(&self) -> bool {
     let settled = self
       .volume_echo
       .lock()
       .ok()
       .and_then(|mut echo| echo.settle(Instant::now()));
-    let Some(held) = settled else {
+    let Some(volume) = settled else {
       return false;
     };
-    if let Some(volume) = held {
-      if let Ok(mut state) = self.state.lock() {
-        state.snapshot.apply(&Event::Volume(volume));
-      }
+    if let Ok(mut state) = self.state.lock() {
+      state.snapshot.apply(&Event::Volume(volume));
     }
     true
   }
@@ -697,7 +697,7 @@ mod tests {
     echo.request(50, t);
     assert_eq!(echo.echo(65, at(t, 200)), EchoVerdict::Ignore);
     assert_eq!(echo.settle(at(t, 500)), None);
-    assert_eq!(echo.settle(at(t, 1000)), Some(Some(65)));
+    assert_eq!(echo.settle(at(t, 1000)), Some(65));
     assert_eq!(echo.hold(at(t, 1000)), None);
     assert_eq!(echo.settle(at(t, 2000)), None);
   }
@@ -709,7 +709,7 @@ mod tests {
     echo.request(30, t);
     echo.request(50, at(t, 100));
     assert_eq!(echo.echo(30, at(t, 200)), EchoVerdict::Ignore);
-    assert_eq!(echo.settle(at(t, 1100)), Some(None));
+    assert_eq!(echo.settle(at(t, 1100)), Some(50));
   }
 
   #[test]
@@ -719,7 +719,7 @@ mod tests {
     echo.request(50, t);
     echo.echo(65, at(t, 100));
     echo.request(55, at(t, 200));
-    assert_eq!(echo.settle(at(t, 1300)), Some(None));
+    assert_eq!(echo.settle(at(t, 1300)), Some(55));
   }
 
   #[test]
@@ -740,6 +740,16 @@ mod tests {
     link.apply(&Event::Volume(65));
     assert_eq!(link.snapshot().volume, Some(20));
     assert!(!link.settle_volume());
+  }
+
+  #[test]
+  fn a_volume_soloist_never_answered_stays_the_one_asked_for() {
+    let (link, _rx) = SoloistLink::test_pair("dev");
+    link.apply(&Event::Volume(80));
+    let asked = Instant::now() - VOLUME_ECHO;
+    link.volume_echo.lock().unwrap().request(30, asked);
+    assert!(link.settle_volume());
+    assert_eq!(link.snapshot().volume, Some(30));
   }
 
   #[test]

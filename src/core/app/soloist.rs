@@ -64,7 +64,13 @@ impl App {
     if !link.settle_volume() {
       return;
     }
-    if let Some(volume) = link.snapshot().volume {
+    // While a local player has the sound the app's volume is that player's. Nothing is sent here:
+    // a Soloist that rounds what it was told would be told again for ever.
+    if let Some(volume) = link
+      .snapshot()
+      .volume
+      .filter(|_| !self.active_decoded_source())
+    {
       self.runtime_state.volume_percent = volume;
       self.schedule_state_save(PersistedRuntimeState::volume_percent(volume));
     }
@@ -158,8 +164,15 @@ impl App {
         self.display_revisions.bump(DisplayDomain::Playback);
       }
       Event::Volume(volume) if snapshot.volume == Some(*volume) => {
-        self.runtime_state.volume_percent = *volume;
-        self.schedule_state_save(PersistedRuntimeState::volume_percent(*volume));
+        // While a local player has the sound the app's volume is that player's: Soloist is told
+        // it instead, so the next Spotify song of a mixed playlist is as loud as the file.
+        let ours = self.runtime_state.volume_percent;
+        if !self.active_decoded_source() {
+          self.runtime_state.volume_percent = *volume;
+          self.schedule_state_save(PersistedRuntimeState::volume_percent(*volume));
+        } else if *volume != ours {
+          link.set_volume(ours);
+        }
       }
       _ => {}
     }
@@ -513,6 +526,24 @@ mod tests {
     assert_eq!(old.snapshot().volume, None);
     app.uninstall_soloist_link(&old);
     assert!(app.soloist_engine_installed());
+  }
+
+  #[test]
+  fn soloists_volume_is_not_the_apps_while_a_song_file_plays() {
+    let mut app = make_app_simple();
+    let (link, mut rx) = SoloistLink::test_pair("dev");
+    app.install_soloist_link(link.clone());
+    app.apply_soloist_event(&link, &Event::Volume(70));
+    assert_eq!(app.runtime_state.volume_percent, 70);
+
+    app.claim_decoded_sink(crate::core::source::Source::Local);
+    app.runtime_state.volume_percent = 30;
+    while rx.try_recv().is_ok() {}
+    app.apply_soloist_event(&link, &Event::Volume(90));
+    assert_eq!(app.runtime_state.volume_percent, 30);
+    assert!(rx.try_recv().is_ok(), "Soloist is told the file's volume");
+    assert!(rx.try_recv().is_err(), "once");
+    assert_eq!(link.volume_hold(), Some(30));
   }
 
   /// Whether the frontend's wake fired since the last look (consuming it).

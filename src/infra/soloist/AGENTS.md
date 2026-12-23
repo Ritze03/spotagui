@@ -70,7 +70,10 @@ under `streaming_device_name`, and spotatui starts no librespot Spirc device.
   for 1 s (`VOLUME_ECHO`), ahead of Soloist's last report. `VolumeEcho` (`link.rs`) decides echoes:
   the last request's own value settles it; a different value inside the window (an older request
   of ours, or another client) is kept out of the snapshot and, at `settle_volume` (each
-  `flush_pending_volume` tick), taken in only if it is not a value we sent. Why: the volume went
+  `flush_pending_volume` tick), taken in only if it is not a value we sent. With no answer at all
+  the asked value stands (*why:* a missing answer is no answer; the level from before the request
+  came back). While a local player has the sound (`active_decoded_source`) Soloist's reports never
+  write the app's volume; a different one is answered with the app's, once. Why: the volume went
   through the serial IoEvent pump and the tick-driven latch (`flush_pending_volume`), MPRIS was never told, and
   `pending_volume` only cleared on a Web API poll, so every surface lagged behind Soloist.
 - `stream_gain.rs` (switched off, kept compiled) applies the cap to Soloist's own sink-input
