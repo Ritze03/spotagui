@@ -115,15 +115,14 @@ impl State {
 
   /// The window's size moved: the layout follows, with the gap between entering and leaving.
   /// Going small lands on the player and closes what cannot fit there (the sheets, the search
-  /// box's dropdown). A fullscreen window says nothing about the size the layout is for, so it
-  /// keeps the layout, and so does the first frame after the view ends while the window still
-  /// has the fullscreen size.
+  /// box's dropdown). The size the fullscreen view gave the window says nothing about the size the
+  /// layout is for, so the view keeps the layout, and so do the frames after it ends while the
+  /// window still has that size. A window that is fullscreen on its own (the compositor's doing)
+  /// follows its size like any other.
   fn follow_size(&mut self, ctx: &Context) {
     let size = ctx.content_rect().size();
-    let fullscreen =
-      self.fullscreen.is_on() || ctx.input(|input| input.viewport().fullscreen) == Some(true);
-    if fullscreen {
-      self.fullscreen_size = Some(size);
+    if self.fullscreen.is_on() {
+      self.fullscreen_size = self.fullscreen.took_window().then_some(size);
       return;
     }
     if self.fullscreen_size == Some(size) {
@@ -233,19 +232,61 @@ impl State {
       .chain(self.bar.take_opens())
       .collect();
     for card in cards {
-      if let Some(page) = crate::egui_ui::pages::Pick::page(&card) {
-        self.prefs.close(ctx);
-        if self.form.is_small() {
-          self.screen = Screen::Content;
-        }
-        out.extend(self.content.pages.open(page, view, at));
-      }
+      self.open_card(&card, view, at, ctx, out);
     }
   }
 
-  /// The playlist dialogs (rename, description, delete): their commands go out.
-  fn manage_playlists(&mut self, ctx: &Context, palette: &style::Palette, out: &mut Vec<Command>) {
+  /// Opens a card's page from outside the pages and brings it to the front: what lies over the
+  /// content area (the sheet, the fullscreen view, the small layout's player) gives way.
+  fn open_card(
+    &mut self,
+    card: &Card,
+    view: &Snapshot,
+    at: Instant,
+    ctx: &Context,
+    out: &mut Vec<Command>,
+  ) {
+    let Some(page) = crate::egui_ui::pages::Pick::page(card) else {
+      return;
+    };
+    self.prefs.close(ctx);
+    self.fullscreen.leave(ctx);
+    if self.form.is_small() {
+      self.screen = Screen::Content;
+    }
+    out.extend(self.content.pages.open(page, view, at));
+  }
+
+  /// A dialog, a menu or the big image is open over the window: Escape is its own to take.
+  fn escape_held(&self, ctx: &Context) -> bool {
+    Popup::is_any_open(ctx)
+      || self.manage.is_open()
+      || self.info.is_open()
+      || crate::egui_ui::widgets::image_open(ctx)
+  }
+
+  /// What any region may have asked to show over the window: the dialogs, the cheat sheet, the
+  /// ghost of dragged tracks and the big image. Every layout ends its frame with this, so a menu
+  /// line never waits for another layout to show what it opens.
+  fn overlays(
+    &mut self,
+    ctx: &Context,
+    palette: &style::Palette,
+    view: &Snapshot,
+    covers: &Covers,
+    at: Instant,
+    out: &mut Vec<Command>,
+  ) {
     out.extend(self.manage.show(ctx, palette));
+    self.track_info(ctx, palette, view, covers, at, out);
+    if self.cheat && cheat::show(ctx, palette) {
+      self.cheat = false;
+    }
+    // The ghost of dragged tracks follows the pointer over everything but the big image.
+    super::widgets::dnd::ghost(ctx, covers, palette);
+    // The big image view goes over everything else.
+    super::widgets::image_viewer(ctx, palette, covers);
+    self.typing = ctx.text_edit_focused();
   }
 
   /// The description a dialog waits for arrived (or could not be read).
@@ -267,13 +308,7 @@ impl State {
     let done = self.info.show(ctx, palette, view, covers);
     out.extend(done.commands);
     if let Some(card) = done.open {
-      if let Some(page) = crate::egui_ui::pages::Pick::page(&card) {
-        self.prefs.close(ctx);
-        if self.form.is_small() {
-          self.screen = Screen::Content;
-        }
-        out.extend(self.content.pages.open(page, view, at));
-      }
+      self.open_card(&card, view, at, ctx, out);
     }
   }
 
@@ -297,6 +332,8 @@ impl State {
     }
     if self.fullscreen.is_on() {
       match cmd {
+        // It closes what is open over the view first.
+        Cmd::Escape if self.escape_held(ctx) => return,
         // Back from the view only leaves it; there is no page ahead of it.
         Cmd::Fullscreen | Cmd::Escape | Cmd::GoBack => {
           self.fullscreen.leave(ctx);
@@ -333,6 +370,14 @@ impl State {
       return;
     }
     let pages = self.pages_showing(view);
+    if self.form.is_small()
+      && pages
+      && matches!(cmd, Cmd::Devices | Cmd::ShowQueue | Cmd::ShowHistory)
+      && self.screen == Screen::Content
+    {
+      // The device button and the lists are on the player screen.
+      self.go_to_player(ctx);
+    }
     let go = |this: &mut State, page: Page, out: &mut Vec<Command>| {
       // As in the mock, going to a page closes the sheet.
       this.prefs.close(ctx);
@@ -383,9 +428,7 @@ impl State {
       }
       Cmd::Escape => {
         // A selection in a list on screen takes the Escape that clears it.
-        let taken = Popup::is_any_open(ctx)
-          || self.manage.is_open()
-          || self.info.is_open()
+        let taken = self.escape_held(ctx)
           || self.content.pages.escape_taken()
           || crate::egui_ui::widgets::select::clear_for_escape(ctx);
         if pages && !taken {
@@ -512,10 +555,7 @@ pub fn show(
       // Above the progress line, and above the bar while it is shown.
       let lift = 30.0 + (BAR_HEIGHT + toast::BAR_GAP - 30.0) * state.fullscreen.controls_amount();
       state.show_toast(ui.ctx(), palette, view, 0.0, lift, &mut commands);
-      if state.cheat && cheat::show(ui.ctx(), palette) {
-        state.cheat = false;
-      }
-      state.typing = ui.ctx().text_edit_focused();
+      state.overlays(ui.ctx(), palette, view, covers, at, &mut commands);
       return commands;
     }
   }
@@ -549,9 +589,7 @@ pub fn show(
       });
     state.finish_small(view, at, ui.ctx(), &mut commands);
     state.show_toast(ui.ctx(), palette, view, 0.0, toast::BAR_GAP, &mut commands);
-    state.manage_playlists(ui.ctx(), palette, &mut commands);
-    state.track_info(ui.ctx(), palette, view, covers, at, &mut commands);
-    state.typing = ui.ctx().text_edit_focused();
+    state.overlays(ui.ctx(), palette, view, covers, at, &mut commands);
     return commands;
   }
   // Panels take their space from the parent in the order they are shown: the bar first, so it
@@ -680,16 +718,7 @@ pub fn show(
     state.run(cmd, view, at, ui.ctx(), &mut commands);
   }
   state.open_asked(view, at, ui.ctx(), &mut commands);
-  state.manage_playlists(ui.ctx(), palette, &mut commands);
-  state.track_info(ui.ctx(), palette, view, covers, at, &mut commands);
-  if state.cheat && cheat::show(ui.ctx(), palette) {
-    state.cheat = false;
-  }
-  // The ghost of dragged tracks follows the pointer over everything but the big image.
-  super::widgets::dnd::ghost(ui.ctx(), covers, palette);
-  // The big image view goes over everything else.
-  super::widgets::image_viewer(ui.ctx(), palette, covers);
-  state.typing = ui.ctx().text_edit_focused();
+  state.overlays(ui.ctx(), palette, view, covers, at, &mut commands);
   commands
 }
 
@@ -699,7 +728,7 @@ const FULLSCREEN_BAR_REACH: f32 = 140.0;
 /// The normal player bar over the fullscreen scene while the view shows its controls (the same
 /// `bar::show` as the bottom bar, not a copy). It fades and rises in with the pointer and goes
 /// again after the idle time; it stays while the pointer is over it (or the volume card above
-/// it), a slider or the cover is being dragged, or a popup is open. What its buttons asked for
+/// it), a slider or the cover is being dragged, or a popup or dialog is open. What its buttons asked for
 /// (Lyrics, the fullscreen button) runs here, since the fullscreen view skips the normal drain.
 fn fullscreen_bar(
   ui: &mut Ui,
@@ -744,7 +773,7 @@ fn fullscreen_bar(
     let over = ctx
       .input(|input| input.pointer.hover_pos())
       .is_some_and(|p| zone.contains(p));
-    let hold = over || ctx.dragged_id().is_some() || Popup::is_any_open(&ctx);
+    let hold = over || ctx.dragged_id().is_some() || state.escape_held(&ctx) || state.cheat;
     state.fullscreen.hold_controls(hold);
   } else {
     state.fullscreen.hold_controls(false);
@@ -1626,5 +1655,179 @@ mod tests {
     assert!(state.form.is_small());
     frames_at(&mut state, &ctx, (1200.0, 750.0), 2);
     assert!(!state.form.is_small());
+  }
+
+  #[test]
+  fn a_dialog_and_the_big_image_show_over_every_layout() {
+    let picture = id("image-viewing").with("picture");
+    // Fullscreen, the small layout's player, the normal layout.
+    for (size, fullscreen) in [
+      ((1200.0, 750.0), true),
+      (PHONE, false),
+      ((1200.0, 750.0), false),
+    ] {
+      let ctx = fresh_ctx();
+      let mut state = State::default();
+      frames_at(&mut state, &ctx, size, 2);
+      if fullscreen {
+        run(&mut state, &running(), Cmd::Fullscreen);
+      }
+      crate::egui_ui::widgets::open_image(&ctx, "https://i.scdn.co/image/abc", "Night");
+      frames_at(&mut state, &ctx, size, 1);
+      assert!(
+        ctx.read_response(picture).is_some(),
+        "the big image at {size:?}, fullscreen {fullscreen}"
+      );
+      state
+        .manage
+        .open_delete_for_test(crate::egui_ui::pages::playlist_manage::Playlist {
+          uri: "spotify:playlist:x".into(),
+          name: "X".into(),
+          owned: true,
+        });
+      frames_at(&mut state, &ctx, size, 2);
+      assert!(
+        ctx.memory(|memory| memory.top_modal_layer()).is_some(),
+        "the dialog at {size:?}, fullscreen {fullscreen}"
+      );
+    }
+  }
+
+  #[test]
+  fn escape_closes_what_is_open_over_the_fullscreen_view_before_it_leaves_the_view() {
+    let ctx = fresh_ctx();
+    let mut state = State::default();
+    let view = running();
+    let escape = |state: &mut State| {
+      state.run(Cmd::Escape, &view, Instant::now(), &ctx, &mut Vec::new());
+    };
+    state.fullscreen.enter(&ctx);
+    Popup::open_id(&ctx, id("a-list"));
+    escape(&mut state);
+    assert!(state.fullscreen.is_on(), "a popup takes the key");
+    Popup::close_all(&ctx);
+    crate::egui_ui::widgets::open_image(&ctx, "https://i.scdn.co/image/abc", "Night");
+    escape(&mut state);
+    assert!(state.fullscreen.is_on(), "the big image takes the key");
+    let ctx = fresh_ctx();
+    state.run(Cmd::Escape, &view, Instant::now(), &ctx, &mut Vec::new());
+    assert!(!state.fullscreen.is_on());
+  }
+
+  #[test]
+  fn a_page_opened_from_the_fullscreen_bar_or_a_dialog_ends_the_view() {
+    let ctx = fresh_ctx();
+    let mut state = State::default();
+    let view = running();
+    state.fullscreen.enter(&ctx);
+    let card = Card {
+      uri: "spotify:album:a".into(),
+      name: "A".into(),
+      kind: crate::egui_ui::model::CardKind::Album,
+      sub: String::new(),
+      image_url: None,
+      pinned: false,
+    };
+    state.open_card(&card, &view, Instant::now(), &ctx, &mut Vec::new());
+    assert!(!state.fullscreen.is_on());
+    assert!(matches!(state.content.pages.nav.current(), Page::Album(_)));
+  }
+
+  #[test]
+  fn a_window_made_fullscreen_by_the_compositor_takes_the_layout_of_its_size() {
+    use eframe::egui::{pos2, RawInput, ViewportId};
+    let ctx = fresh_ctx();
+    let mut state = State::default();
+    let frame = |state: &mut State, (width, height): (f32, f32), fullscreen: bool| {
+      let mut input = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height))),
+        ..RawInput::default()
+      };
+      input
+        .viewports
+        .entry(ViewportId::ROOT)
+        .or_default()
+        .fullscreen = Some(fullscreen);
+      let mut output = ctx.run_ui(input, |ui| state.follow_size(ui.ctx()));
+      output.textures_delta.clear();
+    };
+    frame(&mut state, (500.0, 600.0), false);
+    assert!(state.form.is_small());
+    frame(&mut state, (1920.0, 1080.0), true);
+    assert!(!state.form.is_small());
+    // The view opened and closed on a window that stays fullscreen holds nothing back after.
+    state.fullscreen.enter(&ctx);
+    frame(&mut state, (1920.0, 1080.0), true);
+    state.fullscreen.leave(&ctx);
+    state.form = Form::Small;
+    frame(&mut state, (1920.0, 1080.0), true);
+    assert!(!state.form.is_small());
+  }
+
+  #[test]
+  fn the_device_and_list_keys_go_to_the_player_from_the_small_content_screen() {
+    let view = running();
+    for (cmd, tab) in [
+      (Cmd::Devices, None),
+      (Cmd::ShowQueue, Some(now::Tab::Queue)),
+      (Cmd::ShowHistory, Some(now::Tab::History)),
+    ] {
+      let ctx = fresh_ctx();
+      let mut state = State::default();
+      frames_at(&mut state, &ctx, PHONE, 2);
+      state.screen = Screen::Content;
+      frames_at(&mut state, &ctx, PHONE, 2);
+      state.run(cmd, &view, Instant::now(), &ctx, &mut Vec::new());
+      assert_eq!(state.screen, Screen::Player, "{cmd:?}");
+      frames_at(&mut state, &ctx, PHONE, 1);
+      match tab {
+        Some(tab) => assert_eq!(state.now.tab, tab),
+        None => assert!(Popup::is_any_open(&ctx), "the device list is open"),
+      }
+    }
+  }
+
+  #[test]
+  fn the_strips_buttons_stay_at_the_right_edge_under_a_short_title() {
+    let ctx = fresh_ctx();
+    let mut state = State::default();
+    frames_at(&mut state, &ctx, PHONE, 2);
+    state.screen = Screen::Content;
+    frames_at(&mut state, &ctx, PHONE, 2);
+    let next = ctx.read_response(id("strip-next")).unwrap().rect;
+    assert!(PHONE.0 - next.right() < 12.0, "{next:?}");
+    let strip = ctx.read_response(id("small-strip")).unwrap().rect;
+    let play = ctx.read_response(id("strip-play")).unwrap().rect;
+    assert!(strip.right() <= play.left() + 0.5, "{strip:?} {play:?}");
+  }
+
+  #[test]
+  fn a_page_key_with_the_sheet_open_leaves_the_page_under_it_alone() {
+    use eframe::egui::{Event, Key, Modifiers};
+    let ctx = fresh_ctx();
+    let mut state = State::default();
+    state.prefs.demo = true;
+    frames_at(&mut state, &ctx, (1200.0, 750.0), 2);
+    state.prefs.open(&ctx);
+    frames_at(&mut state, &ctx, (1200.0, 750.0), 2);
+    let mut left = false;
+    let mut output = ctx.run_ui(
+      eframe::egui::RawInput {
+        events: vec![Event::Key {
+          key: Key::PageDown,
+          physical_key: None,
+          pressed: true,
+          repeat: false,
+          modifiers: Modifiers::NONE,
+        }],
+        ..Default::default()
+      },
+      |ui| {
+        crate::egui_ui::pagescroll::take_keys(ui.ctx());
+        left = ui.input(|input| input.key_pressed(Key::PageDown));
+      },
+    );
+    output.textures_delta.clear();
+    assert!(left, "the key is still there for the sheet");
   }
 }

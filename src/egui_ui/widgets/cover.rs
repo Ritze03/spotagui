@@ -420,8 +420,7 @@ pub fn open_image(ctx: &Context, url: &str, name: &str) {
 }
 
 /// Whether the big view is open.
-#[cfg(test)]
-fn image_open(ctx: &Context) -> bool {
+pub fn image_open(ctx: &Context) -> bool {
   ctx.data(|data| data.get_temp::<Viewing>(viewing_id()).is_some())
 }
 

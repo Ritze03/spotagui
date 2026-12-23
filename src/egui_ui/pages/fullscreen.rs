@@ -84,6 +84,11 @@ impl Fullscreen {
     self.on
   }
 
+  /// The view made the window fullscreen (it was not before).
+  pub fn took_window(&self) -> bool {
+    !self.was_fullscreen
+  }
+
   /// Takes the window fullscreen (unless it already is) and starts the view.
   pub fn enter(&mut self, ctx: &Context) {
     if self.on {

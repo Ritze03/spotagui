@@ -401,6 +401,8 @@ pub fn strip(
   row.add_space(10.0);
   let text_width = (row.available_width() - buttons).max(0.0);
   row.allocate_ui_with_layout(vec2(text_width, 36.0), Layout::top_down(Align::Min), |ui| {
+    // The block keeps its width under a short title, so the buttons stay at the right edge.
+    ui.set_min_width(text_width);
     ui.spacing_mut().item_spacing.y = 0.0;
     let (title, artists) = match item {
       Some(item) => (item.title.clone(), item.artists.join(", ")),
