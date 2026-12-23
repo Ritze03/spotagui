@@ -23,10 +23,11 @@ pub struct Snapshot {
 
 impl Snapshot {
   /// The playing position at wall-clock `now_ms`: moved on by the clock while it plays, frozen
-  /// while it does not (the rule `overlay_soloist` also follows). `None` before any report.
+  /// while it does not. Buffering counts as playing for the buttons, never for the clock: no
+  /// sound comes out, so the song does not move. `None` before any report.
   pub fn position_at(&self, now_ms: i64) -> Option<u64> {
     let anchor = self.position?;
-    Some(if self.status.is_playing() {
+    Some(if self.status == Status::Playing {
       anchor.at(now_ms)
     } else {
       anchor.position_ms
@@ -42,16 +43,7 @@ impl Snapshot {
   /// there: an anchor stamped before a pause must not be run on across it.
   fn apply_at(&mut self, event: &Event, now_ms: i64) {
     if let Event::Playback(status) = event {
-      let was = self.status.is_playing();
-      if let Some(anchor) = self.position.as_mut() {
-        if was && !status.is_playing() {
-          anchor.position_ms = anchor.at(now_ms);
-          anchor.timestamp_ms = now_ms;
-        } else if !was && status.is_playing() {
-          anchor.timestamp_ms = now_ms;
-          anchor.speed = 1.0;
-        }
-      }
+      self.move_clock_to(*status, now_ms);
     }
     match event {
       Event::Auth {
@@ -83,7 +75,7 @@ impl Snapshot {
         self.item_uri = uri.clone();
         self.item_is_episode = *is_episode;
       }
-      Event::Playback(status) => self.status = *status,
+      Event::Playback(_) => {}
       Event::Volume(volume) => self.volume = Some(*volume),
       Event::Device { is_active } => self.is_active = *is_active,
       Event::Context(_) => {}
@@ -93,6 +85,22 @@ impl Snapshot {
       }
       Event::Position(anchor) => self.position = Some(*anchor),
       Event::Error(_) => {}
+    }
+  }
+
+  /// Changes the status, and freezes or restarts the position's clock with it.
+  fn move_clock_to(&mut self, status: Status, now_ms: i64) {
+    let was = self.status == Status::Playing;
+    let plays = status == Status::Playing;
+    self.status = status;
+    if let Some(anchor) = self.position.as_mut() {
+      if was && !plays {
+        anchor.position_ms = anchor.at(now_ms);
+        anchor.timestamp_ms = now_ms;
+      } else if !was && plays {
+        anchor.timestamp_ms = now_ms;
+        anchor.speed = 1.0;
+      }
     }
   }
 }
@@ -258,10 +266,29 @@ pub(crate) struct QueuedCommand {
   pub(super) activity_generation: Option<u64>,
 }
 
+/// How long a pressed pause or play outranks a report that says otherwise.
+const PRESS_ECHO: Duration = Duration::from_secs(2);
+
 #[derive(Default)]
 struct LinkState {
+  /// What the app shows: Soloist's reports, with the pressed play state laid over them.
   snapshot: Snapshot,
+  /// The status Soloist itself last reported.
+  reported: Status,
+  /// The play state the user pressed for, until Soloist reports it.
+  pressed: Option<(bool, Instant)>,
   activity_generation: u64,
+  /// The wall clock jumped (a suspend) and no position was reported since.
+  position_in_doubt: bool,
+}
+
+impl LinkState {
+  fn end_press(&mut self) {
+    if self.pressed.take().is_some() && self.reported != self.snapshot.status {
+      let now_ms = chrono::Utc::now().timestamp_millis();
+      self.snapshot.move_clock_to(self.reported, now_ms);
+    }
+  }
 }
 
 pub struct SoloistLink {
@@ -298,9 +325,9 @@ impl SoloistLink {
         let Ok(state) = self.state.lock() else {
           return;
         };
-        if !state.snapshot.is_active
-          || (command == Command::Pause && !state.snapshot.status.is_playing())
-        {
+        // Playing by its own word, or about to by a play sent before this.
+        let plays = state.reported.is_playing() || state.snapshot.status.is_playing();
+        if !state.snapshot.is_active || (command == Command::Pause && !plays) {
           return;
         }
         Some(state.activity_generation)
@@ -339,6 +366,79 @@ impl SoloistLink {
       timestamp_ms: chrono::Utc::now().timestamp_millis(),
       speed: 1.0,
     }));
+  }
+
+  /// The user pressed play or pause: shown at once, ahead of Soloist's report. A report that
+  /// says otherwise is kept back until [`Self::settle_press`].
+  pub fn press(&self, playing: bool) {
+    if let Ok(mut state) = self.state.lock() {
+      if state.snapshot.status.is_playing() != playing {
+        let status = if playing {
+          Status::Playing
+        } else {
+          Status::Paused
+        };
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        state.snapshot.move_clock_to(status, now_ms);
+      }
+      state.pressed = Some((playing, Instant::now()));
+    }
+  }
+
+  /// The play state the user pressed for and Soloist has not reported yet.
+  pub fn pressed(&self) -> Option<bool> {
+    let state = self.state.lock().ok()?;
+    state.pressed.map(|(playing, _)| playing)
+  }
+
+  /// Another song is asked for: what was pressed before it says nothing about it.
+  pub fn forget_press(&self) {
+    if let Ok(mut state) = self.state.lock() {
+      state.end_press();
+    }
+  }
+
+  /// Gives up on a press Soloist did not follow in time. True when the shown state changed.
+  pub fn settle_press(&self, now: Instant) -> bool {
+    let Ok(mut state) = self.state.lock() else {
+      return false;
+    };
+    if !state
+      .pressed
+      .is_some_and(|(_, at)| now.saturating_duration_since(at) >= PRESS_ECHO)
+    {
+      return false;
+    }
+    let shown = state.snapshot.status;
+    state.end_press();
+    shown != state.snapshot.status
+  }
+
+  /// Soloist itself reports that it plays (or loads to play).
+  pub fn reports_playing(&self) -> bool {
+    self
+      .state
+      .lock()
+      .is_ok_and(|state| state.reported.is_playing())
+  }
+
+  /// The wall clock jumped by `gap_ms` against the running time: the machine slept, and Soloist's
+  /// sound with it. The anchor moves along, and the position stays in doubt until Soloist names
+  /// one.
+  pub fn clock_jumped(&self, gap_ms: i64) {
+    if let Ok(mut state) = self.state.lock() {
+      if let Some(anchor) = state.snapshot.position.as_mut() {
+        anchor.timestamp_ms += gap_ms;
+        state.position_in_doubt = true;
+      }
+    }
+  }
+
+  pub fn position_is_sound(&self) -> bool {
+    self
+      .state
+      .lock()
+      .is_ok_and(|state| !state.position_in_doubt)
   }
 
   pub fn snapshot(&self) -> Snapshot {
@@ -397,7 +497,25 @@ impl SoloistLink {
     }
     if let Ok(mut state) = self.state.lock() {
       let was_active = state.snapshot.is_active;
+      let shown = state.snapshot.status;
       state.snapshot.apply(event);
+      if matches!(event, Event::Playback(_) | Event::State(_)) {
+        state.reported = state.snapshot.status;
+        match state.pressed {
+          Some((playing, _)) if playing == state.reported.is_playing() => state.pressed = None,
+          Some(_) => {
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            state.snapshot.move_clock_to(shown, now_ms);
+          }
+          None => {}
+        }
+      }
+      if matches!(
+        event,
+        Event::Position(_) | Event::State(_) | Event::Track { .. }
+      ) {
+        state.position_in_doubt = false;
+      }
       if state.snapshot.is_active != was_active {
         state.activity_generation = state.activity_generation.wrapping_add(1);
       }
@@ -453,6 +571,45 @@ mod tests {
     snapshot.apply_at(&Event::Playback(Status::Playing), 1_065_000);
     assert_eq!(snapshot.position_at(1_065_000), Some(15_000));
     assert_eq!(snapshot.position_at(1_066_000), Some(16_000));
+  }
+
+  #[test]
+  fn a_loading_song_does_not_move_its_position() {
+    use super::*;
+    let anchor = |at: i64| PositionAnchor {
+      position_ms: 10_000,
+      timestamp_ms: at,
+      speed: 1.0,
+    };
+    let mut snapshot = Snapshot {
+      status: Status::Buffering,
+      position: Some(anchor(1_000_000)),
+      ..Snapshot::default()
+    };
+    assert_eq!(snapshot.position_at(1_004_000), Some(10_000));
+    snapshot.apply_at(&Event::Playback(Status::Playing), 1_004_000);
+    assert_eq!(snapshot.position_at(1_005_000), Some(11_000));
+    // The stream runs dry in the song: the position waits with the sound.
+    snapshot.apply_at(&Event::Playback(Status::Buffering), 1_006_000);
+    assert_eq!(snapshot.position_at(1_020_000), Some(12_000));
+  }
+
+  #[test]
+  fn a_pressed_pause_outranks_an_old_report_and_gives_way_when_soloist_does_not_follow() {
+    let (link, _rx) = SoloistLink::test_pair("dev");
+    link.apply(&Event::Playback(Status::Playing));
+    link.press(false);
+    link.apply(&Event::Playback(Status::Playing));
+    assert_eq!(link.snapshot().status, Status::Paused, "an old report");
+    assert!(!link.settle_press(Instant::now()));
+    assert!(link.settle_press(Instant::now() + PRESS_ECHO));
+    assert_eq!(link.snapshot().status, Status::Playing);
+
+    link.press(false);
+    link.apply(&Event::Playback(Status::Paused));
+    assert_eq!(link.pressed(), None, "Soloist followed");
+    link.apply(&Event::Playback(Status::Playing));
+    assert_eq!(link.snapshot().status, Status::Playing, "a phone's play");
   }
 
   #[test]

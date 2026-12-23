@@ -314,6 +314,10 @@ impl App {
       return;
     }
 
+    #[cfg(feature = "soloist")]
+    let buffers = self.soloist_buffers();
+    #[cfg(not(feature = "soloist"))]
+    let buffers = false;
     if let Some(CurrentPlaybackContext {
       item: Some(item),
       progress,
@@ -365,7 +369,7 @@ impl App {
         } else {
           polled_ms
         };
-      } else if *is_playing {
+      } else if *is_playing && !buffers {
         // Smooth incremental updates between API polls
         let elapsed_ms = elapsed.as_millis();
         self.song_progress_ms = (self.song_progress_ms + elapsed_ms).min(duration_ms);

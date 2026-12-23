@@ -533,19 +533,6 @@ async fn native_can_claim_player_command(network: &Network) -> bool {
   }
 }
 
-/// Soloist's previous restarts a song played past this long instead of going back.
-#[cfg(feature = "soloist")]
-const SOLOIST_RESTART_MS: u64 = 3_000;
-
-/// Whether a forced previous on Soloist needs the second skip: the first only restarts a song
-/// played for 3 s or more, the second then goes back. Below that the first already goes back.
-/// An unknown position keeps both (a restart that is not followed by the skip back would defeat
-/// the force).
-#[cfg(feature = "soloist")]
-fn force_previous_needs_restart_skip(position_ms: Option<u64>) -> bool {
-  position_ms.is_none_or(|position| position >= SOLOIST_RESTART_MS)
-}
-
 /// Spotify answered 404 for the player command itself: it does not know the device the command
 /// goes to, or the one it comes from. Not the Web API's "no active device", which has its own
 /// handling.
@@ -1649,15 +1636,12 @@ impl PlaybackNetwork for Network {
     }
     #[cfg(feature = "soloist")]
     let soloist = soloist_target(self).await;
-    // A restored Soloist is paused and inactive: activate it, then play.
     #[cfg(feature = "soloist")]
-    if let (Some(link), None, None, None) = (&soloist, &context_id, &uris, offset) {
-      use crate::infra::soloist::protocol::Command;
-      if !link.snapshot().is_active {
-        link.send(Command::Activate);
+    if context_id.is_none() && uris.is_none() && offset.is_none() {
+      let resume = IoEvent::StartPlayback(None, None, None);
+      if self.app.lock().await.soloist_transport(&resume) {
+        return;
       }
-      link.send(Command::Play);
-      return;
     }
     // A handed-off device holds no track: a bare resume pulls the last playback
     // over first, Spirc ignores a transfer once activated (#693).
@@ -2331,9 +2315,12 @@ impl PlaybackNetwork for Network {
       return;
     }
     #[cfg(feature = "soloist")]
-    if let Some(link) = soloist_target(self).await {
-      self.app.lock().await.pending_start_playback = None;
-      link.pause();
+    if self
+      .app
+      .lock()
+      .await
+      .soloist_transport(&IoEvent::PausePlayback)
+    {
       return;
     }
     #[cfg(feature = "streaming")]
@@ -2397,8 +2384,7 @@ impl PlaybackNetwork for Network {
       app.native_load_watchdog = None;
     }
     #[cfg(feature = "soloist")]
-    if let Some(link) = soloist_target(self).await {
-      link.send(crate::infra::soloist::protocol::Command::SkipNext);
+    if self.app.lock().await.soloist_transport(&IoEvent::NextTrack) {
       return;
     }
     #[cfg(feature = "streaming")]
@@ -2430,8 +2416,12 @@ impl PlaybackNetwork for Network {
       app.native_load_watchdog = None;
     }
     #[cfg(feature = "soloist")]
-    if let Some(link) = soloist_target(self).await {
-      link.send(crate::infra::soloist::protocol::Command::SkipPrev);
+    if self
+      .app
+      .lock()
+      .await
+      .soloist_transport(&IoEvent::PreviousTrack)
+    {
       return;
     }
     #[cfg(feature = "streaming")]
@@ -2458,24 +2448,12 @@ impl PlaybackNetwork for Network {
       return;
     }
     #[cfg(feature = "soloist")]
-    if let Some(link) = soloist_target(self).await {
-      use crate::infra::soloist::protocol::Command;
-      // Soloist's own report of the position decides: below the restart threshold the first
-      // skip already goes back, and a second would go back once more (two songs back).
-      let position = self.app.lock().await.soloist_position_ms();
-      link.send(Command::SkipPrev);
-      if !force_previous_needs_restart_skip(position) {
-        return;
-      }
-      // The second skip_prev moves back once the position reset to 0, off the pump.
-      let app = Arc::clone(&self.app);
-      tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let app = app.lock().await;
-        if app.soloist_is_target() && app.is_current_soloist(&link) {
-          link.send(Command::SkipPrev);
-        }
-      });
+    if self
+      .app
+      .lock()
+      .await
+      .soloist_transport(&IoEvent::ForcePreviousTrack)
+    {
       return;
     }
     #[cfg(feature = "streaming")]
@@ -2542,11 +2520,12 @@ impl PlaybackNetwork for Network {
       return;
     }
     #[cfg(feature = "soloist")]
-    if let Some(link) = soloist_target(self).await {
-      link.send(crate::infra::soloist::protocol::Command::Seek(
-        position_ms.into(),
-      ));
-      link.note_seek(position_ms.into());
+    if self
+      .app
+      .lock()
+      .await
+      .soloist_transport(&IoEvent::Seek(position_ms))
+    {
       return;
     }
     #[cfg(feature = "streaming")]
@@ -3296,16 +3275,6 @@ impl PlaybackNetwork for Network {
 
 #[cfg(test)]
 mod tests {
-  #[cfg(feature = "soloist")]
-  #[test]
-  fn a_forced_previous_on_soloist_skips_twice_only_from_three_seconds_on() {
-    use super::force_previous_needs_restart_skip as two;
-    assert!(!two(Some(0)));
-    assert!(!two(Some(2_999)));
-    assert!(two(Some(3_000)));
-    assert!(two(None));
-  }
-
   use super::*;
   use rspotify::model::{
     artist::SimplifiedArtist, idtypes::TrackId, track::FullTrack, SimplifiedAlbum,

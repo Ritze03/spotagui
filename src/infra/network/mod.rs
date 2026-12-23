@@ -1460,6 +1460,8 @@ impl Network {
         }
         continue;
       }
+      #[cfg(feature = "soloist")]
+      self.app.lock().await.pump_took(&event);
       let _ = io_tx.send(event);
     }
   }

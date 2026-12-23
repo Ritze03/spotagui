@@ -126,6 +126,8 @@ impl App {
     if !self.is_current_soloist(link) {
       return;
     }
+    // Before the event: a position it names is of now, not of before a sleep.
+    self.soloist_clock_tick(Instant::now(), chrono::Utc::now().timestamp_millis());
     link.apply(event);
     if let Event::Error(message) = event {
       // Said, or a press of a button has no effect and no reason.
@@ -134,6 +136,7 @@ impl App {
     if matches!(event, Event::Track { .. } | Event::State(_)) {
       self.queue_note_report(matches!(event, Event::Track { .. }));
     }
+    self.soloist_pause_catches(link);
     let snapshot = link.snapshot();
     if snapshot.logged_in && self.soloist_pairing {
       self.set_soloist_pairing(false);

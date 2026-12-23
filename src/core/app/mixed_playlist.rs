@@ -1599,6 +1599,7 @@ impl App {
         return;
       }
     }
+    let sound = self.soloist_position_is_sound();
     let Some(session) = self.mixed.session.as_mut() else {
       return;
     };
@@ -1617,7 +1618,8 @@ impl App {
       }
     }
     session.last_remaining = obs.remaining_ms;
-    if !plan::boundary_due(obs.remaining_ms, obs.lead_ms, obs.playing)
+    if !sound
+      || !plan::boundary_due(obs.remaining_ms, obs.lead_ms, obs.playing)
       || session.acted_seq == Some(session.seq)
     {
       return;

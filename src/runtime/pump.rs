@@ -121,7 +121,15 @@ pub(super) async fn start_tokio(
   let (lane_tx, lane_rx) = tokio::sync::mpsc::unbounded_channel();
   tokio::spawn(run_spotify_lane(lane_rx));
 
+  // What the event of the last round made later Soloist presses wait for; it ends with the round,
+  // whichever way the round ended.
+  #[cfg(feature = "soloist")]
+  let mut waited_for = None;
   loop {
+    #[cfg(feature = "soloist")]
+    if let Some(wait) = waited_for.take() {
+      network.app.lock().await.pump_finished(wait);
+    }
     let deferred_deadline = network.deferred_deadline();
     let io_event = tokio::select! {
       maybe_event = bridge_rx.recv() => match maybe_event {
@@ -150,6 +158,11 @@ pub(super) async fn start_tokio(
         continue;
       }
     };
+
+    #[cfg(feature = "soloist")]
+    {
+      waited_for = crate::core::app::PumpWait::of(&io_event);
+    }
 
     // Source-agnostic service events (lyrics, cover art, telemetry,
     // announcements, friends, stats/recap) only touch `App` and their own HTTP

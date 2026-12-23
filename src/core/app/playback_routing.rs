@@ -636,6 +636,23 @@ impl App {
     }
   }
 
+  /// Whether Soloist's position can be acted on (a song's end): not after the machine slept, until
+  /// Soloist names a place again. True where Soloist does not play.
+  pub(crate) fn soloist_position_is_sound(&self) -> bool {
+    #[cfg(feature = "soloist")]
+    {
+      !self.soloist_is_target()
+        || self
+          .soloist_link
+          .as_ref()
+          .is_none_or(|link| link.position_is_sound())
+    }
+    #[cfg(not(feature = "soloist"))]
+    {
+      true
+    }
+  }
+
   /// Whether a Spotify command goes to Soloist: its device is the active one,
   /// or no device is and Soloist is logged in.
   pub fn soloist_is_target(&self) -> bool {
@@ -1174,11 +1191,7 @@ fn overlay_soloist(
   );
   let anchor = snapshot.position.filter(|_| same_item);
   if let Some(anchor) = anchor {
-    let position = if context.is_playing {
-      anchor.at(now_ms)
-    } else {
-      anchor.position_ms
-    };
+    let position = snapshot.position_at(now_ms).unwrap_or(anchor.position_ms);
     context.progress = Some(chrono::Duration::milliseconds(position as i64));
   }
   if let Some(volume) = snapshot.volume {

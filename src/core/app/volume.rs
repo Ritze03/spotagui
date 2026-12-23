@@ -34,6 +34,8 @@ impl App {
   pub fn flush_pending_volume(&mut self) {
     #[cfg(feature = "soloist")]
     self.settle_soloist_volume();
+    #[cfg(feature = "soloist")]
+    self.settle_soloist_press();
     // Music has its own coalescing state; discard any Spotify volume request.
     if self.apple_music_owns_playback() {
       self.cancel_volume_change();

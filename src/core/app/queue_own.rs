@@ -475,7 +475,7 @@ impl App {
     });
     self.queue_boundary(
       duration_ms.saturating_sub(position_ms),
-      snapshot.is_playing,
+      snapshot.is_playing && self.soloist_position_is_sound(),
       repeats_one,
     );
   }

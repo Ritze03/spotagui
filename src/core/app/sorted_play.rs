@@ -713,11 +713,13 @@ impl App {
         return;
       }
     }
+    let sound = self.soloist_position_is_sound();
     let Some(session) = self.sorted.session.as_mut() else {
       return;
     };
     session.last_remaining = obs.remaining_ms;
-    if !crate::core::mixed_plan::boundary_due(obs.remaining_ms, obs.lead_ms, obs.playing)
+    if !sound
+      || !crate::core::mixed_plan::boundary_due(obs.remaining_ms, obs.lead_ms, obs.playing)
       || session.acted_seq == Some(session.seq)
     {
       return;
