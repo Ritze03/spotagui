@@ -290,6 +290,8 @@ impl Rig {
       Do::Switch => self.click(Command::Call(Call::SwitchContext {
         uri: self.other.key.clone(),
         name: "Other".to_owned(),
+        start: crate::core::app::SwitchStart::Context,
+        preview: self.other.tracks.iter().take(50).cloned().collect(),
       })),
       Do::Gap(ms) => std::thread::sleep(Duration::from_millis(ms)),
       Do::End => unreachable!("handled by the step"),
