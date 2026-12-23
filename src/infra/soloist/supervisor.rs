@@ -43,6 +43,8 @@ struct Shared {
   shutting_down: AtomicBool,
   running: AtomicBool,
   stop: Notify,
+  /// A setting Soloist reads at its start changed ([`restart_when_idle`]).
+  restart: Notify,
   link: StdMutex<Option<Arc<SoloistLink>>>,
   /// The crashes so far. Kept over a new start, so a play press gives a Soloist that keeps
   /// crashing one more try and not three.
@@ -95,6 +97,11 @@ pub fn start(app: Arc<Mutex<App>>, config: Config) {
 /// Drop the permit a `stop` left when no supervisor waited, so it cannot stop the next one.
 fn clear_stale_stop(shared: &Shared) {
   let _ = futures::FutureExt::now_or_never(shared.stop.notified());
+}
+
+/// Starts Soloist again with the settings of now, unless it plays by then.
+pub(crate) fn restart_when_idle() {
+  shared().restart.notify_one();
 }
 
 /// A supervisor runs: it starts, watches or restarts Soloist.
@@ -198,6 +205,8 @@ async fn supervise(app: &Arc<Mutex<App>>, mut config: Config, shared: &Shared) {
     if shared.shutting_down.load(Ordering::SeqCst) {
       break;
     }
+    // This run reads every setting, so what was asked before it is done.
+    let _ = futures::FutureExt::now_or_never(shared.restart.notified());
     config.refresh(&*app.lock().await);
     let outcome = run_once(app, &config, shared, reactivate, &mut first_login).await;
     CHILD.store(0, Ordering::Relaxed);
@@ -765,6 +774,13 @@ async fn run_once(
       _ = shared.stop.notified() => {
         terminate(&mut child).await;
         break Outcome::Exited(Exit::Stopped);
+      }
+      _ = shared.restart.notified() => {
+        let snapshot = link.snapshot();
+        if !snapshot.status.is_playing() && link.pressed() != Some(true) {
+          terminate(&mut child).await;
+          break Outcome::Restart { reactivate: snapshot.is_active };
+        }
       }
     }
   };

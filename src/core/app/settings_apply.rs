@@ -124,6 +124,8 @@ impl App {
     let sources_before = self.source_settings();
     #[cfg(feature = "soloist")]
     let engine_before = self.user_config.behavior.playback_engine;
+    #[cfg(feature = "soloist")]
+    let normalize_before = self.user_config.behavior.normalize_volume;
     // What is actually on screen right now, put back by the reconciliation at
     // the end so an adaptive-theme fade continues from it.
     let theme_before = self.user_config.theme;
@@ -1016,6 +1018,8 @@ impl App {
     #[cfg(feature = "soloist")]
     if !self.save_soloist_key_row() && self.user_config.behavior.playback_engine != engine_before {
       self.playback_engine_changed();
+    } else if self.user_config.behavior.normalize_volume != normalize_before {
+      self.soloist_normalize_changed();
     }
     self.refresh_language();
     self.refresh_settings_labels();

@@ -58,6 +58,8 @@ under `streaming_device_name`, and spotatui starts no librespot Spirc device.
   could not be reached gets one more try when the session returns.
 - Every run takes the volume, the path, the name and the sound settings from the app as they are then
   (`Config::refresh`). *Why:* a restart brought back the volume from launch, possibly much louder.
+- A changed "Normalize volume" restarts an idle Soloist (`supervisor::restart_when_idle`, checked
+  again in `run_once`); while music plays the user is told it applies after a restart.
 - The Preferences maximum volume under Soloist is applied by scaling the engine volume
   (slider x cap, `egui_ui/volume.rs`), always: `volume::STREAM_METHOD` is `false`, and the
   runtime never runs the stream controller. `supervisor::spawn` starts Soloist at no more than

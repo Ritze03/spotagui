@@ -325,6 +325,31 @@ impl App {
       && !cfg!(all(target_os = "macos", target_arch = "x86_64"))
   }
 
+  /// "Normalize volume" changed: Soloist reads it at its start only, so it is started again when
+  /// nothing plays, and never under music.
+  pub(crate) fn soloist_normalize_changed(&mut self) {
+    if !self.soloist_engine_selected() {
+      return;
+    }
+    let idle = self
+      .soloist_link
+      .as_ref()
+      .is_some_and(|link| !link.snapshot().status.is_playing() && link.pressed() != Some(true));
+    let free = matches!(
+      self.playback_owner(),
+      PlaybackOwner::Spotify | PlaybackOwner::None
+    ) && self.pending_start_playback.is_none();
+    if idle && free {
+      crate::infra::soloist::supervisor::restart_when_idle();
+      self.set_status_message("Restarting Soloist to apply \"Normalize volume\"", 4);
+    } else {
+      self.set_status_message(
+        "\"Normalize volume\" applies to Spotify songs after a restart",
+        6,
+      );
+    }
+  }
+
   /// Playback Engine changed in Settings: switch now, without a restart.
   pub(crate) fn playback_engine_changed(&mut self) {
     if !self.user_config.behavior.enable_streaming {
@@ -544,6 +569,33 @@ mod tests {
     assert!(rx.try_recv().is_ok(), "Soloist is told the file's volume");
     assert!(rx.try_recv().is_err(), "once");
     assert_eq!(link.volume_hold(), Some(30));
+  }
+
+  #[test]
+  fn normalize_volume_restarts_an_idle_soloist_and_never_one_that_plays() {
+    let mut app = make_app_simple();
+    app.user_config.behavior.playback_engine = PlaybackEngine::Soloist;
+    let (link, _rx) = SoloistLink::test_pair("dev");
+    app.install_soloist_link(link.clone());
+    let toggle = |app: &mut App, on: bool| {
+      let row = setting("behavior.normalize_volume", SettingValue::Bool(on));
+      app.settings_items = vec![row];
+      app.apply_settings_changes();
+      app.status_message().unwrap_or_default().to_string()
+    };
+    assert!(toggle(&mut app, true).starts_with("Restarting Soloist"));
+    link.apply(&Event::Playback(Status::Playing));
+    assert!(toggle(&mut app, false).contains("after a restart"));
+    link.apply(&Event::Playback(Status::Paused));
+    app.claim_decoded_sink(crate::core::source::Source::Local);
+    assert!(toggle(&mut app, true).contains("after a restart"));
+    // Another row's save says nothing about it.
+    app.release_decoded_sink_claim();
+    let before = app.status_message().map(str::to_string);
+    app.apply_settings_changes();
+    assert_eq!(app.status_message().map(str::to_string), before);
+    #[cfg(feature = "audio-decode")]
+    crate::infra::audio::loudness::set_normalize(false);
   }
 
   /// Whether the frontend's wake fired since the last look (consuming it).
