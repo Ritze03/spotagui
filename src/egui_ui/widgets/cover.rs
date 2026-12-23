@@ -14,6 +14,7 @@ use eframe::egui::{
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 /// A cover of `side` points with rounded corners; `lifted` adds the big cover's drop shadow.
 /// Call it every frame the cover is visible: `Covers::get` repaints when the picture arrives.
@@ -93,6 +94,10 @@ fn cover_with(
 
 /// How long the new cover takes to grow over the old one.
 pub const REVEAL_SECS: f64 = 0.45;
+
+/// How long the old cover may stand in for a new one that does not come; then the placeholder
+/// shows. The window's colours wait as long (`theme::Held`).
+pub const PATIENCE: f64 = 2.0;
 
 /// The reveal's easing: fast at first, settling at the end.
 pub fn ease_out(t: f32) -> f32 {
@@ -185,6 +190,9 @@ struct Swap {
   from: Option<String>,
   to: Option<String>,
   began: Option<f64>,
+  /// Since when `to` is waited for. Once that is too long, or its load failed, `from` is given up:
+  /// another song's cover must not stay beside this one's title.
+  since: f64,
 }
 
 /// What to draw this frame.
@@ -224,11 +232,12 @@ impl Swap {
     &mut self,
     want: Option<&str>,
     ready: &dyn Fn(&str) -> bool,
+    failed: &dyn Fn(&str) -> bool,
     now: f64,
     snap: bool,
   ) -> Draw {
     if !snap {
-      return self.step(want, ready, now);
+      return self.step(want, ready, failed, now);
     }
     let want = want.map(str::to_owned);
     *self = Swap {
@@ -238,8 +247,15 @@ impl Swap {
     Draw::Plain(want)
   }
 
-  /// Advances to `want` at `now`. `ready` says whether a picture can be drawn.
-  fn step(&mut self, want: Option<&str>, ready: &dyn Fn(&str) -> bool, now: f64) -> Draw {
+  /// Advances to `want` at `now`. `ready` says whether a picture can be drawn, `failed` whether
+  /// its load failed.
+  fn step(
+    &mut self,
+    want: Option<&str>,
+    ready: &dyn Fn(&str) -> bool,
+    failed: &dyn Fn(&str) -> bool,
+    now: f64,
+  ) -> Draw {
     let want = want.map(str::to_owned);
     let running = self.to.is_some();
     if !running {
@@ -264,6 +280,7 @@ impl Swap {
       self.from = self.shown.take();
       self.to = want;
       self.began = None;
+      self.since = now;
     } else if self.to != want
       && !matches!((self.to.as_deref(), want.as_deref()), (Some(a), Some(b)) if same_picture(a, b))
     {
@@ -284,9 +301,17 @@ impl Swap {
       }
       self.to = Some(next);
       self.began = None;
+      self.since = now;
+    } else if self.began.is_none() && self.to.as_deref().is_some_and(failed) {
+      // The same picture in the size asked for now may load where the other one did not.
+      self.to = want;
     }
-    if self.began.is_none() && self.to.as_deref().is_some_and(ready) {
-      self.began = Some(now);
+    if self.began.is_none() {
+      if self.to.as_deref().is_some_and(ready) {
+        self.began = Some(now);
+      } else if now - self.since >= PATIENCE || self.to.as_deref().is_some_and(failed) {
+        self.from = None;
+      }
     }
     let p = self
       .began
@@ -305,10 +330,24 @@ impl Swap {
       p,
     }
   }
+
+  /// When the next frame is due: at once while the circle grows, at the end of the patience while
+  /// the old picture stands in, and not at all otherwise (`Covers` wakes the window when the
+  /// picture arrives or fails).
+  fn wake(&self, now: f64) -> Option<Duration> {
+    self.to.as_ref()?;
+    if self.began.is_some() {
+      return Some(Duration::ZERO);
+    }
+    self.from.as_ref()?;
+    Some(Duration::from_secs_f64(
+      (self.since + PATIENCE - now).max(0.0),
+    ))
+  }
 }
 
 /// [`paint`] with the reveal between one picture and the next; the state lives in the context
-/// under `id`. Repaints only while a reveal runs.
+/// under `id`. Asks for the frames it needs (see [`Swap::wake`]).
 #[allow(clippy::too_many_arguments)]
 fn paint_swapping(
   ui: &Ui,
@@ -324,24 +363,26 @@ fn paint_swapping(
   let mut swap: Swap = ui.data(|data| data.get_temp(id)).unwrap_or_default();
   let ready = |url: &str| covers.get(url, bucket).is_some();
   let snap = crate::egui_ui::link::snapping(ui.ctx());
-  let draw = swap.frame(url, &ready, now, snap);
+  let failed = |url: &str| covers.failed(url, bucket);
+  let draw = swap.frame(url, &ready, &failed, now, snap);
+  let wake = swap.wake(now);
   ui.data_mut(|data| data.insert_temp(id, swap));
   match draw {
     Draw::Plain(shown) => paint(ui, palette, covers, shown.as_deref(), bucket, rect, radius),
-    Draw::Reveal { from, to, p } => {
-      paint_reveal(
-        ui,
-        palette,
-        covers,
-        from.as_deref(),
-        to.as_deref(),
-        bucket,
-        rect,
-        radius,
-        p,
-      );
-      ui.ctx().request_repaint();
-    }
+    Draw::Reveal { from, to, p } => paint_reveal(
+      ui,
+      palette,
+      covers,
+      from.as_deref(),
+      to.as_deref(),
+      bucket,
+      rect,
+      radius,
+      p,
+    ),
+  }
+  if let Some(wake) = wake {
+    ui.ctx().request_repaint_after(wake);
   }
 }
 
@@ -757,15 +798,19 @@ mod swap_tests {
     true
   }
 
+  fn none(_: &str) -> bool {
+    false
+  }
+
   #[test]
   fn the_first_cover_and_an_unchanged_one_are_plain() {
     let mut swap = Swap::default();
     assert_eq!(
-      swap.step(Some("a"), &all, 0.0),
+      swap.step(Some("a"), &all, &none, 0.0),
       Draw::Plain(Some("a".into()))
     );
     assert_eq!(
-      swap.step(Some("a"), &all, 1.0),
+      swap.step(Some("a"), &all, &none, 1.0),
       Draw::Plain(Some("a".into()))
     );
   }
@@ -773,24 +818,24 @@ mod swap_tests {
   #[test]
   fn a_new_cover_grows_over_the_old_one_for_the_reveal_time_and_then_is_plain() {
     let mut swap = Swap::default();
-    swap.step(Some("a"), &all, 0.0);
-    let Draw::Reveal { from, to, p } = swap.step(Some("b"), &all, 1.0) else {
+    swap.step(Some("a"), &all, &none, 0.0);
+    let Draw::Reveal { from, to, p } = swap.step(Some("b"), &all, &none, 1.0) else {
       panic!("a reveal starts");
     };
     assert_eq!(
       (from.as_deref(), to.as_deref(), p),
       (Some("a"), Some("b"), 0.0)
     );
-    let Draw::Reveal { p, .. } = swap.step(Some("b"), &all, 1.0 + REVEAL_SECS / 2.0) else {
+    let Draw::Reveal { p, .. } = swap.step(Some("b"), &all, &none, 1.0 + REVEAL_SECS / 2.0) else {
       panic!("still running");
     };
     assert!((p - 0.5).abs() < 0.01);
     assert_eq!(
-      swap.step(Some("b"), &all, 1.0 + REVEAL_SECS + 0.01),
+      swap.step(Some("b"), &all, &none, 1.0 + REVEAL_SECS + 0.01),
       Draw::Plain(Some("b".into()))
     );
     assert_eq!(
-      swap.step(Some("b"), &all, 5.0),
+      swap.step(Some("b"), &all, &none, 5.0),
       Draw::Plain(Some("b".into()))
     );
   }
@@ -805,20 +850,20 @@ mod swap_tests {
     assert!(!same_picture(SMALL, OTHER));
     assert!(!same_picture("a", "b"));
     let mut swap = Swap::default();
-    swap.step(Some(SMALL), &all, 0.0);
+    swap.step(Some(SMALL), &all, &none, 0.0);
     // The polled item's bigger copy of the queue's picture: no reveal, the size just changes.
     assert_eq!(
-      swap.step(Some(BIG), &all, 1.0),
+      swap.step(Some(BIG), &all, &none, 1.0),
       Draw::Plain(Some(BIG.into()))
     );
     let only_old = |url: &str| url == BIG;
     assert_eq!(
-      swap.step(Some(SMALL), &only_old, 2.0),
+      swap.step(Some(SMALL), &only_old, &none, 2.0),
       Draw::Plain(Some(BIG.into())),
       "the new size waits until it is loaded, still without a reveal"
     );
     assert!(matches!(
-      swap.step(Some(OTHER), &all, 3.0),
+      swap.step(Some(OTHER), &all, &none, 3.0),
       Draw::Reveal { .. }
     ));
   }
@@ -826,19 +871,20 @@ mod swap_tests {
   #[test]
   fn the_bigger_copy_arriving_mid_reveal_does_not_restart_it() {
     let mut swap = Swap::default();
-    swap.step(Some(OTHER), &all, 0.0);
-    swap.step(Some(SMALL), &all, 1.0);
-    let Draw::Reveal { p, from, to } = swap.step(Some(BIG), &all, 1.0 + REVEAL_SECS / 2.0) else {
+    swap.step(Some(OTHER), &all, &none, 0.0);
+    swap.step(Some(SMALL), &all, &none, 1.0);
+    let Draw::Reveal { p, from, to } = swap.step(Some(BIG), &all, &none, 1.0 + REVEAL_SECS / 2.0)
+    else {
       panic!("the reveal goes on");
     };
     assert!((p - 0.5).abs() < 0.01);
     assert_eq!((from.as_deref(), to.as_deref()), (Some(OTHER), Some(SMALL)));
     assert_eq!(
-      swap.step(Some(BIG), &all, 1.0 + REVEAL_SECS + 0.01),
+      swap.step(Some(BIG), &all, &none, 1.0 + REVEAL_SECS + 0.01),
       Draw::Plain(Some(SMALL.into()))
     );
     assert_eq!(
-      swap.step(Some(BIG), &all, 5.0),
+      swap.step(Some(BIG), &all, &none, 5.0),
       Draw::Plain(Some(BIG.into()))
     );
   }
@@ -846,19 +892,19 @@ mod swap_tests {
   #[test]
   fn the_reveal_waits_for_the_new_picture_to_load() {
     let mut swap = Swap::default();
-    swap.step(Some("a"), &all, 0.0);
+    swap.step(Some("a"), &all, &none, 0.0);
     let only_old = |url: &str| url == "a";
     for t in [1.0, 2.0, 3.0] {
-      let Draw::Reveal { p, .. } = swap.step(Some("b"), &only_old, t) else {
+      let Draw::Reveal { p, .. } = swap.step(Some("b"), &only_old, &none, t) else {
         panic!("waiting");
       };
       assert_eq!(p, 0.0, "no growth until the new cover can be drawn");
     }
-    let Draw::Reveal { p, .. } = swap.step(Some("b"), &all, 4.0) else {
+    let Draw::Reveal { p, .. } = swap.step(Some("b"), &all, &none, 4.0) else {
       panic!("starts");
     };
     assert_eq!(p, 0.0);
-    let Draw::Reveal { p, .. } = swap.step(Some("b"), &all, 4.1) else {
+    let Draw::Reveal { p, .. } = swap.step(Some("b"), &all, &none, 4.1) else {
       panic!("grows");
     };
     assert!(p > 0.0);
@@ -867,10 +913,11 @@ mod swap_tests {
   #[test]
   fn a_cover_that_changes_again_mid_reveal_starts_over_from_what_shows() {
     let mut swap = Swap::default();
-    swap.step(Some("a"), &all, 0.0);
-    swap.step(Some("b"), &all, 1.0);
-    swap.step(Some("b"), &all, 1.0 + REVEAL_SECS * 0.8);
-    let Draw::Reveal { from, to, .. } = swap.step(Some("c"), &all, 1.0 + REVEAL_SECS * 0.8) else {
+    swap.step(Some("a"), &all, &none, 0.0);
+    swap.step(Some("b"), &all, &none, 1.0);
+    swap.step(Some("b"), &all, &none, 1.0 + REVEAL_SECS * 0.8);
+    let Draw::Reveal { from, to, .. } = swap.step(Some("c"), &all, &none, 1.0 + REVEAL_SECS * 0.8)
+    else {
       panic!("a new reveal");
     };
     assert_eq!((from.as_deref(), to.as_deref()), (Some("b"), Some("c")));
@@ -879,10 +926,10 @@ mod swap_tests {
   #[test]
   fn no_cover_or_an_old_one_that_cannot_be_drawn_snaps() {
     let mut swap = Swap::default();
-    swap.step(Some("a"), &all, 0.0);
-    assert_eq!(swap.step(None, &all, 1.0), Draw::Plain(None));
+    swap.step(Some("a"), &all, &none, 0.0);
+    assert_eq!(swap.step(None, &all, &none, 1.0), Draw::Plain(None));
     assert_eq!(
-      swap.step(Some("b"), &all, 2.0),
+      swap.step(Some("b"), &all, &none, 2.0),
       Draw::Plain(Some("b".into()))
     );
   }
@@ -916,14 +963,14 @@ mod swap_tests {
   #[test]
   fn a_change_the_window_was_hidden_for_shows_the_new_cover_on_the_first_frame() {
     let mut swap = Swap::default();
-    swap.frame(Some("a"), &all, 0.0, false);
+    swap.frame(Some("a"), &all, &none, 0.0, false);
     assert_eq!(
-      swap.frame(Some("b"), &all, 600.0, true),
+      swap.frame(Some("b"), &all, &none, 600.0, true),
       Draw::Plain(Some("b".into())),
       "no reveal starts"
     );
     assert_eq!(
-      swap.frame(Some("b"), &all, 600.1, true),
+      swap.frame(Some("b"), &all, &none, 600.1, true),
       Draw::Plain(Some("b".into()))
     );
   }
@@ -931,14 +978,14 @@ mod swap_tests {
   #[test]
   fn a_stale_change_whose_picture_is_late_shows_it_without_a_reveal_when_it_arrives() {
     let mut swap = Swap::default();
-    swap.frame(Some("a"), &all, 0.0, false);
+    swap.frame(Some("a"), &all, &none, 0.0, false);
     let only_old = |url: &str| url == "a";
     assert_eq!(
-      swap.frame(Some("b"), &only_old, 600.0, true),
+      swap.frame(Some("b"), &only_old, &none, 600.0, true),
       Draw::Plain(Some("b".into()))
     );
     assert_eq!(
-      swap.frame(Some("b"), &all, 601.0, true),
+      swap.frame(Some("b"), &all, &none, 601.0, true),
       Draw::Plain(Some("b".into())),
       "the texture arriving later is no reveal"
     );
@@ -947,15 +994,15 @@ mod swap_tests {
   #[test]
   fn a_live_change_with_a_slow_picture_still_reveals_when_it_arrives() {
     let mut swap = Swap::default();
-    swap.frame(Some("a"), &all, 0.0, false);
+    swap.frame(Some("a"), &all, &none, 0.0, false);
     let only_old = |url: &str| url == "a";
     assert!(matches!(
-      swap.frame(Some("b"), &only_old, 600.0, false),
+      swap.frame(Some("b"), &only_old, &none, 600.0, false),
       Draw::Reveal { .. }
     ));
-    swap.frame(Some("b"), &all, 602.0, false);
+    swap.frame(Some("b"), &all, &none, 602.0, false);
     assert!(matches!(
-      swap.frame(Some("b"), &all, 602.1, false),
+      swap.frame(Some("b"), &all, &none, 602.1, false),
       Draw::Reveal { p, .. } if p > 0.0
     ));
   }
@@ -963,13 +1010,58 @@ mod swap_tests {
   #[test]
   fn a_reveal_running_when_the_window_was_hidden_is_over_on_return() {
     let mut swap = Swap::default();
-    swap.frame(Some("a"), &all, 0.0, false);
-    swap.frame(Some("b"), &all, 1.0, false);
-    swap.frame(Some("b"), &all, 1.1, false);
+    swap.frame(Some("a"), &all, &none, 0.0, false);
+    swap.frame(Some("b"), &all, &none, 1.0, false);
+    swap.frame(Some("b"), &all, &none, 1.1, false);
     // The same cover, drawn again long after (egui's input time is the wall clock).
     assert_eq!(
-      swap.frame(Some("b"), &all, 500.0, false),
+      swap.frame(Some("b"), &all, &none, 500.0, false),
       Draw::Plain(Some("b".into()))
     );
+  }
+
+  #[test]
+  fn a_cover_that_does_not_come_gives_way_to_the_placeholder_and_still_reveals_later() {
+    let mut swap = Swap::default();
+    let only_old = |url: &str| url == "a";
+    swap.step(Some("a"), &all, &none, 0.0);
+    let from = |draw: Draw| match draw {
+      Draw::Reveal { from, .. } => from,
+      Draw::Plain(_) => panic!("the new cover is still waited for"),
+    };
+    assert_eq!(
+      from(swap.step(Some("b"), &only_old, &none, 1.0)).as_deref(),
+      Some("a")
+    );
+    // One wake-up at the end of the patience, and none after it: nothing moves.
+    assert_eq!(swap.wake(1.0), Some(Duration::from_secs(2)));
+    assert_eq!(from(swap.step(Some("b"), &only_old, &none, 3.0)), None);
+    assert_eq!(swap.wake(3.0), None);
+    let Draw::Reveal { from, p, .. } = swap.step(Some("b"), &all, &none, 9.0) else {
+      panic!("the late picture reveals");
+    };
+    assert_eq!((from, p), (None, 0.0));
+    assert_eq!(swap.wake(9.0), Some(Duration::ZERO));
+    assert_eq!(
+      swap.step(Some("b"), &all, &none, 10.0),
+      Draw::Plain(Some("b".into()))
+    );
+    assert_eq!(swap.wake(10.0), None);
+  }
+
+  #[test]
+  fn a_cover_that_failed_gives_way_at_once_and_its_other_size_is_tried() {
+    let mut swap = Swap::default();
+    swap.step(Some(OTHER), &all, &none, 0.0);
+    let only_old = |url: &str| url == OTHER;
+    let small_failed = |url: &str| url == SMALL;
+    let Draw::Reveal { from, .. } = swap.step(Some(SMALL), &only_old, &small_failed, 1.0) else {
+      panic!("still waited for");
+    };
+    assert_eq!(from, None);
+    let Draw::Reveal { to, .. } = swap.step(Some(BIG), &only_old, &small_failed, 1.1) else {
+      panic!("still waited for");
+    };
+    assert_eq!(to.as_deref(), Some(BIG));
   }
 }

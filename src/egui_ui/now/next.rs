@@ -56,7 +56,7 @@ pub fn preload(view: &Snapshot, covers: &Covers, at: Instant, done: &mut Preload
   );
   if let Some(url) = found {
     for size in SIZES {
-      let _ = covers.get(&url, size);
+      covers.preload(&url, size);
     }
   }
 }

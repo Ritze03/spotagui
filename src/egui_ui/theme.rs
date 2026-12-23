@@ -8,6 +8,7 @@
 use super::cache::Covers;
 use super::settings::{ColourAmount, Colouring};
 use super::style::{self, contrast_ratio, mix, Palette, MIN_TEXT_CONTRAST};
+use super::widgets::PATIENCE;
 use eframe::egui::{self, Color32};
 use std::time::{Duration, Instant};
 
@@ -473,21 +474,57 @@ pub struct Sources<'a> {
 }
 
 /// A source's palette: the cover's once it is extracted, the previous one while it is, none
-/// when there is no cover. Holding keeps a new track from flashing neutral on its way in.
+/// when there is no cover. Holding keeps a new track from flashing neutral on its way in, but not
+/// for ever: a cover that failed or does not come within the cover's own patience ([`PATIENCE`])
+/// leaves the neutral colours of its placeholder, not another song's.
 #[derive(Default)]
-struct Held(Option<Palette>);
+struct Held {
+  palette: Option<Palette>,
+  /// The cover waited for, and since when.
+  waiting: Option<(String, Instant)>,
+}
 
 impl Held {
-  fn get(&mut self, covers: &Covers, url: Option<&str>) -> Option<Palette> {
-    match url {
-      None => self.0 = None,
-      Some(url) => {
-        if let Some(palette) = covers.palette(url) {
-          self.0 = Some(palette);
-        }
+  /// The palette to use for `url` at `now`, and how long an old one is still held (the window
+  /// wakes then).
+  fn get(
+    &mut self,
+    covers: &Covers,
+    url: Option<&str>,
+    now: Instant,
+  ) -> (Option<Palette>, Option<Duration>) {
+    let found = url.and_then(|url| covers.palette(url));
+    let failed = url.is_some_and(|url| found.is_none() && covers.palette_failed(url));
+    self.step(url, found, failed, now)
+  }
+
+  fn step(
+    &mut self,
+    url: Option<&str>,
+    found: Option<Palette>,
+    failed: bool,
+    now: Instant,
+  ) -> (Option<Palette>, Option<Duration>) {
+    let Some(url) = url.filter(|_| found.is_none()) else {
+      *self = Held {
+        palette: found,
+        waiting: None,
+      };
+      return (found, None);
+    };
+    let since = match &self.waiting {
+      Some((waited, since)) if waited == url => *since,
+      _ => {
+        self.waiting = Some((url.to_owned(), now));
+        now
       }
+    };
+    let waited = now.saturating_duration_since(since);
+    let left = Duration::from_secs_f64(PATIENCE).saturating_sub(waited);
+    if failed || left.is_zero() {
+      self.palette = None;
     }
-    self.0
+    (self.palette, self.palette.map(|_| left))
   }
 }
 
@@ -539,9 +576,12 @@ impl Themer {
     sources: Sources,
     now: Instant,
   ) -> Theme {
-    let opened = self.opened.get(covers, sources.opened);
-    let context = self.context.get(covers, sources.context);
-    let track = self.track.get(covers, sources.track);
+    let (opened, a) = self.opened.get(covers, sources.opened, now);
+    let (context, b) = self.context.get(covers, sources.context, now);
+    let (track, c) = self.track.get(covers, sources.track, now);
+    if let Some(left) = [a, b, c].into_iter().flatten().min() {
+      ctx.request_repaint_after(left);
+    }
     let nav = Nav {
       mode: sources.mode,
       opened_url: sources.opened.map(str::to_owned),
@@ -1348,5 +1388,30 @@ mod tests {
     let theme = themer.fade(&ctx, nav(None, None), [None, None, Some(marker(140))], back);
     assert_eq!(theme.app, marker(140));
     assert!(!themer.app.running(back));
+  }
+
+  #[test]
+  fn an_old_palette_is_held_for_two_seconds_or_until_the_new_cover_fails() {
+    let old = Palette {
+      window_top: Color32::RED,
+      ..Palette::NEUTRAL
+    };
+    let t0 = Instant::now();
+    let at = |secs: f32| t0 + Duration::from_secs_f32(secs);
+    let mut held = Held::default();
+    assert_eq!(
+      held.step(Some("a"), Some(old), false, t0),
+      (Some(old), None)
+    );
+    let two = Duration::from_secs(2);
+    assert_eq!(
+      held.step(Some("b"), None, false, at(5.0)),
+      (Some(old), Some(two)),
+      "a new track does not flash neutral, and the window wakes when the hold ends"
+    );
+    assert_eq!(held.step(Some("b"), None, false, at(7.0)), (None, None));
+    // It comes after all, and the next one fails at once.
+    held.step(Some("b"), Some(old), false, at(9.0));
+    assert_eq!(held.step(Some("c"), None, true, at(9.1)), (None, None));
   }
 }
