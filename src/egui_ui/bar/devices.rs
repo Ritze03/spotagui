@@ -11,20 +11,41 @@ use crate::egui_ui::model::Snapshot;
 use crate::egui_ui::style::{self, Palette};
 use crate::egui_ui::widgets::{Icon, IconButton, Tone};
 use eframe::egui::epaint::Shadow;
-use eframe::egui::Layout;
 use eframe::egui::{
-  self, pos2, vec2, Align2, Frame, Id, Popup, PopupCloseBehavior, Rect, RectAlign, Sense, Stroke,
-  Ui,
+  self, vec2, Align, Color32, FontId, Frame, Id, Label, Layout, Popup, PopupCloseBehavior, Rect,
+  RectAlign, RichText, ScrollArea, Sense, Stroke, Ui, UiBuilder,
 };
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-/// Whether the popup is open lives in egui's memory; nothing else is remembered.
+/// Whether the popup is open lives in egui's memory; what is remembered is the list it opened
+/// with, to tell a list that is still being fetched from an empty answer.
 #[derive(Default)]
-pub struct State;
+pub struct State {
+  opened: Option<(Instant, Arc<Vec<DeviceInfo>>)>,
+}
+
+/// How long an empty popup says it is looking when no answer comes.
+const LOOKING: Duration = Duration::from_secs(8);
+
+impl State {
+  /// Whether the answer to the refresh the popup asked for on opening is still out: the engine
+  /// publishes a new list with every answer, an empty one too.
+  fn looking(&mut self, devices: &Arc<Vec<DeviceInfo>>, now: Instant) -> bool {
+    let (since, before) = self
+      .opened
+      .get_or_insert_with(|| (now, Arc::clone(devices)));
+    Arc::ptr_eq(before, devices) && now.saturating_duration_since(*since) < LOOKING
+  }
+}
 
 const WIDTH: f32 = 300.0;
 const MARGIN: f32 = 12.0;
 const ROW: f32 = 50.0;
+const ROW_GAP: f32 = 2.0;
+const HEADING: f32 = 22.0;
+/// The gap between the button and the popup, and the room kept to the window's edge.
+const GAP: f32 = 8.0;
 /// The mock's `.devpop .volrow`: 8 above, 2 below, 4 on each side, 10 between glyph and slider.
 const VOLUME_MARGIN: [f32; 3] = [8.0, 2.0, 4.0];
 const VOLUME_GAP: f32 = 10.0;
@@ -45,7 +66,7 @@ const BUTTON: &str = "bar-device";
 pub fn button(
   ui: &mut Ui,
   view: &Snapshot,
-  _state: &mut State,
+  state: &mut State,
   volume: &mut Volume,
   palette: &Palette,
   now: Instant,
@@ -75,19 +96,24 @@ pub fn button(
       offset: [0, 20],
       blur: 50,
       spread: 0,
-      color: egui::Color32::from_black_alpha(190),
+      color: Color32::from_black_alpha(190),
     });
-  Popup::from_toggle_button_response(&response)
+  let room = list_height(ui.ctx().content_rect(), response.rect);
+  let shown = Popup::from_toggle_button_response(&response)
     .align(RectAlign::TOP_END)
-    .gap(8.0)
+    .gap(GAP)
     .width(WIDTH)
     .frame(frame)
     .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
     .show(|ui| {
       // The mock's 300 is the border box: 1 border and 12 padding on each side.
       ui.set_width(WIDTH - 2.0 * (MARGIN + 1.0));
-      ui.spacing_mut().item_spacing.y = 2.0;
-      if let Some(command) = list(ui, view, palette) {
+      ui.spacing_mut().item_spacing.y = ROW_GAP;
+      let looking = view.devices.is_empty() && state.looking(&view.devices, now);
+      if looking {
+        ui.ctx().request_repaint_after(LOOKING);
+      }
+      if let Some(command) = list(ui, view, palette, looking, room) {
         commands.push(command);
         ui.close();
       }
@@ -100,41 +126,76 @@ pub fn button(
         commands,
       );
     });
+  if shown.is_none() {
+    state.opened = None;
+  }
 }
 
-fn list(ui: &mut Ui, view: &Snapshot, palette: &Palette) -> Option<Command> {
+/// The height the popup has for its rows: what the larger side of the button leaves in the
+/// window after the popup's other parts. More devices than that scroll.
+fn list_height(window: Rect, button: Rect) -> f32 {
+  let side = (button.top() - window.top()).max(window.bottom() - button.bottom());
+  let [above, below, _] = VOLUME_MARGIN;
+  let rest = 2.0 * GAP + 2.0 * (MARGIN + 1.0) + HEADING + ROW_GAP + above + VOLUME_GLYPH + below;
+  (side - rest).max(ROW)
+}
+
+/// One line that ends in an ellipsis where the room does.
+fn line(ui: &mut Ui, text: &str, font: FontId, colour: Color32) {
+  ui.add(
+    Label::new(RichText::new(text).font(font).color(colour))
+      .truncate()
+      .selectable(false),
+  );
+}
+
+fn list(
+  ui: &mut Ui,
+  view: &Snapshot,
+  palette: &Palette,
+  looking: bool,
+  room: f32,
+) -> Option<Command> {
   let heading = match &view.playback.device {
     Some(name) => format!("Playing on {name}"),
     None => "Spotify Connect".to_owned(),
   };
-  let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
-  Icon::Device.paint(
-    ui.painter(),
-    Rect::from_min_size(pos2(row.left(), row.center().y - 7.5), vec2(15.0, 15.0)),
-    palette.text_2,
-  );
-  ui.painter().text(
-    pos2(row.left() + 21.0, row.center().y),
-    Align2::LEFT_CENTER,
-    heading,
-    style::medium(11.9),
-    palette.text_2,
+  ui.allocate_ui_with_layout(
+    vec2(ui.available_width(), HEADING),
+    Layout::left_to_right(Align::Center),
+    |ui| {
+      ui.set_min_height(HEADING);
+      ui.spacing_mut().item_spacing.x = 6.0;
+      let (icon, _) = ui.allocate_exact_size(vec2(15.0, 15.0), Sense::hover());
+      Icon::Device.paint(ui.painter(), icon, palette.text_2);
+      line(ui, &heading, style::medium(11.9), palette.text_2);
+    },
   );
   if view.devices.is_empty() {
     ui.add_space(4.0);
     ui.label(
-      egui::RichText::new("No devices found")
-        .font(style::regular(12.0))
-        .color(palette.text_2),
+      RichText::new(if looking {
+        "Looking for devices\u{2026}"
+      } else {
+        "No devices found"
+      })
+      .font(style::regular(12.0))
+      .color(palette.text_2),
     );
     return None;
   }
   let mut chosen = None;
-  for device in view.devices.iter() {
-    if row_for(ui, palette, device) {
-      chosen = device.id.clone();
-    }
-  }
+  ScrollArea::vertical()
+    .id_salt("bar-device-list")
+    .max_height(room)
+    .auto_shrink([false, true])
+    .show(ui, |ui| {
+      for (index, device) in view.devices.iter().enumerate() {
+        if row_for(ui, palette, index, device) {
+          chosen = device.id.clone();
+        }
+      }
+    });
   chosen.map(|device_id| {
     Command::act(Action::TransferPlayback {
       device_id,
@@ -160,9 +221,9 @@ fn volume_row(
   let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), VOLUME_GLYPH), Sense::hover());
   let inner = Rect::from_min_max(row.min + vec2(side, 0.0), row.max - vec2(side, 0.0));
   let mut child = ui.new_child(
-    egui::UiBuilder::new()
+    UiBuilder::new()
       .max_rect(inner)
-      .layout(Layout::left_to_right(egui::Align::Center)),
+      .layout(Layout::left_to_right(Align::Center)),
   );
   child.spacing_mut().item_spacing.x = VOLUME_GAP;
   let glyph = if level == 0 {
@@ -186,9 +247,9 @@ fn volume_row(
 }
 
 /// One device; true when it was clicked.
-fn row_for(ui: &mut Ui, palette: &Palette, device: &DeviceInfo) -> bool {
+fn row_for(ui: &mut Ui, palette: &Palette, index: usize, device: &DeviceInfo) -> bool {
   let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-  let id = Id::unique(("bar-device-row", &device.id, &device.name));
+  let id = Id::unique(("bar-device-row", index, &device.id, &device.name));
   let usable = device.id.is_some();
   let response = ui.interact(
     rect,
@@ -202,11 +263,10 @@ fn row_for(ui: &mut Ui, palette: &Palette, device: &DeviceInfo) -> bool {
   let t = ui
     .ctx()
     .animate_bool_with_time(id.with("hover"), response.hovered() && usable, 0.12);
-  let painter = ui.painter().with_clip_rect(rect);
-  painter.rect_filled(
+  ui.painter().rect_filled(
     rect,
     8.0,
-    style::mix(egui::Color32::TRANSPARENT, palette.raised, t),
+    style::mix(Color32::TRANSPARENT, palette.raised, t),
   );
   let tint = if device.is_active {
     palette.highlight_text
@@ -214,35 +274,32 @@ fn row_for(ui: &mut Ui, palette: &Palette, device: &DeviceInfo) -> bool {
     palette.text_2
   };
   let dim = if usable { 1.0 } else { 0.5 };
-  Icon::Device.paint(
-    &painter,
-    Rect::from_center_size(pos2(rect.left() + 18.0, rect.center().y), vec2(20.0, 20.0)),
-    tint.gamma_multiply(dim),
+  // The glyph, "Playing" at the right end, and the name over the kind in the room between.
+  let mut row = ui.new_child(
+    UiBuilder::new()
+      .max_rect(rect.shrink2(vec2(8.0, 0.0)))
+      .layout(Layout::left_to_right(Align::Center)),
   );
-  let left = rect.left() + 38.0;
-  painter.text(
-    pos2(left, rect.center().y - 1.0),
-    Align2::LEFT_BOTTOM,
-    &device.name,
-    style::regular(14.0),
-    palette.text.gamma_multiply(dim),
-  );
-  painter.text(
-    pos2(left, rect.center().y + 1.0),
-    Align2::LEFT_TOP,
-    kind_label(&device.kind),
-    style::regular(11.2),
-    palette.text_2.gamma_multiply(dim),
-  );
-  if device.is_active {
-    painter.text(
-      pos2(rect.right() - 8.0, rect.center().y),
-      Align2::RIGHT_CENTER,
-      "Playing",
-      style::regular(11.2),
-      palette.highlight_text,
-    );
-  }
+  row.spacing_mut().item_spacing = vec2(10.0, 0.0);
+  let (icon, _) = row.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+  Icon::Device.paint(row.painter(), icon, tint.gamma_multiply(dim));
+  row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    if device.is_active {
+      line(ui, "Playing", style::regular(11.2), palette.highlight_text);
+    }
+    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+      let (name, kind) = (style::regular(14.0), style::regular(11.2));
+      let height = ui.fonts_mut(|fonts| fonts.row_height(&name) + fonts.row_height(&kind));
+      ui.add_space(((ui.available_height() - height) / 2.0).max(0.0));
+      line(ui, &device.name, name, palette.text.gamma_multiply(dim));
+      line(
+        ui,
+        &kind_label(&device.kind),
+        kind,
+        palette.text_2.gamma_multiply(dim),
+      );
+    });
+  });
   usable && response.clicked()
 }
 
@@ -302,5 +359,69 @@ mod tests {
     assert_eq!(kind_label("unknown"), "Unknown");
     assert_eq!(kind_label("toaster"), "Toaster");
     assert_eq!(kind_label(""), "");
+  }
+
+  #[test]
+  fn an_empty_list_is_looking_until_the_answer_or_the_time_is_out() {
+    let start = Instant::now();
+    let none: Arc<Vec<DeviceInfo>> = Arc::default();
+    let mut state = State::default();
+    assert!(state.looking(&none, start));
+    assert!(state.looking(&none, start + Duration::from_secs(2)));
+    // The engine answered with an empty list: a new one.
+    assert!(!state.looking(&Arc::default(), start + Duration::from_secs(2)));
+    assert!(!state.looking(&none, start + LOOKING));
+  }
+
+  #[test]
+  fn many_devices_with_long_names_stay_inside_the_window() {
+    let devices: Vec<DeviceInfo> = (0..30)
+      .map(|k| DeviceInfo {
+        id: Some(format!("d{k}")),
+        name: format!("A device with a very long name that never ends, number {k}"),
+        kind: "speaker".into(),
+        is_active: k == 0,
+        volume_percent: None,
+      })
+      .collect();
+    let view = Snapshot {
+      devices: Arc::new(devices),
+      ..Snapshot::default()
+    };
+    let ctx = egui::Context::default();
+    style::install(&ctx);
+    let window = Rect::from_min_size(egui::Pos2::ZERO, vec2(700.0, 460.0));
+    let (mut state, mut volume) = (State::default(), Volume::default());
+    let popup = Id::unique(BUTTON).with("popup");
+    Popup::open_id(&ctx, popup);
+    for _ in 0..3 {
+      let input = egui::RawInput {
+        screen_rect: Some(window),
+        ..Default::default()
+      };
+      let mut output = ctx.run_ui(input, |ui| {
+        ui.add_space(400.0);
+        ui.horizontal(|ui| {
+          ui.add_space(500.0);
+          button(
+            ui,
+            &view,
+            &mut state,
+            &mut volume,
+            &Palette::NEUTRAL,
+            Instant::now(),
+            38.0,
+            &mut Vec::new(),
+          );
+        });
+      });
+      output.textures_delta.clear();
+    }
+    let rect = ctx
+      .memory(|memory| memory.area_rect(popup))
+      .expect("the popup is drawn");
+    assert!(window.contains_rect(rect), "{rect:?}");
+    assert!((rect.width() - WIDTH).abs() < 1.5, "{rect:?}");
+    assert!(ctx.read_response(Id::unique("device-volume")).is_some());
   }
 }
