@@ -1364,3 +1364,34 @@ impl FirstFrame {
     }
   }
 }
+
+/// What the playtest (`runtime/playtest/`) drives: the window's own command dispatch, with no
+/// window on screen.
+#[cfg(test)]
+pub(crate) mod playtest_window {
+  pub(crate) use super::now::{move_commands, play_entry, remove_entry};
+  use super::*;
+
+  pub(crate) struct Clicker {
+    window: Window,
+    ctx: egui::Context,
+  }
+
+  impl Clicker {
+    pub(crate) fn new(
+      link: link::UiLink,
+      settings: Arc<settings::SettingsHandle>,
+      pages: Arc<cache::Pages>,
+    ) -> Self {
+      Clicker {
+        window: Window::new(link, Covers::off(), settings, false, Instant::now(), pages),
+        ctx: egui::Context::default(),
+      }
+    }
+
+    /// What a click sends, the way `eframe::App::update` passes it on.
+    pub(crate) fn click(&self, commands: Vec<link::Command>) {
+      self.window.dispatch(&self.ctx, commands);
+    }
+  }
+}

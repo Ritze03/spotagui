@@ -34,6 +34,9 @@ gates, the CI legs and the `gui/` and `desktop/` checks are in the root `AGENTS.
 Check a test filter ran: a filter that matches nothing still exits 0, so read the
 `N filtered out` count.
 
+Playback behaviour and delays (mixed playlists, queue, skips, context switch) have their own
+scripted test, `tools/playtest.sh`: see [playtest.md](playtest.md).
+
 ## Safety rules for running the app
 
 1. **NEVER run the `spotagui` binary bare, and never with the real engine, from an agent
