@@ -8,7 +8,7 @@
 //! egui 0.37 has no setter after `show`. The wheel's region gate lives in [`super::scroll`].
 
 use eframe::egui::scroll_area::ScrollAreaOutput;
-use eframe::egui::{Context, Id, Key, Modifiers, Popup, Pos2, Rect, ScrollArea};
+use eframe::egui::{Context, Id, Key, LayerId, Modifiers, Popup, Pos2, Rect, ScrollArea};
 
 /// A page key, as the window sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,16 +85,30 @@ fn pending_id() -> Id {
 }
 
 /// Once a frame, before the pages draw: takes the page keys out of the input (when the guard
-/// allows them) and leaves the request for the area they belong to.
+/// allows them) and leaves the request for the area they belong to. A request nobody owned in the
+/// last frame ends here: it must not move a list the pointer reaches later.
 pub fn take_keys(ctx: &Context) {
+  ctx.data_mut(|data| data.remove::<Move>(pending_id()));
   let allowed = keys_allowed(
     ctx.text_edit_focused(),
     Popup::is_any_open(ctx),
     ctx.memory(|memory| memory.top_modal_layer().is_some()),
   );
-  if !allowed {
-    return;
+  if allowed {
+    request(ctx);
   }
+}
+
+/// The same for the one scroll area of a sheet that lies over the window as the modal layer
+/// `sheet`, just before it draws: the page keys are the sheet's wherever the pointer is.
+pub fn take_sheet_keys(ctx: &Context, sheet: LayerId) {
+  let on_top = ctx.memory(|memory| memory.top_modal_layer()) == Some(sheet);
+  if on_top && keys_allowed(ctx.text_edit_focused(), Popup::is_any_open(ctx), false) {
+    request(ctx);
+  }
+}
+
+fn request(ctx: &Context) {
   let found = ctx.input_mut(|input| {
     [
       (Key::PageUp, Move::PageUp),
@@ -202,7 +216,9 @@ pub fn after(ctx: &Context, spec: Spec, rect: Rect, offset: f32, max: f32) {
   }
   tween.last = offset;
   let wants = ctx.data(|data| data.get_temp::<Move>(pending_id()));
-  if let Some(mv) = wants.filter(|_| owns_key(&spec, rect, pointer)) {
+  // Under a modal layer `take_keys` leaves no request, so one that is there is the sheet's own.
+  let sheet = ctx.memory(|memory| memory.top_modal_layer().is_some());
+  if let Some(mv) = wants.filter(|_| sheet || owns_key(&spec, rect, pointer)) {
     ctx.data_mut(|data| data.remove::<Move>(pending_id()));
     let target = key_target(mv, offset, max, rect.height(), spec.grid);
     tween.dir = if target < offset { Dir::Up } else { Dir::Down };
@@ -377,5 +393,13 @@ mod tests {
     };
     let (_, again) = page_grid(moved, 0.0, 100.0);
     assert!((again - phase).abs() < 1e-3);
+  }
+
+  #[test]
+  fn a_page_key_no_area_owned_is_gone_the_next_frame() {
+    let ctx = Context::default();
+    ctx.data_mut(|data| data.insert_temp(pending_id(), Move::PageDown));
+    take_keys(&ctx);
+    assert_eq!(ctx.data(|data| data.get_temp::<Move>(pending_id())), None);
   }
 }

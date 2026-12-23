@@ -248,6 +248,7 @@ pub fn show(
       spread: 0,
       color: Color32::BLACK,
     });
+  crate::egui_ui::pagescroll::take_sheet_keys(ctx, scrim_layer());
   let modal_id = Id::unique("prefs-sheet");
   Area::new(modal_id)
     .order(Order::Middle)
@@ -273,6 +274,10 @@ pub fn show(
   out
 }
 
+fn scrim_layer() -> LayerId {
+  LayerId::new(Order::Middle, Id::unique("prefs-scrim"))
+}
+
 /// A window-sized layer under the modal and over the window: a click that lands on it is a click
 /// beside the modal, and the pages under it never see it. It dims the window. True when that
 /// click should close the modal. It does not while a dropdown list was open at the start of the
@@ -280,16 +285,24 @@ pub fn show(
 /// (the first click only leaves the field, as Escape does, so a typed key is not thrown away by a
 /// stray click). A press that began on the modal (a slider drag) never counts: a click needs its
 /// press on the scrim.
+///
+/// It is also egui's modal layer: Tab and the arrow keys stay in the sheet and the lists of the
+/// window stop reading their keys. *Why the scrim and not the sheet:* what lies under the modal
+/// layer gets no clicks, and the scrim's own click closes the sheet. The popups, dialogs and the
+/// toast lie above it and keep working.
 fn outside_click(ctx: &Context, screen: Rect, state: &mut State) -> bool {
   let busy = Popup::is_any_open(ctx) || state.editing();
-  let scrim = Area::new(Id::unique("prefs-scrim"))
-    .order(Order::Middle)
+  let layer = scrim_layer();
+  ctx.memory_mut(|memory| memory.set_modal_layer(layer));
+  let scrim = Area::new(layer.id)
+    .order(layer.order)
     .fixed_pos(screen.min)
     .constrain(false)
     .show(ctx, |ui| {
       ui.painter()
         .rect_filled(screen, 0, Color32::from_black_alpha(0xa6));
-      ui.allocate_rect(screen, Sense::click())
+      // Clicks only: `Sense::click()` would make the scrim a Tab stop too.
+      ui.allocate_rect(screen, Sense::CLICK)
     });
   // The state of the list and the field at the press: the press itself closes the list and takes
   // the focus out of the field, before the release is seen.
@@ -424,11 +437,14 @@ fn leaf_scroll(
   out: &mut Out,
 ) {
   let leaf = state.leaf;
-  ScrollArea::vertical()
+  let area = ScrollArea::vertical()
     .id_salt(modal::scroll_id(leaf))
     .max_height(height)
-    .auto_shrink([false, false])
-    .show(ui, |ui| {
+    .auto_shrink([false, false]);
+  let ctx = ui.ctx().clone();
+  let tween = Id::unique(("prefs-scroll-tween", leaf.name()));
+  crate::egui_ui::pagescroll::run(&ctx, tween, true, None, false, area, |area| {
+    area.show(ui, |ui| {
       Frame::new()
         .inner_margin(Margin {
           left: padding as i8,
@@ -440,7 +456,8 @@ fn leaf_scroll(
           ui.set_width(width - 2.0 * padding);
           leaf_content(ui, leaf, view, state, palette, env, out);
         });
-    });
+    })
+  });
 }
 
 /// The rows of one page: where each setting lives. `Leaf::all` is the whole list, so a setting
