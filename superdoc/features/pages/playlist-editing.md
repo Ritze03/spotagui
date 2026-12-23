@@ -37,7 +37,7 @@ See [playlist-management.md](playlist-management.md) (rename, description, delet
 
 ## Own playlist table
 
-For an editable playlist in its own order with no filter (`pages/collection.rs`, `reorder` prop): dragging its rows shows an accent insertion line (`table.rs:drag_line`, edge scroll) and the drop moves them (`move_calls`: a contiguous block is one call with a guard uri; scattered rows are single moves, stopping at the first error). Rows from elsewhere insert at the line (`AddTracksAt`, split at 100). Tracks the playlist already holds are skipped with an "Already in <playlist>" toast and an "Add anyway" action; with a sort or filter a hint toast explains. Rename: click the title of an own playlist or "Rename" in its "..." menu opens `name_dialog.rs`.
+For an editable playlist in its own order with no filter (`pages/collection.rs`, `reorder` prop): dragging its rows shows an accent insertion line (`table.rs:drag_line`, edge scroll) and the drop moves them (`move_calls`: a contiguous block is one call with a guard uri; scattered rows are single moves, stopping at the first error). Rows from elsewhere insert at the line (`AddTracksAt`, split at 100). Tracks the playlist already holds are skipped with an "Already in <playlist>" toast and an "Add anyway" action; with a sort or filter a hint toast explains. Rename: click the title of a playlist the user owns (`collection.rs:can_rename`, the `owned` list; not one they may only add to, where Spotify refuses) or "Rename" in its "..." menu opens `name_dialog.rs`.
 
 ## Membership marks
 

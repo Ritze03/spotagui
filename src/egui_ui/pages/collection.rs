@@ -672,7 +672,7 @@ pub fn show(
     let renamable = matches!(page, Page::Playlist(_))
       && content
         .view()
-        .is_some_and(|view| snapshot.library.editable.contains(&view.key));
+        .is_some_and(|view| can_rename(snapshot, &view.key));
     ui.data_mut(|data| data.insert_temp(Id::unique("hero-renamable"), renamable));
     hero_ui(ui, palette, covers, &hero);
     if ui
@@ -1444,6 +1444,12 @@ fn rename_dialog(
   }
 }
 
+/// Only the user's own playlist: Spotify refuses a new name for one the user may only add to
+/// (`LibraryView::editable` holds those too).
+fn can_rename(snapshot: &Snapshot, playlist: &str) -> bool {
+  snapshot.library.owned.iter().any(|uri| uri == playlist)
+}
+
 /// The open popup, drawn above the page: the "more" menu or the playlist picker.
 fn popups(
   ui: &mut Ui,
@@ -1754,6 +1760,16 @@ mod tests {
       tracks,
       ..CollectionView::default()
     }
+  }
+
+  #[test]
+  fn only_an_own_playlist_can_be_renamed_not_one_the_user_may_only_add_to() {
+    let mut snapshot = Snapshot::default();
+    let library = Arc::make_mut(&mut snapshot.library);
+    library.editable = vec!["own".into(), "shared".into()];
+    library.owned = vec!["own".into()];
+    assert!(can_rename(&snapshot, "own"));
+    assert!(!can_rename(&snapshot, "shared"));
   }
 
   fn dragged(view: &CollectionView, rows: &[usize], own: bool) -> dnd::Tracks {
