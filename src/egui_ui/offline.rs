@@ -568,6 +568,9 @@ fn dj_scenario(value: &str) -> super::smartdj::DjView {
 
 /// The search page's request answered from the demo lists: a new query starts the page's lists
 /// over, and the kind gets its next `SEARCH_PAGE` hits (a page of 12) of the demo's 24.
+/// A search for this gets no answer the first time each kind is asked ("Try again" then does).
+const UNANSWERED_QUERY: &str = "no answer";
+
 pub fn echo_search_page(
   snapshot: &mut Snapshot,
   query: &str,
@@ -589,7 +592,8 @@ pub fn echo_search_page(
   macro_rules! fill {
     ($field:ident) => {{
       let list = &mut page.$field;
-      if list.items.len() == offset {
+      list.failed = query == UNANSWERED_QUERY && !list.failed && offset == 0;
+      if !list.failed && list.items.len() == offset {
         list.items = full
           .$field
           .items

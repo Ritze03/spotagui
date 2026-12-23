@@ -441,18 +441,12 @@ fn status<T>(
   answered: bool,
 ) {
   if answered && list.failed {
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-      quiet(ui, palette, "Spotify did not answer.");
-      ui.add_space(8.0);
-      if super::artist::link(ui, palette, "Try again") {
-        let held = list.items.len();
-        state
-          .asked
-          .retain(|(asked, offset)| !(*asked == kind && *offset >= held));
-        ui.ctx().request_repaint();
-      }
-    });
+    if no_answer(ui, palette) {
+      let held = list.items.len();
+      state
+        .asked
+        .retain(|(asked, offset)| !(*asked == kind && *offset >= held));
+    }
   } else if !list.items.is_empty() {
     if list.loading {
       ui.add_space(10.0);
@@ -464,6 +458,47 @@ fn status<T>(
   } else {
     ui.add_space(10.0);
     quiet(ui, palette, &format!("Nothing found for “{query}”."));
+  }
+}
+
+/// "Spotify did not answer." with its "Try again"; true when that was pressed.
+fn no_answer(ui: &mut Ui, palette: &Palette) -> bool {
+  ui.add_space(10.0);
+  let again = ui
+    .horizontal(|ui| {
+      quiet(ui, palette, "Spotify did not answer.");
+      ui.add_space(8.0);
+      super::artist::link(ui, palette, "Try again")
+    })
+    .inner;
+  if again {
+    ui.ctx().request_repaint();
+  }
+  again
+}
+
+/// The kinds of the mix whose first page failed: their hits are missing from it, so it cannot say
+/// that nothing was found.
+fn unanswered(view: &SearchPageView, query: &str) -> Vec<SearchKind> {
+  if view.query.as_deref() != Some(query) {
+    return Vec::new();
+  }
+  let missing = |kind: &SearchKind| match kind {
+    SearchKind::Track => view.tracks.failed && view.tracks.items.is_empty(),
+    SearchKind::Artist => view.artists.failed && view.artists.items.is_empty(),
+    SearchKind::Album => view.albums.failed && view.albums.items.is_empty(),
+    SearchKind::Playlist => view.playlists.failed && view.playlists.items.is_empty(),
+    SearchKind::Show => view.shows.failed && view.shows.items.is_empty(),
+  };
+  let kinds = Tab::All.kinds().iter().copied();
+  kinds.filter(missing).collect()
+}
+
+/// The failure line of the mix, when part of it is missing.
+fn mix_failure(ui: &mut Ui, palette: &Palette, view: &SearchPageView, state: &mut State) {
+  let missing = unanswered(view, &state.query);
+  if !missing.is_empty() && no_answer(ui, palette) {
+    state.asked.retain(|(kind, _)| !missing.contains(kind));
   }
 }
 
@@ -603,11 +638,14 @@ fn mix(
     && view.playlists.items.is_empty()
     && view.shows.items.is_empty();
   if nothing {
-    ui.add_space(10.0);
     if loading {
+      ui.add_space(10.0);
       quiet(ui, palette, "Searching Spotify…");
-    } else {
+    } else if unanswered(view, query).is_empty() {
+      ui.add_space(10.0);
       quiet(ui, palette, &format!("Nothing found for “{query}”."));
+    } else {
+      mix_failure(ui, palette, view, state);
     }
     return;
   }
@@ -658,6 +696,7 @@ fn mix(
       );
     });
   }
+  mix_failure(ui, palette, view, state);
 }
 
 #[cfg(test)]
@@ -689,6 +728,39 @@ mod tests {
     assert_eq!(Tab::Podcasts.kinds(), &[SearchKind::Show]);
     assert_eq!(Tab::default(), Tab::All);
     assert_eq!(Tab::ALL.len(), 6);
+  }
+
+  #[test]
+  fn the_mix_says_which_kinds_got_no_answer_and_asks_those_again() {
+    let mut view = view_for("daft");
+    assert!(
+      unanswered(&view, "daft").is_empty(),
+      "nothing found is an answer"
+    );
+    view.albums.failed = true;
+    view.artists.failed = true;
+    view.artists.items.push(artist("Daft Punk", "a1"));
+    let missing = unanswered(&view, "daft");
+    assert_eq!(missing, [SearchKind::Album], "the artists that came stay");
+    assert!(
+      unanswered(&view, "punk").is_empty(),
+      "another query's lists"
+    );
+    let mut asked = HashSet::new();
+    requests(&view, "daft", Tab::All, &mut asked, false);
+    asked.retain(|(kind, _)| !missing.contains(kind));
+    let again = requests(&view, "daft", Tab::All, &mut asked, false);
+    assert!(
+      matches!(
+        again.as_slice(),
+        [Command::SearchPage {
+          kind: SearchKind::Album,
+          offset: 0,
+          ..
+        }]
+      ),
+      "{again:?}"
+    );
   }
 
   #[test]

@@ -24,7 +24,7 @@
 - Songs rows use a `CollectionView` of `kind: Liked` with `from_search: true`. *Why:* the table needs a view; `Liked` makes it play the rows as listed (`PlayUris`) and show the album column, and `from_search` switches the row menu to `Place::Search` (the search-result menu) instead of "Liked Songs". The "add to playlist" button reuses the collection page's picker (`collection::State::open_picker`, `show_picker`).
 - Cards behave as elsewhere: click opens the page (`Pick::page`), play button plays the context, right-click is the [card menu](card-menu.md). An artist, album or show page opened from here carries its title and cover from the card.
 - Episodes: the engine's search has no episode type (`infra/spotify/search.rs` `type_query`), so there is no Episodes tab.
-- Empty states: "Searching Spotify…" while a list is loading or the view still answers an older query; "Nothing found for “query”." when the answer is in and empty; "Spotify did not answer." with "Try again" when a page failed.
+- Empty states: "Searching Spotify…" while a list is loading or the view still answers an older query; "Nothing found for “query”." when the answer is in and empty; "Spotify did not answer." with "Try again" when a page failed. On All it stands in place of "Nothing found", or below the kinds that did answer, and asks only the kinds that failed again (`unanswered`).
 
 ## History and the page cache
 
@@ -34,7 +34,7 @@
 
 ## Offline demo
 
-`demo::search_page_all` (24 invented hits per kind, named after the query) and `offline::echo_search_page` (a page of 12 per ask) fill the page with no engine, so Show more and the tabs can be exercised in `--offline`.
+`demo::search_page_all` (24 invented hits per kind, named after the query) and `offline::echo_search_page` (a page of 12 per ask) fill the page with no engine, so Show more and the tabs can be exercised in `--offline`. The query `no answer` fails once per kind.
 
 ## Invariants pinned by tests
 
