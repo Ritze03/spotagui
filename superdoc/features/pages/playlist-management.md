@@ -23,7 +23,7 @@ Rename a playlist, edit its description, delete it (or remove a followed one fro
 
 Confirming sends `Call::DeletePlaylist` (Spotify's one call for both delete and leave). Nothing changes on screen until Spotify has done it; a refusal says "Could not remove <name>: ..." and the playlist, its page and the window's records of it stay. *Why:* the window used to forget the playlist at the click, so a failed delete looked done until the next start. On success `runtime/playlist_edits.rs:settle` drops the pin and the playlist from the engine's lists, asks for the list again, and the window forgets it everywhere:
 
-- `pages::Pages::forget_playlist` → `nav.rs:History::forget_playlist`: (`link::Answer::Deleted`, taken by `Window::take_answers`) every history entry for that playlist is dropped and the open page steps back to the page before it (to Home when nothing is left); a page of another kind is untouched.
+- `pages::Pages::forget_playlist` → `nav.rs:History::forget_playlist`: (`link::Answer::Deleted`, taken by `Window::take_answers`) every history entry for that playlist is dropped and the open page steps back to the page before it (to Home when nothing is left); a page of another kind is untouched. Two equal steps (page and Library folders) left side by side become one. *Why:* Back must always change the page.
 - `Publisher::forget_playlist`: the recents time, the mosaic and the page-cache snapshot of that playlist, and `Membership::forget`; `edit::forget_playlist` takes it out of the window's snapshot at once (Library tree, `editable`, `owned`, `played`, Home's shelf, the open page, `cached`), so nothing flashes before the engine's refreshed list arrives (and the offline demo behaves the same).
 
 ## Icons
