@@ -475,7 +475,8 @@ pub fn save(dir: &Path, settings: &Settings) -> anyhow::Result<()> {
 /// The loaded settings plus a setter that saves in the background when something changed.
 pub struct SettingsHandle {
   dir: PathBuf,
-  current: Mutex<Settings>,
+  /// Shared with every reader: a frame reads them several times, and the remembered sorts grow.
+  current: Mutex<Arc<Settings>>,
   /// Saves run one at a time, each writing the latest value.
   saving: Mutex<()>,
   pending: AtomicUsize,
@@ -486,13 +487,13 @@ impl SettingsHandle {
     loaded.publish();
     Arc::new(SettingsHandle {
       dir,
-      current: Mutex::new(loaded),
+      current: Mutex::new(Arc::new(loaded)),
       saving: Mutex::new(()),
       pending: AtomicUsize::new(0),
     })
   }
 
-  pub fn get(&self) -> Settings {
+  pub fn get(&self) -> Arc<Settings> {
     self
       .current
       .lock()
@@ -504,11 +505,12 @@ impl SettingsHandle {
   pub fn update(self: &Arc<Self>, change: impl FnOnce(&mut Settings)) {
     {
       let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
-      let before = current.clone();
-      change(&mut current);
-      if *current == before {
+      let mut changed = Settings::clone(&current);
+      change(&mut changed);
+      if changed == **current {
         return;
       }
+      *current = Arc::new(changed);
       current.publish();
     }
     self.pending.fetch_add(1, Ordering::SeqCst);

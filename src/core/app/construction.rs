@@ -21,6 +21,8 @@ impl Default for App {
       search_liked_view: Vec::new(),
       liked_marks_view: Vec::new(),
       #[cfg(feature = "gui")]
+      liked_marks_seen: Default::default(),
+      #[cfg(feature = "gui")]
       update_status: None,
       #[cfg(feature = "gui")]
       visualizer_look: Default::default(),
@@ -54,14 +56,14 @@ impl Default for App {
       recently_played: None,
       selected_album_simplified: None,
       selected_album_full: None,
-      library: Library {
+      library: Tracked::new(Library {
         saved_tracks: ScrollableResultPages::new(),
         saved_albums: ScrollableResultPages::new(),
         saved_shows: ScrollableResultPages::new(),
         saved_artists: ScrollableResultPages::new(),
         show_episodes: ScrollableResultPages::new(),
-      },
-      liked_song_ids_set: HashSet::new(),
+      }),
+      liked_song_ids_set: Default::default(),
       liked_lookup_pending: HashSet::new(),
       liked_lookup_worker_running: false,
       liked_state_epoch: 0,

@@ -81,7 +81,7 @@ mod.rs:Window::dispatch
   [visualizer.md](../features/pages/visualizer.md)).
 - *Why a snapshot of `Arc` views:* `model.rs` says the UI only ever holds cheap `Arc` clones and
   never `App`; `Publisher` rebuilds only the views whose revision moved (`publish.rs` module
-  comment). Page views derive serde so they can be cached on disk ([page-cache](../features/shell/page-cache.md)).
+  comment) and wakes the window only when one came out different. Page views derive serde so they can be cached on disk ([page-cache](../features/shell/page-cache.md)).
 
 ## Module map: `src/egui_ui/` and the entry point
 
