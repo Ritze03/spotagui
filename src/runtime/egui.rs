@@ -298,6 +298,7 @@ async fn engine(link: EngineLink) -> Result<()> {
     Ok(lock) => lock,
     // The window stays up to say so; closing it ends the process.
     Err(e) if e.is::<instance::AlreadyRunning>() => {
+      settings.stop_saving();
       shared.update(|snapshot| snapshot.phase = Arc::new(Phase::Refused(format!("{e:#}"))));
       return Ok(());
     }

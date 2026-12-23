@@ -1,6 +1,7 @@
 //! spotagui's own settings file, `<config>/settings.yml`. Every field has a default, so a
-//! missing key, an unknown key or an older file loads. A file that cannot be parsed is set
-//! aside as `settings.yml.bad`. Saving is atomic and happens only when a value changed.
+//! missing key, an unknown key or an older file loads, and a value that does not fit its field
+//! costs that field alone. A file that cannot be read or parsed is set aside as
+//! `settings.yml.bad`. Saving is atomic and happens only when a value changed.
 //! Adding a field is one line in the `settings!` list below.
 
 // The next steps read most of these fields.
@@ -13,7 +14,7 @@ use super::pages::TrackSort;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 const FILE: &str = "settings.yml";
@@ -404,42 +405,64 @@ settings! {
   last_page: Option<Page> = None,
 }
 
-/// Reads `<dir>/settings.yml`. A missing file gives the defaults; a broken one is renamed to
-/// `settings.yml.bad` and gives the defaults too.
+/// Reads `text` as settings; a value that does not fit its field is dropped and logged, the
+/// others stay. An error only when the text is no list of keys at all.
+fn parse(text: &str) -> Result<Settings, serde_yaml::Error> {
+  let whole = match serde_yaml::from_str::<Option<Settings>>(text) {
+    // An empty file parses as nothing.
+    Ok(settings) => return Ok(settings.unwrap_or_default()),
+    Err(e) => e,
+  };
+  let Ok(serde_yaml::Value::Mapping(mut keys)) = serde_yaml::from_str(text) else {
+    return Err(whole);
+  };
+  keys.retain(|key, value| {
+    let alone = serde_yaml::Mapping::from_iter([(key.clone(), value.clone())]);
+    let read = serde_yaml::from_value::<Settings>(serde_yaml::Value::Mapping(alone));
+    if let Err(e) = &read {
+      log::warn!("[settings] {key:?} has no usable value ({e}); using its default");
+    }
+    read.is_ok()
+  });
+  serde_yaml::from_value(serde_yaml::Value::Mapping(keys))
+}
+
+/// Moves a file that gives no settings out of the way of the next save.
+fn set_aside(dir: &Path, why: &dyn std::fmt::Display) {
+  let path = dir.join(FILE);
+  let moved = std::fs::rename(&path, dir.join(format!("{FILE}.bad"))).is_ok();
+  log::warn!(
+    "[settings] {} is not valid ({why}); {} and using defaults",
+    path.display(),
+    if moved {
+      "set aside as settings.yml.bad"
+    } else {
+      "could not set it aside"
+    }
+  );
+}
+
+/// Reads `<dir>/settings.yml`. A missing file gives the defaults; one that cannot be read or
+/// parsed is renamed to `settings.yml.bad` and gives the defaults too.
 pub fn load(dir: &Path) -> Settings {
   let path = dir.join(FILE);
   let text = match std::fs::read_to_string(&path) {
     Ok(text) => text,
     Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Settings::default(),
     Err(e) => {
-      log::warn!(
-        "[settings] cannot read {}: {e}; using defaults",
-        path.display()
-      );
+      set_aside(dir, &e);
       return Settings::default();
     }
   };
-  match serde_yaml::from_str::<Option<Settings>>(&text) {
-    // An empty file parses as nothing.
-    Ok(settings) => {
-      let mut settings = settings.unwrap_or_default();
+  match parse(&text) {
+    Ok(mut settings) => {
       if let Ok(raw) = serde_yaml::from_str::<serde_yaml::Value>(&text) {
         migrate_sidebar(&mut settings, &raw);
       }
       settings
     }
     Err(e) => {
-      let bad = dir.join(format!("{FILE}.bad"));
-      let moved = std::fs::rename(&path, &bad).is_ok();
-      log::warn!(
-        "[settings] {} is not valid ({e}); {} and using defaults",
-        path.display(),
-        if moved {
-          "set aside as settings.yml.bad"
-        } else {
-          "could not set it aside"
-        }
-      );
+      set_aside(dir, &e);
       Settings::default()
     }
   }
@@ -479,6 +502,8 @@ pub struct SettingsHandle {
   /// Saves run one at a time, each writing the latest value.
   saving: Mutex<()>,
   pending: AtomicUsize,
+  /// The file belongs to another running window: changes stay in memory.
+  read_only: AtomicBool,
 }
 
 impl SettingsHandle {
@@ -489,7 +514,16 @@ impl SettingsHandle {
       current: Mutex::new(loaded),
       saving: Mutex::new(()),
       pending: AtomicUsize::new(0),
+      read_only: AtomicBool::new(false),
     })
+  }
+
+  /// This window was refused because another one runs: it writes the file no more.
+  ///
+  /// Why: every save writes the whole file from this window's copy, which would put the other
+  /// window's newer settings back.
+  pub fn stop_saving(&self) {
+    self.read_only.store(true, Ordering::SeqCst);
   }
 
   pub fn get(&self) -> Settings {
@@ -516,7 +550,10 @@ impl SettingsHandle {
     std::thread::spawn(move || {
       {
         let _one_at_a_time = this.saving.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Err(e) = save(&this.dir, &this.get()) {
+        // Asked under the lock, so a save still waiting when the refusal came writes nothing.
+        if this.read_only.load(Ordering::SeqCst) {
+          log::debug!("[settings] not saved: another window owns the file");
+        } else if let Err(e) = save(&this.dir, &this.get()) {
           log::warn!("[settings] could not save: {e:#}");
         }
       }
@@ -639,6 +676,58 @@ mod tests {
     assert_eq!(load(dir.path()), Settings::default());
     assert!(!dir.path().join(FILE).exists());
     assert!(dir.path().join("settings.yml.bad").exists());
+  }
+
+  #[test]
+  fn a_bad_value_in_any_field_costs_that_field_alone() {
+    let every = serde_yaml::to_value(Settings::default()).unwrap();
+    for key in every.as_mapping().unwrap().keys() {
+      let dir = tempfile::tempdir().unwrap();
+      let (kept, value) = if key == "viz_style" {
+        ("colouring", "off")
+      } else {
+        ("viz_style", "glow")
+      };
+      let text = format!("{kept}: {value}\n{}: {{no: such}}\n", key.as_str().unwrap());
+      std::fs::write(dir.path().join(FILE), text).unwrap();
+      let read = load(dir.path());
+      assert!(
+        read.viz_style == VizStyle::Glow || read.colouring == Colouring::Off,
+        "{key:?}"
+      );
+      assert!(!dir.path().join("settings.yml.bad").exists(), "{key:?}");
+    }
+    // The default of the field, not of its type.
+    assert_eq!(load_text("cover_cache_mb: lots\n").cover_cache_mb, 512);
+    assert_eq!(
+      load_text("colouring: rainbow\n").colouring,
+      Colouring::PlaylistFirst
+    );
+  }
+
+  #[test]
+  fn a_file_that_is_no_text_is_set_aside_and_not_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(FILE), b"viz_style: glow\n\xff\xfe").unwrap();
+    let handle = SettingsHandle::new(dir.path().to_path_buf(), load(dir.path()));
+    handle.update(|s| s.max_volume = 40);
+    handle.wait_saved();
+    let kept = std::fs::read(dir.path().join("settings.yml.bad")).unwrap();
+    assert!(kept.starts_with(b"viz_style: glow"));
+  }
+
+  #[test]
+  fn a_refused_window_changes_nothing_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let refused = SettingsHandle::new(dir.path().to_path_buf(), load(dir.path()));
+    let owner = SettingsHandle::new(dir.path().to_path_buf(), load(dir.path()));
+    owner.update(|s| s.colouring = Colouring::Off);
+    owner.wait_saved();
+    refused.stop_saving();
+    refused.update(|s| s.window_size = Some([900, 700]));
+    refused.wait_saved();
+    let read = load(dir.path());
+    assert_eq!((read.colouring, read.window_size), (Colouring::Off, None));
   }
 
   #[test]
