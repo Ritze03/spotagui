@@ -322,10 +322,12 @@ impl App {
       }
       return;
     }
-    let list = &mut self.party_seek.list;
     if self.party_session.is_none() {
+      // Smart DJ's order, started by uri alone.
+      self.sorted_learn_tracks(&tracks);
       return;
     }
+    let list = &mut self.party_seek.list;
     for track in tracks {
       if let Some(uri) = track.uri.clone() {
         list.tracks.insert(uri, track);

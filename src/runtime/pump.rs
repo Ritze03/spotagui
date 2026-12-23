@@ -22,6 +22,24 @@ pub(super) fn events_handled() -> &'static tokio::sync::Notify {
   HANDLED.get_or_init(tokio::sync::Notify::new)
 }
 
+/// Signalled when the pump's task panicked. Everything that is dispatched afterwards goes nowhere.
+#[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+pub(super) fn died() -> &'static tokio::sync::Notify {
+  static DIED: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+  DIED.get_or_init(tokio::sync::Notify::new)
+}
+
+/// Held by the pump's task: says so on `died` when a panic ends the task.
+pub(super) struct DeathWatch(pub(super) &'static tokio::sync::Notify);
+
+impl Drop for DeathWatch {
+  fn drop(&mut self) {
+    if std::thread::panicking() {
+      self.0.notify_one();
+    }
+  }
+}
+
 /// The URI a `StartPlayback` addresses: the context, or the head of the list.
 #[cfg_attr(not(feature = "tui"), allow(dead_code))]
 fn start_playback_uri(event: &IoEvent) -> Option<&str> {
@@ -121,7 +139,15 @@ pub(super) async fn start_tokio(
   let (lane_tx, lane_rx) = tokio::sync::mpsc::unbounded_channel();
   tokio::spawn(run_spotify_lane(lane_rx));
 
+  // What the event of the last round made later Soloist presses wait for; it ends with the round,
+  // whichever way the round ended.
+  #[cfg(feature = "soloist")]
+  let mut waited_for = None;
   loop {
+    #[cfg(feature = "soloist")]
+    if let Some(wait) = waited_for.take() {
+      network.app.lock().await.pump_finished(wait);
+    }
     let deferred_deadline = network.deferred_deadline();
     let io_event = tokio::select! {
       maybe_event = bridge_rx.recv() => match maybe_event {
@@ -150,6 +176,11 @@ pub(super) async fn start_tokio(
         continue;
       }
     };
+
+    #[cfg(feature = "soloist")]
+    {
+      waited_for = crate::core::app::PumpWait::of(&io_event);
+    }
 
     // Source-agnostic service events (lyrics, cover art, telemetry,
     // announcements, friends, stats/recap) only touch `App` and their own HTTP
@@ -300,6 +331,21 @@ pub(super) async fn start_tokio(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn a_panic_of_the_pumps_task_is_signalled_and_its_normal_end_is_not() {
+    let died: &'static tokio::sync::Notify = Box::leak(Box::default());
+    for panics in [false, true] {
+      let task = tokio::spawn(async move {
+        let _watch = DeathWatch(died);
+        tokio::task::yield_now().await;
+        assert!(!panics, "the pump breaks");
+      });
+      assert_eq!(task.await.is_err(), panics);
+      let signalled = futures::FutureExt::now_or_never(died.notified()).is_some();
+      assert_eq!(signalled, panics);
+    }
+  }
 
   #[test]
   fn a_bare_resume_always_has_a_taker() {

@@ -25,6 +25,8 @@ pub enum Phase {
   Refused(String),
   /// Boot or the engine failed; the text says why.
   Failed(String),
+  /// The engine ran and broke (a panic): nothing in the window works any more.
+  Crashed(String),
 }
 
 /// The key of the Local files page (`CollectionView.key`).

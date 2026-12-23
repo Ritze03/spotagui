@@ -162,6 +162,10 @@ mod settings_schema;
 mod shuffle_repeat;
 #[cfg(feature = "soloist")]
 mod soloist;
+#[cfg(feature = "soloist")]
+mod soloist_press;
+#[cfg(feature = "soloist")]
+mod soloist_restart;
 mod status;
 mod tick;
 mod track_info;
@@ -200,6 +204,8 @@ pub use search_page::*;
 pub use seek::*;
 pub use session::*;
 pub use settings_schema::*;
+#[cfg(feature = "soloist")]
+pub(crate) use soloist_press::PumpWait;
 pub use status::*;
 pub use track_info::*;
 pub use view::*;
@@ -668,6 +674,12 @@ pub struct App {
   /// frontend that pushes its changes does not wait for its next tick.
   #[cfg(feature = "soloist")]
   soloist_wake: Arc<tokio::sync::Notify>,
+  /// Pressed transports under Soloist: what they wait for in the pump, and its position's clock.
+  #[cfg(feature = "soloist")]
+  soloist_press: soloist_press::SoloistPress,
+  /// What played when Soloist went away, and the starts that wait for it to come back.
+  #[cfg(feature = "soloist")]
+  soloist_restart: soloist_restart::SoloistRestart,
   /// The librespot recovery sender while Soloist is the engine, for a switch back.
   #[cfg(feature = "soloist")]
   librespot_standby:
@@ -849,12 +861,22 @@ impl App {
 
   fn try_dispatch(&mut self, action: IoEvent) -> bool {
     // `is_loading` will be set to false again after the async action has finished in network.rs
+    #[cfg(feature = "soloist")]
+    let was_loading = self.is_loading;
     self.is_loading = true;
     #[cfg(feature = "internet-radio")]
     if action.supersedes_radio_restore() {
       self.invalidate_radio_restore();
     }
     self.mute_queue_check_for(&action);
+    // A press for Soloist goes to its socket from here, after the bookkeeping every press gets.
+    #[cfg(feature = "soloist")]
+    if self.soloist_absent_takes(&action) || self.soloist_takes(&action) {
+      self.is_loading = was_loading;
+      return true;
+    }
+    #[cfg(feature = "soloist")]
+    self.pump_took(&action);
     let Some(io_tx) = &self.io_tx else {
       return false;
     };

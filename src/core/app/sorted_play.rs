@@ -310,6 +310,51 @@ impl App {
     self.sorted_start_at(first, false);
   }
 
+  /// Plays the songs `uris` in this order from place `at` on (Smart DJ's order), every next song
+  /// chosen by the session. The upcoming rows show by name once they are read.
+  ///
+  /// Why not `PlayUris`: Soloist plays only the first song of a list with no context.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn sorted_play_uris(&mut self, uris: &[String], at: usize) {
+    self.sorted_play(SortedStart {
+      context: None,
+      tracks: uris
+        .iter()
+        .map(|uri| super::party_list::unnamed_track(uri))
+        .collect(),
+      offset: at,
+      sort: None,
+      controlled: true,
+    });
+    self.sorted_name_upcoming();
+  }
+
+  /// Asks for the names of the next rows when one of the first ten still has none. Called once per
+  /// song, so a long order costs one request (50 songs) every forty songs and none up front.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn sorted_name_upcoming(&mut self) {
+    let next = self.sorted_upcoming(PREVIEW_MAX).unwrap_or_default();
+    if next.iter().take(10).all(|(_, track)| track.id.is_some()) {
+      return;
+    }
+    let ids: Vec<String> = next
+      .iter()
+      .filter(|(_, track)| track.id.is_none())
+      .filter_map(|(_, track)| {
+        Some(
+          track
+            .uri
+            .as_deref()?
+            .strip_prefix("spotify:track:")?
+            .to_owned(),
+        )
+      })
+      .collect();
+    if !ids.is_empty() {
+      self.dispatch_without_spinner(IoEvent::GetPartyTracks(ids));
+    }
+  }
+
   /// Names for rows that were started by uri alone (a party guest's list at the host).
   pub(super) fn sorted_learn_tracks(&mut self, named: &[TrackInfo]) {
     let Some(session) = self.sorted.session.as_mut() else {
@@ -713,11 +758,13 @@ impl App {
         return;
       }
     }
+    let sound = self.soloist_position_is_sound();
     let Some(session) = self.sorted.session.as_mut() else {
       return;
     };
     session.last_remaining = obs.remaining_ms;
-    if !crate::core::mixed_plan::boundary_due(obs.remaining_ms, obs.lead_ms, obs.playing)
+    if !sound
+      || !crate::core::mixed_plan::boundary_due(obs.remaining_ms, obs.lead_ms, obs.playing)
       || session.acted_seq == Some(session.seq)
     {
       return;

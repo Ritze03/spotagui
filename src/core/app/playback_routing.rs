@@ -636,6 +636,23 @@ impl App {
     }
   }
 
+  /// Whether Soloist's position can be acted on (a song's end): not after the machine slept, until
+  /// Soloist names a place again. True where Soloist does not play.
+  pub(crate) fn soloist_position_is_sound(&self) -> bool {
+    #[cfg(feature = "soloist")]
+    {
+      !self.soloist_is_target()
+        || self
+          .soloist_link
+          .as_ref()
+          .is_none_or(|link| link.position_is_sound())
+    }
+    #[cfg(not(feature = "soloist"))]
+    {
+      true
+    }
+  }
+
   /// Whether a Spotify command goes to Soloist: its device is the active one,
   /// or no device is and Soloist is logged in.
   pub fn soloist_is_target(&self) -> bool {
@@ -691,6 +708,24 @@ impl App {
     } else if let Some(progress) = context.progress.filter(|_| polled || wrote_position) {
       self.song_progress_ms = progress.num_milliseconds().max(0) as u128;
       self.instant_since_last_current_playback_poll = Instant::now();
+    }
+  }
+
+  /// Soloist (device `id`) is gone: its playback does not run on.
+  #[cfg(feature = "soloist")]
+  pub(super) fn stop_soloists_context(&mut self, id: &str) {
+    let position = self.soloist_position_ms();
+    let Some(context) = self
+      .current_playback_context
+      .as_mut()
+      .filter(|context| context.device.id.as_deref() == Some(id))
+    else {
+      return;
+    };
+    context.is_playing = false;
+    if let Some(position) = position {
+      context.progress = Some(chrono::Duration::milliseconds(position as i64));
+      self.song_progress_ms = u128::from(position);
     }
   }
 
@@ -1174,11 +1209,7 @@ fn overlay_soloist(
   );
   let anchor = snapshot.position.filter(|_| same_item);
   if let Some(anchor) = anchor {
-    let position = if context.is_playing {
-      anchor.at(now_ms)
-    } else {
-      anchor.position_ms
-    };
+    let position = snapshot.position_at(now_ms).unwrap_or(anchor.position_ms);
     context.progress = Some(chrono::Duration::milliseconds(position as i64));
   }
   if let Some(volume) = snapshot.volume {
@@ -1758,6 +1789,27 @@ mod soloist_tests {
     context.device.name = "spotatui".to_string();
     context.is_playing = false;
     context
+  }
+
+  #[cfg(feature = "dj-core")]
+  #[test]
+  fn dj_refills_run_under_a_soloist_that_takes_the_own_queue() {
+    let (mut app, link) = app_with_soloist();
+    app.spotify_connected = true;
+    let logged_in = Event::Auth {
+      logged_in: true,
+      is_active: true,
+    };
+    app.apply_soloist_event(&link, &logged_in);
+    app.current_playback_context = Some(soloist_context());
+    assert!(app.soloist_is_target());
+    // Its own queue, whose depth nobody knows: a refill would never see itself filled.
+    assert!(app.dj_refill_paused());
+    app.enable_queue_delegation();
+    assert!(!app.dj_refill_paused());
+    // A phone has the sound.
+    app.current_playback_context = Some(make_external_context());
+    assert!(app.dj_refill_paused());
   }
 
   fn playing_state() -> Event {

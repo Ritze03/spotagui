@@ -40,7 +40,9 @@ worth knowing before adding an event:
   and otherwise re-sent on the pump's channel so the routers see it.
   A new IoEvent must be classified against all four lists. One exception skips
   the hold: while the Soloist engine is the target, the transports it serves over
-  its loopback WebSocket (`soloist_ws_transport`) go through at once.
+  its loopback WebSocket (`soloist_ws_transport`) go through at once. Most of them never reach the
+  pump at all (`core/app/soloist_press.rs`); a new event a pressed pause or Next must not overtake
+  belongs in `PumpWait::of`.
 
 ### On-demand track information and library order
 

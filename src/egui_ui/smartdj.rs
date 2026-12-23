@@ -1,21 +1,18 @@
 //! Smart DJ, the pure half: what the button shows ([`DjView`]) and the rules the engine-side
-//! driver (`runtime/smart_dj.rs`) plays by. No `App`, no I/O: chunk planning, when the next chunk
-//! is due, when a session ends, the re-plan of the remainder, and the way back to the original
+//! driver (`runtime/smart_dj.rs`) plays by. No `App`, no I/O: when the order is
+//! handed over, when a session ends, the re-plan of the remainder, and the way back to the original
 //! playlist.
 //!
 //! How it takes over without restarting the track: the playlist plays on as it is while the
 //! features are read and the order is built. At the end of a track (or on Next) the driver
-//! sends a `PlayUris` list of at most [`CHUNK`] uris that *starts with the next track*, so the
-//! current track is never restarted. Spotify plays that list through; near its last track the
-//! next chunk follows the same way.
+//! starts the *next track* of the order, so the current track is never restarted. From there the
+//! engine's list session (`App::sorted_play_uris`) plays the order through, song by song.
 
 use crate::core::smart_order::{distance, smart_order_varied, TrackFeatures, VARIETY};
 use rand::SeedableRng;
 use std::ops::Range;
 
-/// The most uris one `PlayUris` call carries.
-pub const CHUNK: usize = 100;
-/// How close to the end of a track (milliseconds left) the next chunk is sent.
+/// How close to the end of a track (milliseconds left) the order takes over.
 pub const LEAD_MS: u64 = 1500;
 /// How long nothing may play before a session counts as abandoned. Why: between two tracks the
 /// player reports no item for a moment, and a pause keeps the item, so only a real stop gets here.
@@ -187,24 +184,18 @@ pub fn start_outcome(
   }
 }
 
-/// The slice of `order` one `PlayUris` call carries when it starts at `from`.
-pub fn chunk(order: &[String], from: usize) -> &[String] {
-  let from = from.min(order.len());
-  &order[from..(from + CHUNK).min(order.len())]
-}
-
 /// What a tick does while the order plays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
   Wait,
-  /// Send the chunk that starts at `order[from]`.
+  /// Hand the order over, starting at `order[from]`.
   Issue {
     from: usize,
   },
 }
 
 /// The tick's decision: `playing` is the track on, `remaining_ms` what is left of it, `sent` the
-/// part of `order` already handed to the player. The next chunk is due when the next track is
+/// part of `order` already handed to the player. The hand-over is due when the next track is
 /// not inside what was sent, the current one is about to end and it plays (is not paused).
 pub fn step(
   order: &[String],
@@ -228,7 +219,7 @@ pub fn step(
 }
 
 /// Where Next sends the order: `Some(from)` when the next track is not inside what was sent (the
-/// driver then plays the chunk from there at once), `None` when the player's own Next does it.
+/// driver then plays the order from there at once), `None` when the player's own Next does it.
 pub fn next_from(order: &[String], playing: &str, sent: &Range<usize>) -> Option<usize> {
   let next = order.iter().position(|uri| uri == playing)? + 1;
   (next < order.len() && !sent.contains(&next)).then_some(next)
@@ -397,16 +388,6 @@ mod tests {
 
   fn uris(n: usize) -> Vec<String> {
     (0..n).map(|i| format!("spotify:track:t{i}")).collect()
-  }
-
-  #[test]
-  fn a_chunk_is_at_most_one_hundred_uris_and_never_past_the_end() {
-    let order = uris(250);
-    assert_eq!(chunk(&order, 0).len(), 100);
-    assert_eq!(chunk(&order, 200).len(), 50);
-    assert_eq!(chunk(&order, 250).len(), 0);
-    assert_eq!(chunk(&order, 999).len(), 0);
-    assert_eq!(chunk(&order, 5)[0], "spotify:track:t5");
   }
 
   #[test]

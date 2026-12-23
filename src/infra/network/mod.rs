@@ -403,6 +403,9 @@ pub enum IoEvent {
   /// Stop Soloist, then start the engine the settings name (a new engine or API key).
   #[cfg(feature = "soloist")]
   ApplyPlaybackEngine,
+  /// Start Soloist again after it gave up or could not start (a play press asked for it).
+  #[cfg(feature = "soloist")]
+  StartSoloist,
   /// A DJ tool call that needs the live Spotify client, plus the channel to
   /// answer on.
   ///
@@ -595,7 +598,7 @@ impl Network {
     #[cfg(feature = "soloist")]
     if matches!(
       io_event,
-      IoEvent::DownloadSoloist | IoEvent::ApplyPlaybackEngine
+      IoEvent::DownloadSoloist | IoEvent::ApplyPlaybackEngine | IoEvent::StartSoloist
     ) {
       return true;
     }
@@ -689,7 +692,7 @@ impl Network {
     #[cfg(feature = "soloist")]
     if matches!(
       io_event,
-      IoEvent::DownloadSoloist | IoEvent::ApplyPlaybackEngine
+      IoEvent::DownloadSoloist | IoEvent::ApplyPlaybackEngine | IoEvent::StartSoloist
     ) {
       return true;
     }
@@ -1206,6 +1209,16 @@ impl Network {
       IoEvent::ApplyPlaybackEngine => {
         crate::infra::soloist::startup::apply_engine(std::sync::Arc::clone(&self.app)).await;
       }
+      #[cfg(feature = "soloist")]
+      IoEvent::StartSoloist => {
+        let start = self.app.lock().await.soloist_asked_start();
+        if let Some(start) = start {
+          crate::infra::soloist::startup::deferred_soloist_startup(
+            std::sync::Arc::clone(&self.app),
+            start,
+          );
+        }
+      }
       #[cfg(any(feature = "mcp-server", feature = "ai-dj"))]
       IoEvent::DjToolCall(payload) => {
         let (call, responder, turn) = *payload;
@@ -1460,6 +1473,8 @@ impl Network {
         }
         continue;
       }
+      #[cfg(feature = "soloist")]
+      self.app.lock().await.pump_took(&event);
       let _ = io_tx.send(event);
     }
   }

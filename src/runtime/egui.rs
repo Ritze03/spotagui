@@ -200,6 +200,22 @@ mod args_tests {
   }
 }
 
+#[cfg(test)]
+mod crash_tests {
+  use super::*;
+
+  #[test]
+  fn a_panic_of_the_engine_shows_in_the_window_and_an_orderly_end_does_not() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let shared = egui_ui::link::Shared::new(eframe::egui::Context::default());
+    shared.update(|snapshot| snapshot.phase = Arc::new(Phase::Running));
+    run_engine(&runtime, &shared, async { Ok(()) });
+    assert_eq!(*shared.snapshot().phase, Phase::Running);
+    run_engine(&runtime, &shared, async { panic!("a tick breaks") });
+    assert!(matches!(&*shared.snapshot().phase, Phase::Crashed(_)));
+  }
+}
+
 /// Starts the engine thread. The window is already up, so nothing here delays the first frame.
 fn spawn_engine(link: EngineLink) -> Engine {
   let (stopped_tx, stopped) = mpsc::channel();
@@ -221,10 +237,7 @@ fn spawn_engine(link: EngineLink) -> Engine {
           return;
         }
       };
-      if let Err(e) = runtime.block_on(engine(link)) {
-        log::error!("{e:#}");
-        shared.update(|snapshot| snapshot.phase = Arc::new(Phase::Failed(format!("{e:#}"))));
-      }
+      run_engine(&runtime, &shared, engine(link));
       let _ = stopped_tx.send(());
       runtime.shutdown_timeout(RUNTIME_WIND_DOWN);
     });
@@ -232,6 +245,41 @@ fn spawn_engine(link: EngineLink) -> Engine {
     log::error!("could not start the engine thread: {e}");
   }
   Engine { stopped }
+}
+
+/// Runs the engine to its end, and tells the window when that was no orderly one.
+///
+/// Why: a panic went past the `Err` check, so the window looked alive and every button did
+/// nothing.
+fn run_engine(
+  runtime: &tokio::runtime::Runtime,
+  shared: &egui_ui::link::Shared,
+  engine: impl std::future::Future<Output = Result<()>>,
+) {
+  let run = std::panic::AssertUnwindSafe(|| runtime.block_on(engine));
+  match std::panic::catch_unwind(run) {
+    Ok(Ok(())) => {}
+    Ok(Err(e)) => {
+      log::error!("{e:#}");
+      shared.update(|snapshot| snapshot.phase = Arc::new(Phase::Failed(format!("{e:#}"))));
+    }
+    Err(_) => engine_crashed(shared),
+  }
+}
+
+/// The engine is gone: the window says so and its playhead stands still.
+fn engine_crashed(shared: &egui_ui::link::Shared) {
+  log::error!("spotagui's engine crashed (the panic is above and in spotatui_panic.log)");
+  shared.update(|snapshot| {
+    snapshot.phase = Arc::new(Phase::Crashed(
+      "Something inside spotagui broke, and the buttons no longer do anything. Close the window \
+       and start spotagui again. The log has the details."
+        .to_owned(),
+    ));
+    if let Some(item) = Arc::make_mut(&mut snapshot.playback).item.as_mut() {
+      item.is_playing = false;
+    }
+  });
 }
 
 /// Boot, then tick and apply commands until the window closes.
@@ -297,7 +345,7 @@ async fn engine(link: EngineLink) -> Result<()> {
   let mut driver = Driver::new(mpris, discord);
   let dj_pages = Arc::clone(&pages);
   let mut publisher = Publisher::new(Arc::clone(&shared), pages);
-  let stop = serve_until_quit(
+  let serve = serve_until_quit(
     &app,
     &mut driver,
     inbox,
@@ -305,15 +353,21 @@ async fn engine(link: EngineLink) -> Result<()> {
     &mut publisher,
     &shared,
     dj_pages,
-  )
-  .await;
+  );
+  let stop = tokio::select! {
+    stop = serve => Some(stop),
+    // Every command would go nowhere from here on: save, stop, and say so.
+    () = super::pump::died().notified() => None,
+  };
   // Save where the playhead ended and let the page writer finish before the process goes.
   publisher.finish(&*app.lock().await);
   app.lock().await.close_io_channel();
   shutdown_frontend(&app, &mut driver, history_collector, |_| {}).await;
   drop(driver);
-  if stop == Stop::Signal {
-    shared.close_window();
+  match stop {
+    Some(Stop::Signal) => shared.close_window(),
+    Some(_) => {}
+    None => engine_crashed(&shared),
   }
   Ok(())
 }

@@ -27,6 +27,37 @@ under `streaming_device_name`, and spotatui starts no librespot Spirc device.
   connect-state with `device_id=<soloist id>`, because WS `play` takes no offset;
   they pay one round trip on the serial pump. WS transports skip the 429 hold
   only while Soloist is the target (`soloist_ws_transport`).
+- **A pressed transport goes to the socket at the press** (`core/app/soloist_press.rs`): `App::dispatch`
+  does its bookkeeping (`mute_queue_check_for`) and then `soloist_takes` sends pause, a bare play,
+  next, previous and seek itself and drops the event. Only while `soloist_is_target()`; another
+  device keeps the pump. The press waits in the pump when something it must not overtake is there:
+  behind a start, a transport or a device change everything (`PumpWait::Transport`), behind an edit
+  of Spotify's queue or a mode only a Next (`PumpWait::Queue`, the hand-over comes first). The pump
+  reports each finished event (`pump_finished`); a raw send on the pump's channel calls `pump_took`.
+  The pump's handlers run the same `soloist_transport`, which does no bookkeeping, so each press
+  counts once. *Why:* the pump is serial, so a pause waited behind a page load or a slow start.
+- The pressed play state is shown at once and held up to 2 s (`SoloistLink::press`): a report that says
+  otherwise is kept back until Soloist follows or the time is up. A pause pressed while a start is on
+  its way is sent again when that song starts (`soloist_pause_catches`), only after a start of ours.
+- **When Soloist goes away** (`core/app/soloist_restart.rs`): `uninstall_soloist_link` notes the song,
+  its context and place, shows paused and stops the clock (the poll keeps it so while no Soloist
+  runs). At every login `soloist_is_back` sends the start that waited, else what played goes on at
+  its place (`position_ms` in the play body; UNVERIFIED live, so a start that begins elsewhere gets
+  one seek). It goes on by itself only within 2 minutes, not when the user paused it before or since,
+  and not when another device or player has the sound. These starts are the app's own: they end no
+  mixed or sorted list and cancel no context switch (`soloist_replay_start` too, the bookkeeping was
+  done at the press). *Why:* a crash meant silence behind a bar that still said "playing".
+- **A play press or a picked song starts Soloist again** when it gave up or never started
+  (`IoEvent::StartSoloist`, service lane); the press waits as a parked start. A start made for a
+  waiting press never asks again (`replaying`), or a start that cannot succeed would loop. The
+  crashes are counted over new starts (`Shared::exits`): after three in ten minutes a press gives one
+  try. Only a changed setup (`stop_for_restart`) clears the count. An unreachable WebSocket counts as a
+  crash and is tried again.
+- **No network at the start**: `startup::spotify_answers` asks for the session every 30 s, with a
+  message, until it is there or Soloist is no longer the engine. A Soloist that gave up while Spotify
+  could not be reached gets one more try when the session returns.
+- Every run takes the volume, the path, the name and the sound settings from the app as they are then
+  (`Config::refresh`). *Why:* a restart brought back the volume from launch, possibly much louder.
 - The Preferences maximum volume under Soloist is applied by scaling the engine volume
   (slider x cap, `egui_ui/volume.rs`), always: `volume::STREAM_METHOD` is `false`, and the
   runtime never runs the stream controller. `supervisor::spawn` starts Soloist at no more than
@@ -79,7 +110,11 @@ under `streaming_device_name`, and spotatui starts no librespot Spirc device.
   clock only while the status plays, frozen while it does not. A bare status event (`Event::Playback`)
   carries no anchor, so `apply_at` re-anchors on a pause and on a resume; an anchor stamped before
   a pause must never run on across it (the mixed playlist session cut songs a minute early that
-  way). `App::soloist_position_ms` is this value.
+  way). `App::soloist_position_ms` is this value. Buffering counts as playing for the buttons, never
+  for the clock. After a sleep of the machine (`soloist_clock_tick`: the wall clock ran ahead of the
+  running time) the anchor moves along and no boundary acts (`App::soloist_position_is_sound`)
+  until Soloist names a place. *Why:* both made a song's end look near, and the next one was started
+  too early.
 - A Soloist event that changes what a window shows (state, track, playback status, context,
   options, device) counts the display changes and signals `App::soloist_shown()` from
   `apply_soloist_event`, so the window need not wait for its tick; position and volume reports do

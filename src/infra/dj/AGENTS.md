@@ -24,7 +24,10 @@ are capped at `WRITE_BATCH`, and `remove_from_playlist` is the one
   A call whose caller already timed out (`responder.is_closed()`) runs nothing.
 - **Turn guards**: `DjTurn::is_current` requires `thinking` and a matching
   generation and turn sequence. Refills also require auto-queue on and neither
-  external Spotify Connect nor Apple Music owning playback. Only the matching
+  external Spotify Connect nor Apple Music owning playback (`dj_refill_paused`).
+  A Soloist that takes the own queue's hand-over does not pause them: the refill
+  lands in `native_queue`. One without it does, as its queue's depth is unknown
+  and a refill would repeat for ever. Only the matching
   `turn_seq` may clear `dj.thinking`. Without it, an abandoned turn clears its
   replacement's flag and the top-up fires a duplicate refill.
 - **The filter is two gates, both needed**: `resolve_suggestions` rejects on the

@@ -8,10 +8,10 @@
 //! first song of a list with no context is the repo's own finding (`sort-play.md`).
 use super::*;
 use crate::core::action::Action;
-use crate::core::app::{HandAnswer, QueueState, SortedStart};
+use crate::core::app::{HandAnswer, PumpWait, QueueState, SortedStart};
 use crate::core::test_helpers::queued_track;
 use crate::infra::network::IoEvent;
-use crate::infra::soloist::protocol::{Event, PositionAnchor, Status};
+use crate::infra::soloist::protocol::{Command, Event, PositionAnchor, Status};
 use crate::infra::soloist::SoloistLink;
 use std::sync::mpsc::Receiver;
 
@@ -48,6 +48,8 @@ struct Bench {
   app: App,
   rx: Receiver<IoEvent>,
   link: Arc<SoloistLink>,
+  /// What the app sends past the pump, straight to Soloist's socket.
+  socket: tokio::sync::mpsc::UnboundedReceiver<crate::infra::soloist::link::QueuedCommand>,
   player: State,
   cluster: State,
   /// Spotify refuses `set_queue` (403).
@@ -80,7 +82,7 @@ impl Bench {
     app.spotify_connected = true;
     app.enable_queue_delegation();
     app.keep_up_next_fresh();
-    let (link, _commands) = SoloistLink::test_pair("soloist");
+    let (link, socket) = SoloistLink::test_pair("soloist");
     app.install_soloist_link(link.clone());
     let player = State {
       now: uri("c0"),
@@ -92,6 +94,7 @@ impl Bench {
       app,
       rx,
       link,
+      socket,
       cluster: player.clone(),
       player,
       refuse: false,
@@ -203,9 +206,23 @@ impl Bench {
     self.app.mixed_tick();
     self.app.sorted_tick();
   }
+  /// What went to Soloist's socket at the press, before anything the pump still holds.
+  fn socket(&mut self) {
+    while let Ok(queued) = self.socket.try_recv() {
+      if queued.command == Command::SkipNext {
+        self.sent.push("next".into());
+        self.goes_on();
+      }
+    }
+  }
   /// The serial pump: every waiting command, in order.
   fn pump(&mut self) {
-    while let Ok(event) = self.rx.try_recv() {
+    loop {
+      self.socket();
+      let Ok(event) = self.rx.try_recv() else {
+        return;
+      };
+      let wait = PumpWait::of(&event);
       match event {
         IoEvent::AddItemToQueue(u) => {
           self.sent.push(format!("add_to_queue {}", short(&u)));
@@ -239,12 +256,14 @@ impl Bench {
           self.starts();
           self.echo();
         }
-        IoEvent::NextTrack => {
-          self.sent.push("next".into());
-          self.goes_on();
-        }
         IoEvent::GetQueue => self.fetch(),
-        _ => {}
+        event => {
+          self.app.soloist_transport(&event);
+          self.socket();
+        }
+      }
+      if let Some(wait) = wait {
+        self.app.pump_finished(wait);
       }
     }
   }
@@ -914,4 +933,21 @@ fn a_song_queued_into_our_list_on_another_device_plays_out() {
     assert_eq!(b.played.iter().filter(|name| *name == "x").count(), 1);
     assert!(b.app.sorted_order().is_some() && b.own().is_empty());
   }
+}
+
+#[test]
+fn after_a_sleep_no_song_starts_until_soloist_names_its_place() {
+  let mut b = Bench::new();
+  b.liked();
+  b.app.queue = None;
+  b.at(60_000);
+  // The machine slept: by the wall clock alone the song would be at its end.
+  b.link.clock_jumped(-119_700);
+  b.tick();
+  b.pump();
+  assert!(b.sent.is_empty(), "{:?}", b.sent);
+  b.at(SONG_MS - 300);
+  b.tick();
+  b.pump();
+  assert_eq!(b.sent, ["play b"]);
 }

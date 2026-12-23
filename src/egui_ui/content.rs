@@ -112,7 +112,7 @@ fn boot_page(ui: &mut Ui, view: &Snapshot, state: &mut State, palette: &Palette)
             }
           });
         }
-        if let Phase::Refused(text) | Phase::Failed(text) = &*view.phase {
+        if let Phase::Refused(text) | Phase::Failed(text) | Phase::Crashed(text) = &*view.phase {
           ui.add_space(8.0);
           ui.add(Label::new(RichText::new(text).color(palette.text_2)).selectable(true));
         }
@@ -210,6 +210,7 @@ pub fn connection_text(phase: &Phase, connection: &ConnectionView) -> String {
     Phase::Connecting => "Connecting…".to_owned(),
     Phase::Refused(_) => "Already running".to_owned(),
     Phase::Failed(_) => "Could not start".to_owned(),
+    Phase::Crashed(_) => "Restart spotagui".to_owned(),
     Phase::Running => match (&connection.user, connection.spotify_connected) {
       (Some(user), _) => format!("Connected as {user}"),
       (None, true) => "Connected".to_owned(),

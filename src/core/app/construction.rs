@@ -229,6 +229,10 @@ impl Default for App {
       #[cfg(feature = "soloist")]
       soloist_wake: Arc::default(),
       #[cfg(feature = "soloist")]
+      soloist_press: Default::default(),
+      #[cfg(feature = "soloist")]
+      soloist_restart: Default::default(),
+      #[cfg(feature = "soloist")]
       librespot_standby: None,
       soloist_pairing: false,
       soloist_offer: false,

@@ -44,6 +44,9 @@ struct Shared {
   running: AtomicBool,
   stop: Notify,
   link: StdMutex<Option<Arc<SoloistLink>>>,
+  /// The crashes so far. Kept over a new start, so a play press gives a Soloist that keeps
+  /// crashing one more try and not three.
+  exits: StdMutex<Vec<Instant>>,
   done: StdMutex<Option<oneshot::Receiver<()>>>,
 }
 
@@ -83,7 +86,7 @@ pub fn start(app: Arc<Mutex<App>>, config: Config) {
     *done = Some(done_rx);
   }
   tokio::spawn(async move {
-    supervise(&app, &config, &shared).await;
+    supervise(&app, config, &shared).await;
     shared.running.store(false, Ordering::SeqCst);
     let _ = done_tx.send(());
   });
@@ -97,6 +100,11 @@ fn clear_stale_stop(shared: &Shared) {
 /// A supervisor runs: it starts, watches or restarts Soloist.
 pub fn running() -> bool {
   shared().running.load(Ordering::SeqCst)
+}
+
+/// spotagui stops Soloist for good (or for a restart that is under way).
+pub(super) fn stopping() -> bool {
+  shared().shutting_down.load(Ordering::SeqCst)
 }
 
 fn shutdown_commands(is_active: bool, status: Status) -> Vec<Command> {
@@ -133,22 +141,56 @@ pub async fn stop(timeout: Duration) {
 /// `stop`, after which `start` works again; true when no supervisor runs any more.
 pub async fn stop_for_restart(timeout: Duration) -> bool {
   stop(timeout).await;
+  // The user changed something: the crashes before it say nothing about the new setup.
+  if let Ok(mut exits) = shared().exits.lock() {
+    exits.clear();
+  }
   shared().shutting_down.store(false, Ordering::SeqCst);
   !running()
 }
 
+/// Counts a crash at `now`; the wait before the next try, or `None` when it crashed too often.
+fn note_crash(shared: &Shared, now: Instant) -> Option<Duration> {
+  let mut exits = shared.exits.lock().ok()?;
+  exits.push(now);
+  process::restart_delay(&exits, now)
+}
+
+impl Config {
+  /// What a new run takes from the app as it is now: the volume and the settings may have changed
+  /// since the last one.
+  fn refresh(&mut self, app: &App) {
+    let now = super::startup::SoloistStart::from_behavior(
+      &app.user_config.behavior,
+      app.runtime_state.volume_percent,
+      None,
+      false,
+    );
+    if let Some(path) = now.soloist_path {
+      self.path = path.into();
+    }
+    self.device_name = now.device_name;
+    self.quality = now.quality;
+    self.normalize = now.normalize;
+    self.initial_volume = now.initial_volume;
+  }
+}
+
 enum Outcome {
   Exited(Exit),
+  /// It runs but cannot be reached: tried again like a crash.
+  NoWebSocket,
   Fatal(Notice),
-  Restart { reactivate: bool },
+  Restart {
+    reactivate: bool,
+  },
 }
 
 async fn notify(app: &Arc<Mutex<App>>, notice: Notice) {
   app.lock().await.soloist_notice(notice);
 }
 
-async fn supervise(app: &Arc<Mutex<App>>, config: &Config, shared: &Shared) {
-  let mut exits = Vec::new();
+async fn supervise(app: &Arc<Mutex<App>>, mut config: Config, shared: &Shared) {
   let mut retried_dir = false;
   let mut reactivate = false;
   let mut first_login = true;
@@ -156,13 +198,21 @@ async fn supervise(app: &Arc<Mutex<App>>, config: &Config, shared: &Shared) {
     if shared.shutting_down.load(Ordering::SeqCst) {
       break;
     }
-    let outcome = run_once(app, config, shared, reactivate, &mut first_login).await;
+    config.refresh(&*app.lock().await);
+    let outcome = run_once(app, &config, shared, reactivate, &mut first_login).await;
     CHILD.store(0, Ordering::Relaxed);
     match outcome {
       Outcome::Restart { reactivate: again } => reactivate = again,
       Outcome::Fatal(notice) => {
         app.lock().await.soloist_failed(Some(notice));
         break;
+      }
+      Outcome::NoWebSocket => {
+        reactivate = false;
+        warn!("soloist: its WebSocket could not be reached");
+        if !wait_after_crash(app, shared, Notice::NoWebSocket).await {
+          break;
+        }
       }
       Outcome::Exited(exit) => {
         reactivate = false;
@@ -174,7 +224,7 @@ async fn supervise(app: &Arc<Mutex<App>>, config: &Config, shared: &Shared) {
           }
           Exit::DataDirInUse if !retried_dir => {
             retried_dir = true;
-            clear_orphan(config).await;
+            clear_orphan(&config).await;
           }
           Exit::DataDirInUse => {
             app.lock().await.soloist_failed(Some(Notice::DirInUse));
@@ -182,25 +232,32 @@ async fn supervise(app: &Arc<Mutex<App>>, config: &Config, shared: &Shared) {
           }
           Exit::Crashed(code) => {
             warn!("soloist: exited with {code:?}");
-            let now = Instant::now();
-            exits.push(now);
-            let Some(delay) = process::restart_delay(&exits, now) else {
-              app.lock().await.soloist_failed(Some(Notice::KeepsExiting));
+            if !wait_after_crash(app, shared, Notice::KeepsExiting).await {
               break;
-            };
-            {
-              let mut app = app.lock().await;
-              app.soloist_starting();
-              app.soloist_notice(Notice::Restarting);
-            }
-            tokio::select! {
-              _ = tokio::time::sleep(delay) => {}
-              _ = shared.stop.notified() => break,
             }
           }
         }
       }
     }
+  }
+}
+
+/// Waits for the next try after a crash. False when there is none: it crashed too often (said with
+/// `last`), or spotagui stops it.
+async fn wait_after_crash(app: &Arc<Mutex<App>>, shared: &Shared, last: Notice) -> bool {
+  let Some(delay) = note_crash(shared, Instant::now()) else {
+    app.lock().await.soloist_failed(Some(last));
+    super::startup::start_when_spotify_returns(Arc::clone(app));
+    return false;
+  };
+  {
+    let mut app = app.lock().await;
+    app.soloist_starting();
+    app.soloist_notice(Notice::Restarting);
+  }
+  tokio::select! {
+    _ = tokio::time::sleep(delay) => true,
+    _ = shared.stop.notified() => false,
   }
 }
 
@@ -592,11 +649,11 @@ async fn run_once(
   }
   let (Some(device_id), Some(port)) = (device_id.or(file_id), port.or(file_port)) else {
     terminate(&mut child).await;
-    return Outcome::Fatal(Notice::NoWebSocket);
+    return Outcome::NoWebSocket;
   };
   let Some(socket) = connect(port).await else {
     terminate(&mut child).await;
-    return Outcome::Fatal(Notice::NoWebSocket);
+    return Outcome::NoWebSocket;
   };
   info!("soloist: running, WebSocket on port {port}");
   let (sink, mut stream) = socket.split();
@@ -668,12 +725,12 @@ async fn run_once(
             seen.logged_in = true;
             offline_pending = false;
             seed_watch = true;
-            if std::mem::take(first_login) {
-              app
-                .lock()
-                .await
-                .soloist_logged_in(config.startup_behavior, config.startup_shuffle);
-            }
+            let startup = config.startup_behavior.filter(|_| *first_login);
+            *first_login = false;
+            app
+              .lock()
+              .await
+              .soloist_logged_in(startup, config.startup_shuffle);
           }
           if seed_watch {
             if let Some(restart) = seed_new_accounts(
@@ -832,6 +889,47 @@ mod tests {
     for status in [Status::Idle, Status::Paused] {
       assert_eq!(shutdown_commands(true, status), vec![Command::Deactivate]);
     }
+  }
+
+  #[test]
+  fn a_new_run_takes_the_volume_and_the_sound_settings_of_now() {
+    let mut config = Config {
+      path: "/old/soloist".into(),
+      device_name: "old".into(),
+      key: super::super::auth::key_with(Some("secret".to_string()), None).unwrap(),
+      data_dir: "/data".into(),
+      cache_dir: "/cache".into(),
+      quality: 1,
+      normalize: false,
+      initial_volume: 80,
+      startup_behavior: None,
+      startup_shuffle: false,
+    };
+    let mut app = App::default();
+    app.runtime_state.volume_percent = 20;
+    app.user_config.behavior.normalize_volume = true;
+    app.user_config.behavior.soloist_path = None;
+    config.refresh(&app);
+    assert_eq!(config.initial_volume, 20);
+    assert!(config.normalize);
+    assert_eq!(
+      config.quality,
+      app.user_config.behavior.soloist_audio_quality.enumeration()
+    );
+    assert_eq!(config.path, PathBuf::from("/old/soloist"), "none is set");
+  }
+
+  #[test]
+  fn a_start_after_too_many_crashes_gets_one_try() {
+    let shared = Shared::default();
+    let now = Instant::now();
+    for _ in 0..3 {
+      assert!(note_crash(&shared, now).is_some());
+    }
+    assert_eq!(note_crash(&shared, now), None, "gives up");
+    // A play press started it again and it crashed at once.
+    assert_eq!(note_crash(&shared, now), None);
+    assert!(note_crash(&shared, now + Duration::from_secs(700)).is_some());
   }
 
   #[test]
