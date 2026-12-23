@@ -111,27 +111,35 @@ pub(crate) async fn fetch_features(id: &str) -> FeatureFetch {
   }
 }
 
+/// Stores the metadata answer for `uri`. Every answer ends the loading, an unreadable one as
+/// failed: while a track is loading it is not asked for again.
+fn settle_track_details(app: &mut App, uri: &str, answer: anyhow::Result<serde_json::Value>) {
+  let status = match answer.map(serde_json::from_value::<TrackDetails>) {
+    Ok(Ok(details)) => return app.set_track_details(details),
+    Ok(Err(e)) => {
+      log::warn!("unreadable track details for {uri}: {e}");
+      AudioStatus::Failed
+    }
+    Err(e) => {
+      log::debug!("track details for {uri} failed: {e:#}");
+      if is_not_found_error(&e) {
+        AudioStatus::Missing
+      } else {
+        AudioStatus::Failed
+      }
+    }
+  };
+  app.set_track_metadata_status(uri, status);
+}
+
 /// `IoEvent::GetTrackDetails`: the metadata first (shown at once), then the audio summary.
 pub(super) async fn fetch_track_details(app: Arc<Mutex<App>>, uri: String) {
   let Some(id) = track_id(&uri).map(str::to_string) else {
     return;
   };
-  match spotify_api_request_json_for(Method::GET, &format!("tracks/{id}/details"), &[], None).await
-  {
-    Ok(value) => match serde_json::from_value::<TrackDetails>(value) {
-      Ok(details) => app.lock().await.set_track_details(details),
-      Err(e) => log::warn!("unreadable track details for {uri}: {e}"),
-    },
-    Err(e) => {
-      log::debug!("track details for {uri} failed: {e:#}");
-      let status = if is_not_found_error(&e) {
-        AudioStatus::Missing
-      } else {
-        AudioStatus::Failed
-      };
-      app.lock().await.set_track_metadata_status(&uri, status);
-    }
-  }
+  let answer =
+    spotify_api_request_json_for(Method::GET, &format!("tracks/{id}/details"), &[], None).await;
+  settle_track_details(&mut *app.lock().await, &uri, answer);
   let (status, audio) = match fetch_features(&id).await {
     FeatureFetch::Found(features, source) => (
       AudioStatus::Ready,
@@ -255,6 +263,22 @@ mod tests {
     assert_eq!(track_id("spotify:track:abc"), Some("abc"));
     assert_eq!(track_id("spotify:episode:abc"), None);
     assert_eq!(track_id("spotify:track:"), None);
+  }
+
+  #[test]
+  fn an_unreadable_details_answer_is_a_failure_and_can_be_asked_for_again() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = App::new(
+      tx,
+      crate::core::user_config::UserConfig::new(),
+      Some(std::time::SystemTime::now()),
+    );
+    let uri = "spotify:track:abc";
+    app.request_track_details(uri);
+    assert_eq!(rx.try_iter().count(), 1);
+    settle_track_details(&mut app, uri, Ok(serde_json::json!({ "uri": 7 })));
+    app.request_track_details(uri);
+    assert_eq!(rx.try_iter().count(), 1, "not stuck at loading");
   }
 
   #[allow(deprecated)]
