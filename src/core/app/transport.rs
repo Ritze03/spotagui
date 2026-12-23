@@ -436,6 +436,9 @@ impl App {
     if self.sorted_transport(MixedTransport::Next) {
       return;
     }
+    if self.queue_transport_next() {
+      return;
+    }
     info!("skipping to next track");
     // A skip drops a waiting start, except one that waits for the rebuild of
     // a parked backend: the skip is refused there, unless queued items take

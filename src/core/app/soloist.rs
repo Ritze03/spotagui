@@ -127,6 +127,13 @@ impl App {
       return;
     }
     link.apply(event);
+    if let Event::Error(message) = event {
+      // Said, or a press of a button has no effect and no reason.
+      self.set_error_status_message(format!("Soloist refused: {}", message.trim()), 4);
+    }
+    if matches!(event, Event::Track { .. } | Event::State(_)) {
+      self.queue_note_report(matches!(event, Event::Track { .. }));
+    }
     let snapshot = link.snapshot();
     if snapshot.logged_in && self.soloist_pairing {
       self.set_soloist_pairing(false);

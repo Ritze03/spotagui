@@ -495,6 +495,19 @@ impl App {
     false
   }
 
+  /// Another Connect device than our own player holds the playback.
+  pub(super) fn another_device_is_active(&self) -> bool {
+    #[cfg(feature = "streaming")]
+    if self.is_native_streaming_active_for_playback() {
+      return false;
+    }
+    self
+      .current_playback_context
+      .as_ref()
+      .and_then(|context| context.device.id.as_ref())
+      .is_some_and(|id| self.native_device_id.as_ref() != Some(id))
+  }
+
   /// Whether Spotify playback is happening on an *external* Connect device
   /// (i.e. a Spotify context exists and it is not our own native streaming
   /// device). When true, `z` on a Spotify track keeps today's Web-API

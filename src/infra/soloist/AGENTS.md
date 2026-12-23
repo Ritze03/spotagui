@@ -69,7 +69,8 @@ under `streaming_device_name`, and spotatui starts no librespot Spirc device.
   (`App::native_queue`) only the head is handed to Soloist's queue (one `set_queue` entry, like librespot's), and spotagui checks
   at every track boundary that what started is what its own queue says, and starts the right track
   itself when not (`App::queue_track_started`, `core/queue_plan.rs`; details in
-  `src/infra/queue/AGENTS.md`). `soloist_queue_refused` now only refuses non-Spotify items.
+  `src/infra/queue/AGENTS.md`). An added song joins the own queue, never Soloist's directly, and an `error` event is shown as a
+  status message. `soloist_queue_refused` now only refuses non-Spotify items.
   *Why:* "Soloist sometimes has a lot of issues with the queue. So it can sync to it, but the main
   queue would be spotagui managed" (user, 2026-12-05). Whether Soloist accepts `set_queue` and keeps
   it over a new context is UNVERIFIED live.

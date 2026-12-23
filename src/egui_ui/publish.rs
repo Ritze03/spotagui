@@ -1587,7 +1587,7 @@ fn queue_view(app: &App, scanned: &[TrackInfo]) -> QueueView {
   let mut manual = app.queue_manual_count();
   let mut origin: Vec<usize> = (0..spotify.items.len()).collect();
   hide_mirrored_entries(
-    &app.delegated_queue_uris(),
+    &app.handed_queue_uris(),
     &mut spotify.items,
     &mut origin,
     &mut manual,
@@ -3740,3 +3740,7 @@ mod library_hold_tests {
     assert_eq!(top(&shared), dropped_order());
   }
 }
+
+#[cfg(all(test, feature = "soloist"))]
+#[path = "queue_tests.rs"]
+mod queue_tests;

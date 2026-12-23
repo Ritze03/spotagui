@@ -136,7 +136,7 @@ impl Default for App {
       queue_push_pending: false,
       queue_push_retries: 0,
       queue_push_settle_until: None,
-      queue_start_muted_until: None,
+      hand: queue_own::HandOver::default(),
       queue_fetch_started: None,
       up_next_after: None,
       queue_stale_retries: 0,

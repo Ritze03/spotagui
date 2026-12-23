@@ -330,19 +330,9 @@ impl App {
       self.set_status_message(self.strings().status.app.music_cannot_queue, 3);
       return false;
     }
-    // A song file plays under the window's own queue (the user's own file, or a party guest's
-    // at the host): a Spotify track waits in the own queue and starts when the file ends. Why:
-    // handed to Soloist's queue it waited unseen under the paused player, showed in no Queue
-    // tab, and played only after something else was started (a live party, the host's log).
-    let after_file = self.queue_delegation && self.active_decoded_source();
     // A Spotify track controlled on an external device has no native sink to
     // play through, so fall back to the Spotify Web-API queue.
-    if matches!(
-      crate::core::queue::queue_item_source(&uri),
-      crate::core::queue::QueueItemSource::Spotify
-    ) && self.spotify_external_device_active()
-      && !after_file
-    {
+    if self.queue_add_goes_to_the_device(&uri) {
       return self.try_dispatch(IoEvent::AddItemToQueue(uri));
     }
     // Soloist reports no track end, so nothing would take over after its current track.
@@ -371,6 +361,26 @@ impl App {
       self.dispatch(IoEvent::GetQueue);
     }
     true
+  }
+
+  /// Whether an added `uri` goes to the active device's own queue and not into the own one: a
+  /// Spotify item on another Connect device. Under the window's own queue a player that takes its
+  /// hand-over (Soloist, too) is none: the song joins the own queue, which hands it over.
+  ///
+  /// Why: sent to Soloist's queue it came back with the next queue read as "a song a phone
+  /// added". Until then it showed twice, a push in between wiped it, and Play next was last.
+  ///
+  /// A song file that plays (the user's own, or a party guest's at the host) counts the same: a
+  /// Spotify track waits in the own queue and starts when the file ends. Why: handed to Soloist's
+  /// queue it waited unseen under the paused player, showed in no Queue tab, and played only
+  /// after something else was started (a live party, the host's log).
+  pub(super) fn queue_add_goes_to_the_device(&self, uri: &str) -> bool {
+    matches!(
+      crate::core::queue::queue_item_source(uri),
+      crate::core::queue::QueueItemSource::Spotify
+    ) && self.spotify_external_device_active()
+      && !(self.queue_delegation && self.active_decoded_source())
+      && !self.queue_delegating()
   }
 
   /// The position while its URI still matches, else the first item with that
@@ -404,11 +414,9 @@ impl App {
     self.native_queue.drain(..skip);
     #[cfg(feature = "ai-dj")]
     self.dj.reset_refill_backoff();
-    // A Spotify head under a Spotify player starts as a corrective start (itself, then the
-    // context's continuation); the rest of the queue follows through the push.
+    // A Spotify head under a Spotify player is skipped to, so what runs goes on after the queue.
     if self.queue_head_is_delegated() {
-      self.start_queue_head("");
-      self.queue_push_pending = true;
+      self.queue_play_head_now();
       return;
     }
     if !self.queue_owns_playback() {
@@ -451,6 +459,7 @@ impl App {
   /// Empty the native queue; the playing slot and a suspended context stay.
   pub(crate) fn clear_native_queue(&mut self) {
     self.native_queue.clear();
+    self.queue_clears_the_group();
     self.note_user_queue_edit();
     #[cfg(feature = "ai-dj")]
     self.dj.reset_refill_backoff();

@@ -387,12 +387,7 @@ impl Driver {
           progress_ms: snapshot.progress_ms,
         });
       // The own queue: pop what started, correct a start that is not the expected entry.
-      if let Some(uri) = mark.uri.as_deref() {
-        if self.last_playback_mark.uri.as_deref() != Some(uri) {
-          let was_playing = self.last_playback_mark.uri.is_some();
-          app.queue_track_started(uri, was_playing);
-        }
-      }
+      app.queue_watch(snapshot.as_ref());
       app.flush_user_queue();
       if plan::playback_transition(&self.last_playback_mark, &mark) {
         app.request_up_next();
