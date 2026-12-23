@@ -116,6 +116,8 @@ pub(super) struct HandOver {
   place: Option<SongPlace>,
   /// The end of the playing song was acted on.
   acted: bool,
+  /// The playing song came from the own queue: the playlist around it does not hold it.
+  queued: Option<String>,
 }
 
 impl HandOver {
@@ -591,6 +593,7 @@ impl App {
     }
     let swapped = self.queue_head_was_swapped(uri);
     self.hand.seen = Some(uri.to_owned());
+    self.hand.queued = None;
     let ended =
       self.hand.place.take().is_some_and(|place| place.at_end()) || self.hand.next_was_asked();
     self.hand.next_at = None;
@@ -634,6 +637,7 @@ impl App {
       Started::Pop(at) => {
         // Only the played entry leaves: an out-of-order start must not drop the ones before it.
         self.native_queue.remove(at);
+        self.hand.queued = Some(uri.to_owned());
         if shown.is_some() || swapped {
           // Started by us, or under another uri: the player may still hold its copy.
           self.queue_group_is_unknown();
@@ -815,6 +819,37 @@ impl App {
     self.mixed_leave_own(own);
     self.context_switch = pending;
     self.queue_group_is_unknown();
+  }
+
+  /// A start of the app's own begins: it ends no list and drops no playlist to go on with.
+  #[cfg_attr(not(feature = "soloist"), allow(dead_code))]
+  pub(super) fn queue_enter_own(&mut self) -> bool {
+    std::mem::replace(&mut self.hand.own_start, true)
+  }
+
+  #[cfg_attr(not(feature = "soloist"), allow(dead_code))]
+  pub(super) fn queue_leave_own(&mut self, before: bool) {
+    self.hand.own_start = before;
+  }
+
+  /// Whether `song`, about to start again, is one of the own queue's that played inside
+  /// `context`: then it starts alone, and the playlist is noted to go on after the queue.
+  #[cfg_attr(not(feature = "soloist"), allow(dead_code))]
+  pub(super) fn queue_song_goes_on_alone(&mut self, song: &str, context: &str) -> bool {
+    if self.hand.queued.as_deref() != Some(song) {
+      return false;
+    }
+    if self.hand.resume.is_none() && self.mixed_context().is_none() && !self.sorted_runs() {
+      let next = self.queue.as_ref().and_then(|state| {
+        let mut after = state.queue.iter().skip(self.queue_manual_count);
+        after.find_map(|item| match item {
+          PlayableInfo::Track(t) => t.uri.clone().filter(|uri| uri != song),
+          PlayableInfo::Episode(_) => None,
+        })
+      });
+      self.hand.resume = next.map(|next| (context.to_owned(), next));
+    }
+    true
   }
 
   /// The own queue's Spotify song `uri` is due (it was taken off the queue) while no librespot
@@ -1000,6 +1035,11 @@ impl App {
     self.hand.next_at = None;
     self.hand.recheck_at = self.hand.recheck_at.map(|_| now);
     self.hand.retry_at = self.hand.retry_at.map(|_| now);
+  }
+
+  #[cfg(all(test, feature = "soloist"))]
+  pub(crate) fn queue_goes_back_to(&self, context: &str, song: &str) -> bool {
+    self.hand.resume == Some((context.to_owned(), song.to_owned()))
   }
 
   /// What a poll says, for the tests outside `core/app/`.

@@ -1402,6 +1402,15 @@ impl PlaybackNetwork for Network {
         {
           c.is_playing = false;
         }
+        // So does a Soloist that is not running.
+        #[cfg(feature = "soloist")]
+        if app.soloist_engine_selected()
+          && !app.soloist_engine_installed()
+          && c.device.id.is_some()
+          && c.device.id == app.native_device_id
+        {
+          c.is_playing = false;
+        }
         if !stale_api_item_for_native {
           // Cover art (Spotify album/episode image) is fetched by the shared
           // track-change detector in `core/driver/`, from the snapshot's image URL.
@@ -2000,6 +2009,14 @@ impl PlaybackNetwork for Network {
     }
     if let (Some(body), Some(start)) = (body.as_mut(), party_start) {
       with_party_start(body, start);
+    }
+    // What played before Soloist was lost goes on at its place.
+    #[cfg(feature = "soloist")]
+    if let (Some(body), Some(uris)) = (body.as_mut(), uris.as_deref()) {
+      let shown: Vec<String> = uris.iter().map(|uri| uri.uri()).collect();
+      if let Some(position_ms) = self.app.lock().await.soloist_start_place(&shown) {
+        body["position_ms"] = json!(position_ms);
+      }
     }
     // WS `play` takes no offset, so Soloist starts go over connect-state, aimed at its id.
     #[cfg(feature = "soloist")]

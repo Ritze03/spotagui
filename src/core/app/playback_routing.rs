@@ -711,6 +711,24 @@ impl App {
     }
   }
 
+  /// Soloist (device `id`) is gone: its playback does not run on.
+  #[cfg(feature = "soloist")]
+  pub(super) fn stop_soloists_context(&mut self, id: &str) {
+    let position = self.soloist_position_ms();
+    let Some(context) = self
+      .current_playback_context
+      .as_mut()
+      .filter(|context| context.device.id.as_deref() == Some(id))
+    else {
+      return;
+    };
+    context.is_playing = false;
+    if let Some(position) = position {
+      context.progress = Some(chrono::Duration::milliseconds(position as i64));
+      self.song_progress_ms = u128::from(position);
+    }
+  }
+
   /// The stream Soloist reports, worded like the Qobuz badge, while it plays for us.
   pub(crate) fn soloist_quality_label(&self) -> Option<String> {
     #[cfg(feature = "soloist")]

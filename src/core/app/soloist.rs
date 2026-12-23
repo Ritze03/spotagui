@@ -91,7 +91,8 @@ impl App {
     }
     self.native_backend_pending = false;
     self.set_soloist_pairing(false);
-    self.replay_pending_start_playback();
+    self.soloist_gave_up();
+    self.soloist_replay_start();
   }
 
   pub(crate) fn install_soloist_link(&mut self, link: Arc<crate::infra::soloist::SoloistLink>) {
@@ -102,19 +103,21 @@ impl App {
 
   pub(crate) fn uninstall_soloist_link(&mut self, link: &Arc<crate::infra::soloist::SoloistLink>) {
     if self.is_current_soloist(link) {
+      self.soloist_note_lost(link);
       self.soloist_link = None;
       self.display_revisions.bump(DisplayDomain::Playback);
     }
   }
 
-  /// The first login of this launch: the configured startup play or pause, then a parked start.
+  /// The first login of this start: the configured startup play or pause, then a parked start, or
+  /// what played before.
   pub(crate) fn soloist_logged_in(
     &mut self,
     behavior: Option<crate::core::user_config::StartupBehavior>,
     shuffle: bool,
   ) {
     self.run_spotify_startup_behavior(behavior, shuffle);
-    self.replay_pending_start_playback();
+    self.soloist_is_back();
   }
 
   pub(crate) fn apply_soloist_event(
@@ -137,6 +140,7 @@ impl App {
       self.queue_note_report(matches!(event, Event::Track { .. }));
     }
     self.soloist_pause_catches(link);
+    self.soloist_check_place(link, event);
     let snapshot = link.snapshot();
     if snapshot.logged_in && self.soloist_pairing {
       self.set_soloist_pairing(false);

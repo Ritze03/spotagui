@@ -164,6 +164,8 @@ mod shuffle_repeat;
 mod soloist;
 #[cfg(feature = "soloist")]
 mod soloist_press;
+#[cfg(feature = "soloist")]
+mod soloist_restart;
 mod status;
 mod tick;
 mod track_info;
@@ -675,6 +677,9 @@ pub struct App {
   /// Pressed transports under Soloist: what they wait for in the pump, and its position's clock.
   #[cfg(feature = "soloist")]
   soloist_press: soloist_press::SoloistPress,
+  /// What played when Soloist went away, and the starts that wait for it to come back.
+  #[cfg(feature = "soloist")]
+  soloist_restart: soloist_restart::SoloistRestart,
   /// The librespot recovery sender while Soloist is the engine, for a switch back.
   #[cfg(feature = "soloist")]
   librespot_standby:
@@ -866,7 +871,7 @@ impl App {
     self.mute_queue_check_for(&action);
     // A press for Soloist goes to its socket from here, after the bookkeeping every press gets.
     #[cfg(feature = "soloist")]
-    if self.soloist_takes(&action) {
+    if self.soloist_absent_takes(&action) || self.soloist_takes(&action) {
       self.is_loading = was_loading;
       return true;
     }
