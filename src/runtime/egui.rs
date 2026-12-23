@@ -12,6 +12,7 @@ use crate::core::action::Action;
 use crate::core::app::{App, PlaybackOwner};
 use crate::core::driver::{Driver, TickEnv, VizNeed};
 use crate::core::i18n::system_language;
+use crate::core::state::PersistedRuntimeState;
 use crate::egui_ui::cache::Outcome;
 use crate::egui_ui::publish::{Lookup, Publisher};
 use crate::egui_ui::viz::{self, Feed, BARS};
@@ -757,8 +758,13 @@ async fn serve_until_quit(
           // capped one (`egui_ui::volume`).
           let engine = app.desired_volume().min(100) as u8;
           let step = app.user_config.behavior.volume_increment;
+          // Another device's volume is no choice of the slider for what plays here.
+          let elsewhere = app.another_device_sounds();
+          egui_ui::volume::set_elsewhere(elsewhere);
           let cap = egui_ui::volume::cap();
-          volume_watch.note_action(&action, engine, step, cap, Instant::now());
+          if !elsewhere {
+            volume_watch.note_action(&action, engine, step, cap, Instant::now());
+          }
           let action = egui_ui::volume::capped_with(
             *action,
             volume_watch.slider_or(engine, cap),
@@ -1124,8 +1130,18 @@ fn sync_volume(
     }
   }
   egui_ui::volume::set_soloist(soloist);
+  let elsewhere = app.another_device_sounds();
+  egui_ui::volume::set_elsewhere(elsewhere);
   let engine = app.desired_volume().min(100) as u8;
-  if let Some(resend) = watch.resend(engine, egui_ui::volume::cap(), now) {
+  if elsewhere {
+    // A volume sent to the phone is saved as the app's own; under Soloist the next local song
+    // or Soloist run would start at it, past the maximum.
+    let own = watch.look_away(egui_ui::volume::user_cap());
+    if let Some(own) = own.filter(|own| soloist && app.runtime_state.volume_percent != *own) {
+      app.runtime_state.volume_percent = own;
+      app.schedule_state_save(PersistedRuntimeState::volume_percent(own));
+    }
+  } else if let Some(resend) = watch.resend(engine, egui_ui::volume::cap(), now) {
     app.set_volume_percent(resend);
   }
   #[cfg(all(feature = "mpris", target_os = "linux"))]

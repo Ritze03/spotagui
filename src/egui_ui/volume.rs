@@ -10,6 +10,9 @@
 //! - **By scaling the volume** (Soloist, when no stream control is found): the slider's 0..100
 //!   maps onto 0..cap of the engine volume.
 //!
+//! A phone or a speaker that plays (Spotify Connect) is not limited: the maximum is about what
+//! sounds here ([`set_elsewhere`]).
+//!
 //! Pure functions, no `egui` and no engine in them apart from the two gain setters, shared by the
 //! bar (what it shows) and the runtime (what the engine is sent).
 //!
@@ -45,6 +48,10 @@ static INTERNAL: AtomicBool = AtomicBool::new(true);
 /// Whether Soloist is the selected engine (the bar then shows the remembered slider, see [`slider`]).
 static SOLOIST: AtomicBool = AtomicBool::new(false);
 
+/// Whether another Spotify device (a phone, a speaker) has the sound: the maximum volume is about
+/// what plays here, so that device's volume is shown and sent as it is.
+static ELSEWHERE: AtomicBool = AtomicBool::new(false);
+
 /// The slider position the user chose, 0..100, [`UNKNOWN`] before the runtime knows it.
 static SLIDER: AtomicU8 = AtomicU8::new(UNKNOWN);
 const UNKNOWN: u8 = 255;
@@ -55,7 +62,7 @@ const UNKNOWN: u8 = 255;
 pub fn slider() -> Option<u8> {
   match SLIDER.load(Ordering::Relaxed) {
     UNKNOWN => None,
-    v if SOLOIST.load(Ordering::Relaxed) => Some(v),
+    v if SOLOIST.load(Ordering::Relaxed) && !elsewhere() => Some(v),
     _ => None,
   }
 }
@@ -65,13 +72,23 @@ fn publish_slider(value: u8) {
 }
 
 /// The cap the slider mapping uses right now: 100 while the player applies the cap internally
-/// (the slider and the engine volume are then the same number), the user's cap otherwise.
+/// (the slider and the engine volume are then the same number) and while another device has the
+/// sound, the user's cap otherwise.
 pub fn cap() -> u8 {
-  if INTERNAL.load(Ordering::Relaxed) {
+  if INTERNAL.load(Ordering::Relaxed) || elsewhere() {
     100
   } else {
     user_cap()
   }
+}
+
+fn elsewhere() -> bool {
+  ELSEWHERE.load(Ordering::Relaxed)
+}
+
+/// Tells whether another Spotify device has the sound; before every use of [`cap`], cheap.
+pub fn set_elsewhere(elsewhere: bool) {
+  ELSEWHERE.store(elsewhere, Ordering::Relaxed);
 }
 
 /// The maximum volume the user chose, 10 to 100, whichever way it is applied.
@@ -246,6 +263,8 @@ pub struct Watch {
   owed: bool,
   at: Option<Instant>,
   mpris: Option<u8>,
+  /// Another device had the sound at the last look.
+  away: bool,
 }
 
 impl Watch {
@@ -272,6 +291,14 @@ impl Watch {
     }
   }
 
+  /// Another device has the sound: nothing is sent to it, and the slider for what plays here is
+  /// kept for when the sound comes back. Returns the engine volume a player here has meanwhile
+  /// under the maximum `cap`, once the slider is known.
+  pub fn look_away(&mut self, cap: u8) -> Option<u8> {
+    self.away = true;
+    self.slider.map(|slider| engine_volume(slider, cap))
+  }
+
   /// Called every tick with the engine's volume `engine` and the cap in force `cap`: the engine
   /// volume to send now, if any. It keeps the engine at `engine_volume(slider, cap)`:
   ///
@@ -283,13 +310,23 @@ impl Watch {
   /// - the engine reads another value within the cap long after the last send: another client
   ///   chose it, the slider follows.
   ///
+  /// - the sound came back from another device under a cap below 100: the engine is owed the
+  ///   slider that was kept ([`Watch::look_away`]). At cap 100 the engine's own volume is read.
+  ///
   /// The first look reads the slider off the engine volume under `cap` (a saved volume above the
   /// cap reads as the slider's top and is sent down).
   pub fn resend(&mut self, engine: u8, cap: u8, now: Instant) -> Option<u8> {
     let cap = cap.clamp(MIN_CAP, 100);
     let engine = engine.min(100);
     let first = self.cap.is_none();
-    let edge = self.cap.replace(cap).is_some_and(|old| old != cap);
+    let mut edge = self.cap.replace(cap).is_some_and(|old| old != cap);
+    if std::mem::take(&mut self.away) && !edge {
+      if cap < 100 && self.slider.is_some() {
+        edge = true;
+      } else {
+        self.slider = None;
+      }
+    }
     let slider = *self.slider.get_or_insert_with(|| user_volume(engine, cap));
     publish_slider(slider);
     let wanted = engine_volume(slider, cap);
@@ -571,6 +608,29 @@ mod tests {
     // Seconds later the same reading is another client's choice.
     assert_eq!(watch.resend(20, 40, at(3000)), None);
     assert_eq!(watch.slider_or(20, 40), 50);
+  }
+
+  #[test]
+  fn another_device_is_sent_nothing_and_the_slider_comes_back_with_the_sound() {
+    let mut watch = Watch::default();
+    assert_eq!(watch.resend(20, 40, at(0)), None); // slider 50
+                                                   // A phone at 80 has the sound for a while; a player here stays at the slider under the cap.
+    assert_eq!(watch.look_away(40), Some(20));
+    // The user lowers the maximum meanwhile.
+    assert_eq!(watch.look_away(30), Some(15));
+    // Back here, still reading the phone's number: the slider's own volume is sent.
+    assert_eq!(watch.resend(80, 30, at(9000)), Some(15));
+    assert_eq!(watch.resend(15, 30, at(9100)), None);
+    assert_eq!(watch.slider_or(0, 30), 50);
+    // Below the cap too: it is not taken for a choice made elsewhere.
+    watch.look_away(30);
+    assert_eq!(watch.resend(9, 30, at(20_000)), Some(15));
+    // With no cap to keep, the engine's own volume is what the slider shows.
+    let mut watch = Watch::default();
+    assert_eq!(watch.resend(20, 100, at(0)), None);
+    watch.look_away(100);
+    assert_eq!(watch.resend(70, 100, at(100)), None);
+    assert_eq!(watch.slider_or(0, 100), 70);
   }
 
   #[test]

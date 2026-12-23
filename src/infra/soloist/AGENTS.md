@@ -61,7 +61,8 @@ under `streaming_device_name`, and spotatui starts no librespot Spirc device.
 - The Preferences maximum volume under Soloist is applied by scaling the engine volume
   (slider x cap, `egui_ui/volume.rs`), always: `volume::STREAM_METHOD` is `false`, and the
   runtime never runs the stream controller. `supervisor::spawn` starts Soloist at no more than
-  the cap (`stream_gain::start_volume`).
+  the cap (`stream_gain::start_volume`). A phone or speaker that has the sound is not capped
+  (`App::another_device_sounds`).
 - A volume change under Soloist is held at once. `App::hold_soloist_volume` (from
   `queue_api_volume`, so MPRIS `SetVolume`, the window and the keys all pass it) sends
   `SoloistLink::set_volume` straight to the socket (no pump, no tick), writes the value into
