@@ -181,21 +181,56 @@ pub struct Level {
   pub index: usize,
 }
 
-/// The level of `rows[at]`; `None` for Liked Songs and for a row that is not there.
-pub fn level_of(rows: &[Row], at: usize) -> Option<Level> {
-  let depth_of = |row: &Row| match row {
+fn depth_of(row: &Row) -> usize {
+  match row {
     Row::Liked(_) => 0,
     Row::Folder { depth, .. } | Row::Playlist { depth, .. } => *depth,
-  };
+  }
+}
+
+/// The folder row above `rows[at]` that opened its level, if any.
+fn folder_of(rows: &[Row], at: usize) -> Option<usize> {
+  let depth = depth_of(&rows[at]);
+  (0..at).rev().find(|k| depth_of(&rows[*k]) < depth)
+}
+
+/// The id of `rows[at]`: its folder, its uri, and which of the folder's rows with that uri it is.
+///
+/// Why not the uri alone: a playlist can be listed in several open folders, and egui gives the
+/// pointer to only one of two rows with the same id. Why not the row number: a drag belongs to an
+/// id, and the list can be read again (rows move) while it is under way.
+fn row_id(rows: &[Row], at: usize) -> Id {
+  let folder = folder_of(rows, at);
+  let depth = depth_of(&rows[at]);
+  let uri = rows[at].uri();
+  let twins = rows[folder.map_or(0, |folder| folder + 1)..at]
+    .iter()
+    .filter(|row| depth_of(row) == depth && row.uri() == uri)
+    .count();
+  place_id(folder.map(|folder| rows[folder].uri()), uri, twins)
+}
+
+fn place_id(folder: Option<&str>, uri: &str, twins: usize) -> Id {
+  Id::unique(("now-playlist-row", folder, uri, twins))
+}
+
+impl Level {
+  /// The [`row_id`] of the level's row `at`.
+  fn id_of(&self, at: usize) -> Option<Id> {
+    let uri = self.siblings.get(at)?;
+    let twins = self.siblings[..at].iter().filter(|s| *s == uri).count();
+    Some(place_id(self.parent.as_deref(), uri, twins))
+  }
+}
+
+/// The level of `rows[at]`; `None` for Liked Songs and for a row that is not there.
+pub fn level_of(rows: &[Row], at: usize) -> Option<Level> {
   let row = rows.get(at)?;
   if matches!(row, Row::Liked(_)) {
     return None;
   }
   let depth = depth_of(row);
-  // The folder row above that opened this level, if any.
-  let parent = (depth > 0)
-    .then(|| (0..at).rev().find(|k| depth_of(&rows[*k]) < depth))
-    .flatten();
+  let parent = folder_of(rows, at);
   let first = parent.map_or(1, |p| p + 1);
   let siblings: Vec<String> = rows[first..]
     .iter()
@@ -203,7 +238,10 @@ pub fn level_of(rows: &[Row], at: usize) -> Option<Level> {
     .filter(|r| depth_of(r) == depth)
     .map(|r| r.uri().to_owned())
     .collect();
-  let index = siblings.iter().position(|uri| uri == row.uri())?;
+  let index = rows[first..at]
+    .iter()
+    .filter(|r| depth_of(r) == depth)
+    .count();
   Some(Level {
     parent: parent.map(|p| rows[p].uri().to_owned()),
     siblings,
@@ -267,8 +305,8 @@ pub fn show(
   let rules = library_order::Rules::of(&view.library, resolved.folders_first);
   let mut hot: Option<(Option<String>, Option<String>)> = None;
   // The insertion line of the last frame: (the row it hugs, on its top edge or its bottom one).
-  let hugged: Option<(String, bool)> = ctx.data(|data| data.get_temp(line_id()));
-  let mut next_line: Option<(String, bool)> = None;
+  let hugged: Option<(Id, bool)> = ctx.data(|data| data.get_temp(line_id()));
+  let mut next_line: Option<(Id, bool)> = None;
   lists::list(
     ui,
     "now-playlists",
@@ -285,13 +323,13 @@ pub fn show(
         ui,
         palette,
         covers,
-        row,
+        (row, row_id(&rows, i)),
         (playing, takes),
         click_plays,
         &mut probe,
       );
-      if let Some((uri, top)) = &hugged {
-        if uri == row.uri() {
+      if let Some((id, top)) = &hugged {
+        if *id == row_id(&rows, i) {
           paint_line(ui, palette, probe.rect, *top);
         }
       }
@@ -339,12 +377,9 @@ pub fn show(
             match moved.spot {
               Spot::Into(_) => paint_spot(ui, palette, probe.rect, moved.spot, index),
               Spot::Gap(n) => {
-                next_line = match n
-                  .checked_sub(1)
-                  .and_then(|before| level.siblings.get(before))
-                {
-                  Some(uri) => Some((uri.clone(), false)),
-                  None => level.siblings.first().map(|uri| (uri.clone(), true)),
+                next_line = match n.checked_sub(1).and_then(|before| level.id_of(before)) {
+                  Some(id) => Some((id, false)),
+                  None => level.id_of(0).map(|id| (id, true)),
                 };
               }
             }
@@ -374,7 +409,7 @@ pub fn show(
       Some(line) if dragged.is_some() => {
         data.insert_temp(line_id(), line);
       }
-      _ => data.remove::<(String, bool)>(line_id()),
+      _ => data.remove::<(Id, bool)>(line_id()),
     };
   });
   drag_feedback(&ctx, dragged.as_deref(), hot, commands);
@@ -507,13 +542,12 @@ fn line(
   ui: &mut Ui,
   palette: &Palette,
   covers: &Covers,
-  row: &Row,
+  (row, id): (&Row, Id),
   (playing, takes): (bool, bool),
   click_plays: bool,
   probe: &mut Probe,
 ) -> Click {
   let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
-  let id = Id::unique(("now-playlist-row", row.uri()));
   let sense = if matches!(row, Row::Liked(_)) {
     Sense::click()
   } else {
@@ -802,6 +836,54 @@ mod tests {
     let top = level_of(&rows, 1).unwrap();
     assert_eq!(top.parent, None);
     assert_eq!(top.siblings.len(), library.playlists.len());
+  }
+
+  #[test]
+  fn a_playlist_listed_twice_has_a_row_of_its_own_in_each_place_whatever_else_moves() {
+    let card = |uri: &str, kind| Card {
+      kind,
+      uri: uri.into(),
+      name: uri.into(),
+      sub: String::new(),
+      image_url: None,
+      pinned: false,
+    };
+    let (a, b) = (card("fa", CardKind::Folder), card("fb", CardKind::Folder));
+    let (twin, new) = (
+      card("twin", CardKind::Playlist),
+      card("new", CardKind::Playlist),
+    );
+    let folder = |card| Row::Folder {
+      card,
+      depth: 0,
+      open: true,
+    };
+    let playlist = |card, depth| Row::Playlist { card, depth };
+    let rows = [
+      Row::Liked(1),
+      folder(&a),
+      playlist(&twin, 1),
+      folder(&b),
+      playlist(&twin, 1),
+      playlist(&twin, 0),
+      playlist(&twin, 0),
+    ];
+    let ids: Vec<Id> = (0..rows.len()).map(|at| row_id(&rows, at)).collect();
+    assert_eq!(ids.iter().collect::<HashSet<_>>().len(), rows.len());
+    let level = level_of(&rows, 6).unwrap();
+    assert_eq!((level.index, level.id_of(3)), (3, Some(ids[6])));
+    // The list is read again with a new playlist on top: a drag keeps the row it holds.
+    let read_again = [
+      Row::Liked(1),
+      playlist(&new, 0),
+      folder(&a),
+      playlist(&new, 1),
+      playlist(&twin, 1),
+      folder(&b),
+      playlist(&twin, 1),
+    ];
+    assert_eq!(row_id(&read_again, 4), ids[2]);
+    assert_eq!(row_id(&read_again, 6), ids[4]);
   }
 
   #[test]
