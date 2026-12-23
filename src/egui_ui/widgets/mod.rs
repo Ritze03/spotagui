@@ -18,7 +18,7 @@ mod svg;
 pub use button::{IconButton, Tone};
 pub use cover::{
   cover, cover_swapping, image_menu, image_open, menu_took_click, note_menu_click, open_image,
-  paint as paint_cover, paint_reveal, viewer as image_viewer,
+  paint as paint_cover, paint_reveal, viewer as image_viewer, PATIENCE,
 };
 pub use icons::Icon;
 pub use kbd::{kbd, size as kbd_size};

@@ -332,7 +332,7 @@ pub struct App {
   /// generation counter that invalidates in-flight background work.
   #[cfg(feature = "dj-core")]
   pub dj: crate::infra::dj::DjState,
-  liked_song_ids_set: HashSet<String>,
+  liked_song_ids_set: Tracked<HashSet<String>>,
   /// Liked-state lookups pending for the detached contains worker, as bare
   /// base62 track ids (deduped). The `CurrentUserSavedTracksContains` handler
   /// enqueues here instead of resolving on the serial IoEvent pump.
@@ -346,7 +346,7 @@ pub struct App {
   followed_artist_ids_set: HashSet<String>,
   saved_album_ids_set: HashSet<String>,
   saved_show_ids_set: HashSet<String>,
-  library: Library,
+  library: Tracked<Library>,
   pub playlist_offset: u32,
   // Each item carries its absolute playlist position (`page.offset + raw slot
   // index`) alongside the playable. The position is computed in the mapping
@@ -394,7 +394,7 @@ pub struct App {
   last_source_seek: Option<Instant>,
   /// Pending decoded-source seek position (throttled; drags coalesce to the last target)
   pending_source_seek: Option<u32>,
-  pub track_table: TrackTable,
+  pub track_table: Tracked<TrackTable>,
   pub episode_table_context: EpisodeTableContext,
   pub selected_show_simplified: Option<SelectedShow>,
   pub selected_show_full: Option<SelectedFullShow>,
@@ -562,6 +562,8 @@ pub struct App {
   /// The liked marks the LikedMarks revision last counted.
   #[cfg_attr(not(feature = "gui"), allow(dead_code))]
   liked_marks_view: Vec<String>,
+  #[cfg(feature = "gui")]
+  liked_marks_seen: models::LikedMarksSeen,
   /// The desktop shell's updater; `None` without one.
   #[cfg(feature = "gui")]
   update_status: Option<crate::core::update::UpdateStatus>,

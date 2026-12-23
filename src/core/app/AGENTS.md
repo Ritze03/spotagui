@@ -12,6 +12,9 @@ Rules when working in here:
   imports; all external imports live in `mod.rs`. When a type is only importable
   under a feature that does not gate the function, use a **function-local** `use`
   instead of adding a top-level import.
+- **`track_table`, `library` and `liked_song_ids_set` are `Tracked`** (`models.rs`): a mutable
+  borrow stamps them, and `note_display_changes` skips a list whose stamp stood still. Write them
+  as plain fields; do not borrow them mutably on every tick, which only makes the check slow.
 - **A private helper called from a sibling module needs `pub(super)`**; one reached
   from `tui/` or `infra/` needs `pub(crate)`. Private *fields* need nothing - they
   are declared in `mod.rs` and visible to all descendants.

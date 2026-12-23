@@ -259,6 +259,8 @@ struct Window {
   covers: Covers,
   /// The loaded settings and their setter.
   settings: Arc<settings::SettingsHandle>,
+  /// The settings the pages' remembered sorts were last taken from.
+  sorts_from: Arc<settings::Settings>,
   shell: shell::State,
   /// Decides and fades the colours the regions draw with.
   themer: theme::Themer,
@@ -346,6 +348,7 @@ impl Window {
       link,
       covers,
       settings,
+      sorts_from: saved,
       shell,
       themer: theme::Themer::new(Instant::now()),
       change: link::Change::default(),
@@ -724,9 +727,10 @@ impl eframe::App for Window {
     // The cover of the opened album, artist or playlist tints the page; Home and Library are no
     // collection, so they have none.
     let opened = pages::opened_cover(self.shell.content.pages.nav.current(), &view);
+    let settings = self.settings.get();
     let sources = theme::Sources {
-      mode: self.settings.get().colouring,
-      amount: self.settings.get().colour_amount,
+      mode: settings.colouring,
+      amount: settings.colour_amount,
       opened: opened.as_deref(),
       context: now::playing::context_cover(&view),
       track: view
@@ -736,7 +740,6 @@ impl eframe::App for Window {
         .and_then(|item| item.image_url.as_deref()),
     };
     let theme = self.themer.frame(ui.ctx(), &self.covers, sources, now);
-    let settings = self.settings.get();
     // The Local files switches: the gates the window itself asks, and the copy the engine reads.
     let switches = settings.local_switches();
     model::set_adding_local(switches.adds());
@@ -767,11 +770,11 @@ impl eframe::App for Window {
     self.shell.content.pages.library.folders_first = settings.folders_first;
     self.shell.content.pages.library.tab = settings.sidebar();
     self.shell.content.pages.library.local = switches;
-    self
-      .shell
-      .content
-      .pages
-      .set_remembered_sorts(settings.collection_sorts.clone());
+    if !Arc::ptr_eq(&self.sorts_from, &settings) {
+      let sorts = settings.collection_sorts.clone();
+      self.shell.content.pages.set_remembered_sorts(sorts);
+      self.sorts_from = Arc::clone(&settings);
+    }
     let viz = pages::VizEnv {
       slot: &self.link.shared.viz,
       style: settings.viz_style,

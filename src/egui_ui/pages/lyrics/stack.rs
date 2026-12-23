@@ -24,6 +24,8 @@ use std::sync::Arc;
 pub const GLIDE_SECONDS: f64 = 0.85;
 /// The whole stack comes and goes in this long (`.stackhost` opacity `.6s`).
 const HOST_FADE: f32 = 0.6;
+/// The most one frame moves the waiting dots: a pause or a hidden window is no jump.
+const MAX_DOTS_STEP: f64 = 0.1;
 /// `.sl{line-height:1.2}`.
 pub const LINE_HEIGHT: f32 = 1.2;
 /// The neighbours: `fp = fs * .72`, at half opacity; the gap between lines is `fs * .28`.
@@ -232,6 +234,9 @@ pub struct Stack {
   last_quad: Option<Quad>,
   /// The stack is wanted and the lyrics are synced (it fades with this).
   shown: bool,
+  /// The clock the waiting dots breathe on: it stands while the music is paused.
+  dots_clock: f64,
+  last_time: Option<f64>,
 }
 
 impl Stack {
@@ -393,9 +398,13 @@ impl Stack {
       q.dots,
       GLIDE_SECONDS as f32,
     );
+    let playing = view.is_playing();
+    if let Some(last) = self.last_time.replace(time).filter(|_| playing) {
+      self.dots_clock += (time - last).clamp(0.0, MAX_DOTS_STEP);
+    }
     if dots > 0.0 {
       for k in 0..3 {
-        let phase = (time - 0.4 * k as f64) / 3.2;
+        let phase = (self.dots_clock - 0.4 * k as f64) / 3.2;
         let breath = 0.18 + 0.52 * (0.5 - 0.5 * (phase * std::f64::consts::TAU).cos()) as f32;
         painter.circle_filled(
           centre + vec2((k as f32 - 1.0) * 21.0, 0.0),
@@ -403,7 +412,8 @@ impl Stack {
           Color32::WHITE.gamma_multiply(breath * dots * fade),
         );
       }
-      moving = true;
+      // Paused means still: the dots hold, and only a fade that is under way finishes.
+      moving |= playing || dots < 1.0;
     }
     moving
   }

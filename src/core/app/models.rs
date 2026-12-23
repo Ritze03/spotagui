@@ -60,6 +60,62 @@ pub struct TrackTable {
   pub context: Option<TrackTableContext>,
 }
 
+/// A value that says cheaply whether it may have changed since it was last looked at: every
+/// mutable borrow gives it a new stamp, so no writer has to report its change and none can forget
+/// to. Two equal stamps mean the same content; a new one only means "look again".
+pub struct Tracked<T> {
+  value: T,
+  stamp: u64,
+}
+
+impl<T> Tracked<T> {
+  pub fn new(value: T) -> Self {
+    Tracked {
+      value,
+      stamp: next_stamp(),
+    }
+  }
+
+  pub fn stamp(&self) -> u64 {
+    self.stamp
+  }
+}
+
+/// Unique in the process, so a value that was swapped for another one never repeats a stamp.
+fn next_stamp() -> u64 {
+  static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+  LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+impl<T: Default> Default for Tracked<T> {
+  fn default() -> Self {
+    Tracked::new(T::default())
+  }
+}
+
+impl<T> std::ops::Deref for Tracked<T> {
+  type Target = T;
+  fn deref(&self) -> &T {
+    &self.value
+  }
+}
+
+impl<T> std::ops::DerefMut for Tracked<T> {
+  fn deref_mut(&mut self) -> &mut T {
+    self.stamp = next_stamp();
+    &mut self.value
+  }
+}
+
+/// What the liked marks were last computed from: the stamps of the long lists (the track table,
+/// the library with Liked Songs, the liked ids), and the liked ids among the short ones.
+#[cfg(feature = "gui")]
+#[derive(Default, PartialEq)]
+pub(super) struct LikedMarksSeen {
+  stamps: [u64; 3],
+  short: Vec<String>,
+}
+
 /// The track table as the TrackTable revision last counted it.
 #[derive(Default)]
 pub struct TrackTableView {
@@ -71,6 +127,8 @@ pub struct TrackTableView {
   pub positions: Option<Vec<usize>>,
   /// The seed track id when the rows are that track's recommendations.
   pub radio: Option<String>,
+  /// The table's stamp these rows were taken at.
+  pub(super) stamp: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -156,6 +214,29 @@ impl App {
   /// The liked track ids among the track table, the album page, the artist's top
   /// tracks, recently played and Liked Songs, sorted.
   pub(crate) fn visible_liked_ids(&self) -> Vec<String> {
+    let liked: std::collections::BTreeSet<&String> = self
+      .track_table
+      .tracks
+      .iter()
+      .chain(
+        self
+          .library
+          .saved_tracks
+          .pages
+          .iter()
+          .flat_map(|page| &page.items),
+      )
+      .chain(self.short_list_tracks())
+      .filter_map(|track| track.id.as_ref())
+      .filter(|id| self.liked_song_ids_set.contains(*id))
+      .collect();
+    liked.into_iter().cloned().collect()
+  }
+
+  /// The rows of the lists that are never long: the album page, the artist's top tracks and
+  /// recently played.
+  #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+  fn short_list_tracks(&self) -> impl Iterator<Item = &TrackInfo> {
     let album: &[TrackInfo] = match self.album_table_context {
       AlbumTableContext::Full => self
         .selected_album_full
@@ -166,25 +247,10 @@ impl App {
         .as_ref()
         .map_or(&[], |selected| &selected.tracks.items),
     };
-    let liked: std::collections::BTreeSet<&String> = self
-      .track_table
-      .tracks
+    album
       .iter()
-      .chain(album)
       .chain(self.artist.iter().flat_map(|artist| &artist.top_tracks))
       .chain(self.recently_played.iter().flat_map(|page| &page.items))
-      .chain(
-        self
-          .library
-          .saved_tracks
-          .pages
-          .iter()
-          .flat_map(|page| &page.items),
-      )
-      .filter_map(|track| track.id.as_ref())
-      .filter(|id| self.liked_song_ids_set.contains(*id))
-      .collect();
-    liked.into_iter().cloned().collect()
   }
 
   /// Bump LikedMarks when the liked state of a visible row changes.
@@ -192,6 +258,25 @@ impl App {
   pub(super) fn note_liked_marks_changes(&mut self) {
     #[cfg(feature = "gui")]
     {
+      // Runs on every tick and after every action: the long lists are only read again when one of
+      // them may have changed.
+      let seen = LikedMarksSeen {
+        stamps: [
+          self.track_table.stamp(),
+          self.library.stamp(),
+          self.liked_song_ids_set.stamp(),
+        ],
+        short: self
+          .short_list_tracks()
+          .filter_map(|track| track.id.as_ref())
+          .filter(|id| self.liked_song_ids_set.contains(*id))
+          .cloned()
+          .collect(),
+      };
+      if seen == self.liked_marks_seen {
+        return;
+      }
+      self.liked_marks_seen = seen;
       let liked = self.visible_liked_ids();
       if liked != self.liked_marks_view {
         self.liked_marks_view = liked;
@@ -231,29 +316,33 @@ impl App {
     let has_more = self.track_table_has_more_rows();
     let positions = match self.track_table.context {
       Some(TrackTableContext::MyPlaylists | TrackTableContext::PlaylistSearch) if uri.is_some() => {
-        self.playlist_track_positions.clone()
+        self.playlist_track_positions.as_ref()
       }
       _ => None,
     };
     let radio = match self.track_table.context {
-      Some(TrackTableContext::RecommendedTracks) => self.radio_seed_id.clone(),
+      Some(TrackTableContext::RecommendedTracks) => self.radio_seed_id.as_ref(),
       _ => None,
     };
+    let stamp = self.track_table.stamp();
     let view = &self.track_table_view;
     if view.uri == uri
       && view.has_more == has_more
-      && view.positions == positions
-      && view.radio == radio
-      && view.tracks == self.track_table.tracks
+      && view.positions.as_ref() == positions
+      && view.radio.as_ref() == radio
+      // The rows are compared only when something borrowed the table to write it.
+      && (view.stamp == stamp || view.tracks == self.track_table.tracks)
     {
+      self.track_table_view.stamp = stamp;
       return;
     }
     self.track_table_view = TrackTableView {
       uri,
       tracks: self.track_table.tracks.clone(),
       has_more,
-      positions,
-      radio,
+      positions: positions.cloned(),
+      radio: radio.cloned(),
+      stamp,
     };
     self.display_revisions.bump(DisplayDomain::TrackTable);
   }
@@ -440,5 +529,131 @@ mod tests {
       app.display_revisions().get(DisplayDomain::Search),
       before + 1
     );
+  }
+
+  /// A playlist of `rows` songs in the table and `likes` loaded Liked Songs, all counted once.
+  #[cfg(feature = "gui")]
+  fn app_with_lists(rows: usize, likes: usize) -> App {
+    let mut app = App::default();
+    let track = |n: usize| TrackInfo {
+      id: Some(format!("{n:022}")),
+      ..crate::core::test_helpers::queued_track(&format!("spotify:track:{n:022}"), "A Song")
+    };
+    app.set_track_table(
+      (0..rows).map(track).collect(),
+      TrackTableContext::MyPlaylists,
+    );
+    app.playlist_track_table_id = rspotify::model::PlaylistId::from_id("a").ok();
+    app.playlist_track_positions = Some((0..rows).collect());
+    app.library.saved_tracks.pages = vec![Paged {
+      items: (0..likes).map(track).collect(),
+      total: likes as u32,
+      ..Default::default()
+    }];
+    *app.liked_song_ids_set_mut() = (0..likes).map(|n| format!("{n:022}")).collect();
+    app.note_display_changes();
+    app
+  }
+
+  #[cfg(feature = "gui")]
+  #[test]
+  fn every_way_to_write_a_list_moves_its_revision_and_a_quiet_tick_moves_none() {
+    let mut app = app_with_lists(3, 3);
+    let revisions = |app: &mut App| {
+      app.note_display_changes();
+      let revisions = app.display_revisions();
+      [DisplayDomain::TrackTable, DisplayDomain::LikedMarks].map(|domain| revisions.get(domain))
+    };
+    let mut last = revisions(&mut app);
+    assert_eq!(revisions(&mut app), last, "nothing new");
+    type Write = fn(&mut App);
+    // [moves the table, moves the liked marks]
+    let writes: [(&str, Write, [bool; 2]); 9] = [
+      (
+        "in place",
+        |app| app.track_table.tracks[0].name.push('!'),
+        [true, false],
+      ),
+      (
+        "appended",
+        |app| {
+          let track = app.track_table.tracks[0].clone();
+          app.track_table.tracks.push(track);
+        },
+        [true, false],
+      ),
+      (
+        "borrowed, unchanged",
+        |app| {
+          let _ = app.track_table.tracks.iter_mut().count();
+        },
+        [false, false],
+      ),
+      (
+        "unliked",
+        |app| {
+          app.liked_song_ids_set_mut().remove(&format!("{:022}", 1));
+        },
+        [false, true],
+      ),
+      (
+        "liked",
+        |app| {
+          app.liked_song_ids_set_mut().insert(format!("{:022}", 1));
+        },
+        [false, true],
+      ),
+      (
+        "positions",
+        |app| app.playlist_track_positions = Some(vec![7]),
+        [true, false],
+      ),
+      (
+        "taken away",
+        |app| {
+          let _ = std::mem::take(&mut app.track_table);
+        },
+        [true, false],
+      ),
+      (
+        "liked songs dropped",
+        |app| app.saved_tracks_mut().pages.clear(),
+        [false, true],
+      ),
+      (
+        "history",
+        |app| {
+          let track = TrackInfo {
+            id: Some(format!("{:022}", 2)),
+            ..crate::core::test_helpers::queued_track("spotify:track:x", "A Song")
+          };
+          app.recently_played = Some(CursorPaged {
+            items: vec![track],
+            ..Default::default()
+          });
+        },
+        [false, true],
+      ),
+    ];
+    for (name, write, moves) in writes {
+      write(&mut app);
+      let now = revisions(&mut app);
+      assert_eq!([now[0] != last[0], now[1] != last[1]], moves, "{name}");
+      last = now;
+    }
+  }
+
+  /// What a tick with nothing new costs: `cargo test ... quiet_tick -- --ignored --nocapture`.
+  #[cfg(feature = "gui")]
+  #[test]
+  #[ignore = "a measurement, not a check"]
+  fn the_cost_of_a_quiet_tick_with_long_lists() {
+    let mut app = app_with_lists(5_000, 5_000);
+    let runs = 50;
+    let began = std::time::Instant::now();
+    for _ in 0..runs {
+      app.note_display_changes();
+    }
+    println!("quiet tick: {:?}", began.elapsed() / runs);
   }
 }

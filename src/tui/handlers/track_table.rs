@@ -254,7 +254,7 @@ fn jump_to_end(app: &mut App) {
 }
 
 fn on_enter(app: &mut App) {
-  let TrackTable { context, tracks } = &app.track_table;
+  let TrackTable { context, tracks } = &*app.track_table;
   let selected_index = &app.view.track_table_index;
   if let Some(context) = &context {
     match context {

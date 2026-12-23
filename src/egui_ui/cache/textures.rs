@@ -13,13 +13,18 @@ use eframe::egui::{self, Color32};
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// At most this many covers load (fetch, decode) at a time.
 const WORKERS: usize = 4;
 /// A cover that failed to load is not requested again for this long.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
+/// A waiting job is dropped when its cover was not asked for in this many frames: it has left the
+/// screen. Counted in frames, not time, so a still window (which draws none) drops nothing.
+const FRESH_FRAMES: u64 = 4;
+/// The frame of a job that waits whether or not anything asks for it again.
+const KEEP: u64 = u64::MAX;
 
 /// The sizes a cover is kept at: the edge in pixels is the largest display size of the bucket
 /// at 2x, so one cover is never held at ten sizes.
@@ -131,6 +136,10 @@ struct Job {
   url: String,
   size: Size,
   key: Key,
+  /// The frame that last asked for it ([`KEEP`] for one nobody asks for twice), and its place in
+  /// the order of first asking.
+  asked: u64,
+  order: u64,
   /// Extract the cover's palette instead of making a texture.
   palette: bool,
   /// Make the lyrics backdrop (the cover, shrunk and blurred) instead of the plain texture.
@@ -150,13 +159,66 @@ fn backdrop_key(url: &str) -> Key {
   fnv1a(url.as_bytes()) ^ 0x6261_636b_6472_6f70
 }
 
+/// The jobs no worker has taken yet.
+#[derive(Default)]
+struct Waiting {
+  jobs: HashMap<Key, Job>,
+  asked_so_far: u64,
+}
+
+impl Waiting {
+  fn add(&mut self, mut job: Job) {
+    self.asked_so_far += 1;
+    job.order = self.asked_so_far;
+    self.jobs.insert(job.key, job);
+  }
+
+  /// `key` is asked for again in `frame`; no news for a job a worker has.
+  fn ask_again(&mut self, key: Key, frame: u64) {
+    if let Some(job) = self.jobs.get_mut(&key) {
+      job.asked = job.asked.max(frame);
+    }
+  }
+
+  /// The job to do next at `frame`: the one asked for last, and of one frame's the first (a list
+  /// asks from the top down). Jobs nobody asks for any more are dropped; their keys come back in
+  /// the second place, so they can be asked for again.
+  fn take(&mut self, frame: u64) -> (Option<Job>, Vec<Key>) {
+    let dropped: Vec<Key> = self
+      .jobs
+      .values()
+      .filter(|job| job.asked.saturating_add(FRESH_FRAMES) < frame)
+      .map(|job| job.key)
+      .collect();
+    for key in &dropped {
+      self.jobs.remove(key);
+    }
+    let next = self
+      .jobs
+      .values()
+      .max_by_key(|job| (job.asked, std::cmp::Reverse(job.order)))
+      .map(|job| job.key);
+    (next.and_then(|key| self.jobs.remove(&key)), dropped)
+  }
+}
+
 struct State {
   store: TextureStore<Key, egui::TextureHandle>,
   palettes: HashMap<Key, Palette>,
   /// The mean colour of each finished backdrop, made with it (see `Covers::backdrop_mean`).
   means: HashMap<Key, Color32>,
+  /// Every key with a job, waiting or at a worker.
   inflight: HashSet<Key>,
+  waiting: Waiting,
   failed: HashMap<Key, Instant>,
+}
+
+impl State {
+  /// How long the back-off of a cover that failed still lasts; `None` when it may be asked for.
+  fn rest(&self, key: Key) -> Option<Duration> {
+    let rest = RETRY_AFTER.checked_sub(self.failed.get(&key)?.elapsed())?;
+    (!rest.is_zero()).then_some(rest)
+  }
 }
 
 struct Inner {
@@ -167,7 +229,11 @@ struct Inner {
 
 /// The window's cover service. Cheap to clone.
 #[derive(Clone)]
-pub struct Covers(Option<(Arc<Inner>, Sender<Job>)>);
+pub struct Covers(Option<(Arc<Inner>, Bell)>);
+
+/// Rung once per new job; the jobs themselves wait in `State::waiting`, where they can be
+/// reordered and dropped. The pool ends when the last one is gone.
+type Bell = Sender<()>;
 
 impl Covers {
   /// A service that never loads anything (the first-frame probe, no cache folder).
@@ -184,6 +250,7 @@ impl Covers {
         palettes: HashMap::new(),
         means: HashMap::new(),
         inflight: HashSet::new(),
+        waiting: Waiting::default(),
         failed: HashMap::new(),
       }),
       fetcher,
@@ -211,56 +278,65 @@ impl Covers {
 
   /// The texture for `url` at `size` when it is ready. Otherwise `None`, and the load starts;
   /// the window is repainted when it finishes. Call it every frame the cover is shown: that
-  /// is what keeps the texture from being evicted.
+  /// is what keeps the texture from being evicted and a waiting load from being dropped.
   pub fn get(&self, url: &str, size: Size) -> Option<egui::TextureHandle> {
-    let (inner, tx) = self.0.as_ref()?;
-    let key = key(url, size);
-    let frame = inner.ctx.cumulative_frame_nr();
-    let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(handle) = state.store.get(&key, frame) {
-      return Some(handle);
-    }
-    let backing_off = state
-      .failed
-      .get(&key)
-      .is_some_and(|at| at.elapsed() < RETRY_AFTER);
-    if !backing_off && state.inflight.insert(key) {
-      let _ = tx.send(Job {
-        url: url.to_owned(),
-        size,
-        key,
-        palette: false,
-        backdrop: false,
-      });
-    }
-    None
+    self.texture(url, size, false, key(url, size), false)
+  }
+
+  /// Loads the cover for later: asked for once, it is loaded although nothing shows it yet.
+  pub fn preload(&self, url: &str, size: Size) {
+    let _ = self.texture(url, size, false, key(url, size), true);
   }
 
   /// The blurred, darkened copy of the cover at `url` that the lyrics page paints big under its
   /// text, when it is ready. Made once per URL on a worker (decode, shrink to 64 px, desaturate,
   /// dim, blur), so no frame blurs anything; stretched to the page it is smooth by itself.
   pub fn backdrop(&self, url: &str) -> Option<egui::TextureHandle> {
-    let (inner, tx) = self.0.as_ref()?;
-    let key = backdrop_key(url);
+    self.texture(url, Size::Thumb, true, backdrop_key(url), false)
+  }
+
+  fn texture(
+    &self,
+    url: &str,
+    size: Size,
+    backdrop: bool,
+    key: Key,
+    keep: bool,
+  ) -> Option<egui::TextureHandle> {
+    let (inner, bell) = self.0.as_ref()?;
     let frame = inner.ctx.cumulative_frame_nr();
     let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(handle) = state.store.get(&key, frame) {
       return Some(handle);
     }
-    let backing_off = state
-      .failed
-      .get(&key)
-      .is_some_and(|at| at.elapsed() < RETRY_AFTER);
-    if !backing_off && state.inflight.insert(key) {
-      let _ = tx.send(Job {
-        url: url.to_owned(),
-        size: Size::Thumb,
-        key,
-        palette: false,
-        backdrop: true,
-      });
-    }
+    let job = Job {
+      url: url.to_owned(),
+      size,
+      key,
+      asked: if keep { KEEP } else { frame },
+      order: 0,
+      palette: false,
+      backdrop,
+    };
+    ask(inner, bell, state, job);
     None
+  }
+
+  /// The cover at `url` failed to load a moment ago: it will not come before the next try.
+  pub fn failed(&self, url: &str, size: Size) -> bool {
+    self.has_failed(key(url, size))
+  }
+
+  /// The palette of `url` failed a moment ago: it will not come before the next try.
+  pub fn palette_failed(&self, url: &str) -> bool {
+    self.has_failed(palette_key(url))
+  }
+
+  fn has_failed(&self, key: Key) -> bool {
+    self.0.as_ref().is_some_and(|(inner, _)| {
+      let state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+      state.rest(key).is_some()
+    })
   }
 
   /// The mean colour of the backdrop of `url`, once the backdrop is made. Computed with it on
@@ -275,34 +351,64 @@ impl Covers {
   /// (fetch, decode to 72x72, extract) starts on a worker; the window is repainted when it is
   /// done. Cached by URL, so a frame never decodes an image.
   pub fn palette(&self, url: &str) -> Option<Palette> {
-    let (inner, tx) = self.0.as_ref()?;
+    let (inner, bell) = self.0.as_ref()?;
     let key = palette_key(url);
-    let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let frame = inner.ctx.cumulative_frame_nr();
+    let state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(palette) = state.palettes.get(&key) {
       return Some(*palette);
     }
-    let backing_off = state
-      .failed
-      .get(&key)
-      .is_some_and(|at| at.elapsed() < RETRY_AFTER);
-    if !backing_off && state.inflight.insert(key) {
-      let _ = tx.send(Job {
-        url: url.to_owned(),
-        size: Size::Thumb,
-        key,
-        palette: true,
-        backdrop: false,
-      });
-    }
+    let job = Job {
+      url: url.to_owned(),
+      size: Size::Thumb,
+      key,
+      asked: frame,
+      order: 0,
+      palette: true,
+      backdrop: false,
+    };
+    ask(inner, bell, state, job);
     None
   }
 }
 
-fn work(inner: &Inner, jobs: &Mutex<Receiver<Job>>) {
+/// Queues `job`, unless it is queued or running already (then it only counts as asked for again)
+/// or failed a moment ago. In that case the window is woken when it may be tried again: asked on
+/// every frame that shows the cover, because egui keeps only the nearest wake-up and a single
+/// request would be lost to any other redraw; a cover nobody shows wakes nothing.
+fn ask(inner: &Inner, bell: &Bell, mut state: MutexGuard<'_, State>, job: Job) {
+  if let Some(rest) = state.rest(job.key) {
+    drop(state);
+    // A little late: egui may draw a frame early, and one just before the time would not retry.
+    inner
+      .ctx
+      .request_repaint_after(rest + Duration::from_millis(100));
+    return;
+  }
+  if state.inflight.insert(job.key) {
+    state.waiting.add(job);
+    let _ = bell.send(());
+  } else {
+    state.waiting.ask_again(job.key, job.asked);
+  }
+}
+
+fn work(inner: &Inner, bell: &Mutex<Receiver<()>>) {
   loop {
     // The pool ends when the last `Covers` (the sender) is gone.
-    let job = jobs.lock().unwrap_or_else(PoisonError::into_inner).recv();
-    let Ok(job) = job else { return };
+    let rung = bell.lock().unwrap_or_else(PoisonError::into_inner).recv();
+    if rung.is_err() {
+      return;
+    }
+    let frame = inner.ctx.cumulative_frame_nr();
+    let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let (job, dropped) = state.waiting.take(frame);
+    for key in dropped {
+      state.inflight.remove(&key);
+    }
+    drop(state);
+    // None: the ring was for a job dropped since.
+    let Some(job) = job else { continue };
     if job.palette {
       let loaded = load_palette(inner, &job);
       let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -315,17 +421,20 @@ fn work(inner: &Inner, jobs: &Mutex<Receiver<Job>>) {
             }
           }
           state.palettes.insert(job.key, palette);
-          drop(state);
-          inner.ctx.request_repaint();
         }
         Err(e) => {
           log::debug!("[cache] palette of {} not made: {e}", job.url);
           state.failed.insert(job.key, Instant::now());
         }
       }
+      drop(state);
+      // Also for a failure: what waits for this palette stops waiting.
+      inner.ctx.request_repaint();
       continue;
     }
     let loaded = load(inner, &job);
+    // Before the lock: egui's own locks are never taken inside this one by a worker.
+    let frame = inner.ctx.cumulative_frame_nr();
     let mut state = inner.state.lock().unwrap_or_else(PoisonError::into_inner);
     state.inflight.remove(&job.key);
     match loaded {
@@ -339,16 +448,16 @@ fn work(inner: &Inner, jobs: &Mutex<Receiver<Job>>) {
           state.means.insert(job.key, mean);
         }
         let bytes = handle.byte_size();
-        let frame = inner.ctx.cumulative_frame_nr();
         state.store.insert(job.key, handle, bytes, frame);
-        drop(state);
-        inner.ctx.request_repaint();
       }
       Err(e) => {
         log::debug!("[cache] cover {} not loaded: {e}", job.url);
         state.failed.insert(job.key, Instant::now());
       }
     }
+    drop(state);
+    // Also for a failure: the window shows the placeholder, and asks to be woken for the retry.
+    inner.ctx.request_repaint();
   }
 }
 
@@ -488,6 +597,84 @@ mod tests {
 
   fn store(cap: usize) -> TextureStore<u32, u32> {
     TextureStore::new(cap)
+  }
+
+  fn waiting(waiting: &mut Waiting, key: Key, asked: u64) {
+    waiting.add(Job {
+      url: String::new(),
+      size: Size::Thumb,
+      key,
+      asked,
+      order: 0,
+      palette: false,
+      backdrop: false,
+    });
+  }
+
+  #[test]
+  fn the_covers_on_screen_come_before_the_ones_scrolled_past_which_are_dropped() {
+    let mut jobs = Waiting::default();
+    // Scrolled past in frame 1, scrolled past in frame 9, on screen (from the top down) in 10.
+    waiting(&mut jobs, 1, 1);
+    waiting(&mut jobs, 2, 9);
+    waiting(&mut jobs, 3, 10);
+    waiting(&mut jobs, 4, 10);
+    // Kept for later: asked for once, never dropped.
+    waiting(&mut jobs, 5, KEEP);
+    let mut taken = Vec::new();
+    let mut dropped = Vec::new();
+    loop {
+      let (job, gone) = jobs.take(11);
+      dropped.extend(gone);
+      let Some(job) = job else { break };
+      taken.push(job.key);
+    }
+    assert_eq!(taken, [5, 3, 4, 2]);
+    assert_eq!(dropped, [1]);
+  }
+
+  #[test]
+  fn a_waiting_cover_that_is_asked_for_every_frame_is_never_dropped() {
+    let mut jobs = Waiting::default();
+    waiting(&mut jobs, 1, 1);
+    for frame in 2..50 {
+      jobs.ask_again(1, frame);
+    }
+    assert_eq!(jobs.take(50).0.map(|job| job.key), Some(1));
+  }
+
+  #[test]
+  fn a_failed_cover_wakes_the_window_when_it_may_be_tried_again_and_not_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = Arc::new(crate::egui_ui::cache::disk::DiskLru::new(
+      dir.path().to_path_buf(),
+      1 << 20,
+    ));
+    let ctx = egui::Context::default();
+    let covers = Covers::start(ctx.clone(), Fetcher::new(disk), 1 << 20);
+    // Refused by the host policy: a failure without a request.
+    let url = "https://elsewhere.example/a.jpg";
+    // A frame that shows the cover, and when it wants the next one.
+    let frame = || {
+      let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
+        assert!(covers.get(url, Size::Thumb).is_none());
+      });
+      output.textures_delta.clear();
+      output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut next = frame();
+    while !covers.failed(url, Size::Thumb) || next.is_zero() {
+      assert!(Instant::now() < end, "it fails and the window settles");
+      std::thread::sleep(Duration::from_millis(2));
+      next = frame();
+    }
+    let near = RETRY_AFTER - Duration::from_secs(6)..RETRY_AFTER + Duration::from_secs(1);
+    assert!(near.contains(&next), "one wake-up, for the retry: {next:?}");
+    assert!(
+      !covers.failed(url, Size::Large),
+      "another size is another load"
+    );
   }
 
   #[test]

@@ -147,7 +147,8 @@ impl State {
     self.collection.has_popup() || self.strip.omni.is_open()
   }
 
-  /// Every collection page's remembered sort, from `settings.yml`; the window feeds it each frame.
+  /// Every collection page's remembered sort, from `settings.yml`; the window feeds it
+  /// when the settings changed.
   pub fn set_remembered_sorts(&mut self, sorts: std::collections::BTreeMap<String, TrackSort>) {
     self.collection.remembered = sorts;
   }

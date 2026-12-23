@@ -131,8 +131,8 @@ pub struct State {
   sort: Sort,
   /// The sort `settings.yml` holds for this page: a `sort` that differs from it is saved.
   stored: Sort,
-  /// Every page's remembered sort (`settings.yml`, `collection_sorts`), fed by the window each
-  /// frame; a page opens with its own. Only the view is ordered: the playlist itself is never
+  /// Every page's remembered sort (`settings.yml`, `collection_sorts`), fed by the window when
+  /// they change; a page opens with its own. Only the view is ordered: the playlist itself is never
   /// reordered on Spotify.
   pub remembered: BTreeMap<String, Sort>,
   filter: String,

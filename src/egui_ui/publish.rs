@@ -251,6 +251,9 @@ pub struct Publisher {
   /// Since when a playlist's reload (after a move, add or removal) shows fewer rows than the
   /// page held: the held rows stay up meanwhile (`collections`).
   reload_hold: Option<Instant>,
+  /// The playlist whose rows were left alone during a hold because the window was editing it: they
+  /// are looked at again once the edit is answered.
+  hold_skipped: Option<String>,
   /// The engine's playlists were whole (settled) at some build: from then on the playlist section
   /// of the Library is held while they are in between (`App::playlists_settled`). Until then (the
   /// first load, or only last session's page) page one shows early.
@@ -302,6 +305,7 @@ impl Publisher {
       info_key: None,
       search_page_revision: None,
       reload_hold: None,
+      hold_skipped: None,
       library_complete: false,
       library_hold: false,
       matcher: Matcher::default(),
@@ -601,10 +605,11 @@ impl Publisher {
         .as_ref()
         .is_some_and(|view| view.tracks.iter().any(|track| track.is_local));
     self.info_revision = Some(info_revision);
+    let hold_due = self.hold_due(now);
     if !changes.any()
       && !self.mosaics_moved
       && !self.recents_moved
-      && self.reload_hold.is_none()
+      && !hold_due
       && !(self.library_hold && app.playlists_settled())
       && !self.locals_moved
       && !entries_moved
@@ -614,7 +619,7 @@ impl Publisher {
     self.note_playing_context(app, changes.playback);
     // First: an opened playlist's rows may give it a mosaic, which every view that shows the
     // playlist's cover then carries.
-    let collections = self.collections(app, &changes, now, entries_moved);
+    let collections = self.collections(app, &changes, now, entries_moved || hold_due);
     if std::mem::take(&mut self.recents_moved) {
       changes.library = true;
       self.recents.save(&self.pages);
@@ -676,6 +681,9 @@ impl Publisher {
         queue_view(app, scanned)
       })
       .filter(|view| !(waiting && view.len() == 0 && held.stale.queue))
+      // Like every view here: one that came out the same publishes nothing (a stale one is fresh
+      // from now on, which does show).
+      .filter(|view| held.stale.queue || *view != *held.queue)
       .map(Arc::new);
     if let Some(view) = &queue {
       self.pages.store(&PageKey::Queue, &**view);
@@ -686,6 +694,7 @@ impl Publisher {
       .filter(|view| {
         !(view.tracks.is_empty() && held.stale.history && app.recently_played.is_none())
       })
+      .filter(|view| held.stale.history || *view != *held.history)
       .map(Arc::new);
     if let Some(view) = &history {
       self.pages.store(&PageKey::History, &**view);
@@ -712,14 +721,22 @@ impl Publisher {
       })
       .filter(|view| *view != *self.shared.snapshot().search)
       .map(Arc::new);
-    let devices = changes.devices.then(|| Arc::new(device_list(app)));
+    let devices = changes
+      .devices
+      .then(|| device_list(app))
+      .filter(|view| *view != *held.devices)
+      .map(Arc::new);
     // The lines change a few times a track; a rebuild that came out the same publishes nothing.
     let lyrics = changes
       .lyrics
       .then(|| lyrics_view(app))
       .filter(|view| *view != *self.shared.snapshot().lyrics)
       .map(Arc::new);
-    let status = changes.status.then(|| Arc::new(status_view(app)));
+    let status = changes
+      .status
+      .then(|| status_view(app))
+      .filter(|view| *view != *held.status)
+      .map(Arc::new);
     // The Soloist state moves with the settings, the status line (pairing, a finished download)
     // and the playback (the stream measured); a rebuilt view that came out the same publishes nothing.
     let settings = (changes.settings || changes.status || changes.playback)
@@ -736,13 +753,38 @@ impl Publisher {
     if let Some(view) = &prefs {
       self.prefs = Some(Arc::clone(view));
     }
-    let connection = changes.connection.then(|| Arc::new(connection_view(app)));
+    let connection = changes
+      .connection
+      .then(|| connection_view(app))
+      .filter(|view| *view != *held.connection)
+      .map(Arc::new);
     // The failure text lives in the status and the Spotify session in the connection; a rebuild
     // that came out the same publishes nothing.
     let party = (changes.party || changes.status || changes.connection)
       .then(|| party_view(app))
       .filter(|view| *view != *self.shared.snapshot().party)
       .map(Arc::new);
+    let fresh = fresh && (held.stale.library || held.stale.home);
+    let shows = playback.is_some()
+      || queue.is_some()
+      || history.is_some()
+      || library.is_some()
+      || home.is_some()
+      || fresh
+      || collections.is_some()
+      || liked.is_some()
+      || search.is_some()
+      || lyrics.is_some()
+      || devices.is_some()
+      || status.is_some()
+      || settings.is_some()
+      || prefs.is_some()
+      || connection.is_some()
+      || party.is_some();
+    // An update draws the whole window again: not for revisions that moved without a visible change.
+    if !shows {
+      return;
+    }
     self.shared.update(move |snapshot: &mut Snapshot| {
       if let Some((view, stale)) = playback {
         snapshot.playback = view;
@@ -845,6 +887,24 @@ impl Publisher {
     (library, home, fresh)
   }
 
+  /// Whether a held playlist must be looked at though its rows did not move: its time is up, or an
+  /// edit that kept it from being read was answered. Anything else that ends a hold moves a
+  /// revision, so the whole view is not built again on every tick of a long reload.
+  fn hold_due(&mut self, now: Instant) -> bool {
+    let Some(since) = self.reload_hold else {
+      self.hold_skipped = None;
+      return false;
+    };
+    let answered = self
+      .hold_skipped
+      .as_deref()
+      .is_some_and(|list| !self.shared.editing(list));
+    if answered {
+      self.hold_skipped = None;
+    }
+    answered || now.saturating_duration_since(since) >= RELOAD_HOLD
+  }
+
   /// The collection pages' content when one of the five views moved (a builder that finds nothing
   /// it can vouch for leaves the published one in place). Each changed view is saved as a page
   /// snapshot under its own key.
@@ -853,7 +913,7 @@ impl Publisher {
     app: &App,
     changes: &Changes,
     now: Instant,
-    entries_moved: bool,
+    playlist_due: bool,
   ) -> Option<Arc<Collections>> {
     // A liked mark or a library list moving touches the header facts and hearts of every kind.
     let shared = changes.lists || changes.marks;
@@ -861,11 +921,7 @@ impl Publisher {
     let builders: [(Kind, bool, Builder); 5] = [
       (
         Kind::Playlist,
-        changes.table
-          || shared
-          || self.reload_hold.is_some()
-          || std::mem::take(&mut self.locals_moved)
-          || entries_moved,
+        changes.table || shared || std::mem::take(&mut self.locals_moved) || playlist_due,
         collections::playlist_view,
       ),
       (
@@ -904,6 +960,9 @@ impl Publisher {
       // The window shows an edit that is not answered yet: the engine's rows are older. The answer
       // makes the engine publish the list again (`runtime/playlist_edits.rs`).
       if self.shared.editing(&view.key) {
+        if kind == Kind::Playlist && self.reload_hold.is_some() {
+          self.hold_skipped = Some(view.key);
+        }
         continue;
       }
       if let Some(text) = self.shared.description(&view.key) {
@@ -2632,6 +2691,72 @@ mod tests {
     // Nothing changes in the engine any more (the prefetch failed): the tick still lets go.
     publisher.publish(&app, t0 + RELOAD_HOLD + std::time::Duration::from_secs(1));
     assert_eq!(shown_rows(&shared).len(), 2);
+  }
+
+  #[test]
+  fn a_long_reload_is_looked_at_again_only_when_something_can_have_ended_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut publisher, shared) = publisher(dir.path());
+    let t0 = Instant::now();
+    let mut app = App::default();
+    playlist_rows(&mut app, &[0, 1, 2, 3, 4, 5], false);
+    publisher.publish(&app, t0);
+    playlist_rows(&mut app, &[0, 1], true);
+    publisher.publish(&app, t0);
+    let tick = std::time::Duration::from_millis(250);
+    assert!(publisher.reload_hold.is_some());
+    assert!(!publisher.hold_due(t0 + tick), "no rebuild on a plain tick");
+    // The rest arrives while the window edits the list: left alone until the edit is answered.
+    let key = "spotify:playlist:a";
+    shared.edit_sent(key);
+    playlist_rows(&mut app, &[0, 1, 2, 3, 4], false);
+    publisher.publish(&app, t0 + tick);
+    assert_eq!(shown_rows(&shared).len(), 6);
+    shared.edit_answered(key);
+    publisher.publish(&app, t0 + tick * 2);
+    assert_eq!(shown_rows(&shared).len(), 5);
+    assert!(publisher.reload_hold.is_none());
+  }
+
+  #[test]
+  fn revisions_that_move_without_a_visible_change_do_not_redraw_the_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = eframe::egui::Context::default();
+    // Whether a redraw was asked for since the last call; the frames it takes are drawn.
+    let taken = |ctx: &eframe::egui::Context| {
+      let asked = ctx.has_requested_repaint();
+      while ctx.has_requested_repaint() {
+        ctx
+          .run_ui(Default::default(), |_| {})
+          .textures_delta
+          .clear();
+      }
+      asked
+    };
+    let shared = Shared::new(ctx.clone());
+    let mut publisher = Publisher::new(Arc::clone(&shared), Arc::new(saved_pages(dir.path())));
+    let mut app = App::default();
+    playlist_rows(&mut app, &[0, 1, 2], false);
+    publisher.publish(&app, Instant::now());
+    assert!(taken(&ctx));
+    for (name, domain) in [
+      ("Queue", DisplayDomain::Queue),
+      ("RecentlyPlayed", DisplayDomain::RecentlyPlayed),
+      ("Devices", DisplayDomain::Devices),
+      ("Status", DisplayDomain::Status),
+      ("Settings", DisplayDomain::Settings),
+      ("Library", DisplayDomain::Library),
+      ("TrackTable", DisplayDomain::TrackTable),
+      ("LikedSongs", DisplayDomain::LikedSongs),
+    ] {
+      app.bump_display(domain);
+      publisher.publish(&app, Instant::now());
+      assert!(!taken(&ctx), "{name} drew the window for nothing");
+    }
+    app.set_status_message("Saved", 5);
+    app.note_display_changes();
+    publisher.publish(&app, Instant::now());
+    assert!(taken(&ctx), "a change still shows");
   }
 
   #[test]

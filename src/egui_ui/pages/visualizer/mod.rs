@@ -653,6 +653,22 @@ mod tests {
     view
   }
 
+  /// `view` with synced lyrics that begin half a minute in.
+  fn in_an_intro(mut view: Snapshot) -> Snapshot {
+    use crate::egui_ui::model::{LyricLine, LyricsState, LyricsView};
+    view.lyrics = Arc::new(LyricsView {
+      track: Some(("Song".into(), "Band".into())),
+      state: LyricsState::Found,
+      synced: true,
+      lines: vec![LyricLine {
+        at_ms: 30_000,
+        text: "First".into(),
+      }],
+      ..LyricsView::default()
+    });
+    view
+  }
+
   fn frame_of(level: f32) -> [f32; BARS] {
     [level; BARS]
   }
@@ -786,6 +802,38 @@ mod tests {
     };
     let (_, repaint) = frame(&ctx, &playing_view(true), &mut state, &synthetic, 2.0);
     assert!(repaint, "a playing page repaints");
+  }
+
+  #[test]
+  fn the_waiting_dots_stand_still_while_paused_and_breathe_while_playing() {
+    let ctx = Context::default();
+    style::install(&ctx);
+    let slot = VizSlot::default();
+    let env = Env {
+      slot: &slot,
+      style: VizStyle::Bars,
+      synthetic: None,
+      smoothing: crate::egui_ui::settings::VizSmoothing::Medium,
+      glow: crate::egui_ui::settings::GlowStyle::Smooth,
+    };
+    let mut state = State::default();
+    let mut time = 1.0;
+    let mut run = |playing: bool, seconds: f64, state: &mut State| {
+      let mut view = in_an_intro(playing_view(playing));
+      view.position = crate::egui_ui::model::Position::new(1_000, Instant::now());
+      let end = time + seconds;
+      let mut repaint = true;
+      while time < end {
+        repaint = frame(&ctx, &view, state, &env, time).1;
+        time += 0.016;
+      }
+      repaint
+    };
+    // The lines and dots fade in while paused; then nothing moves.
+    assert!(run(false, 0.1, &mut state), "the fade-in runs");
+    assert!(!run(false, 3.0, &mut state), "paused in an intro is still");
+    assert!(run(true, 1.0, &mut state), "playing, the dots breathe");
+    assert!(!run(false, 3.0, &mut state), "and stop with the music");
   }
 
   #[test]
