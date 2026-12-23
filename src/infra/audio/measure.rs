@@ -13,7 +13,6 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -301,15 +300,13 @@ fn worker() -> &'static Arc<Worker> {
 }
 
 /// The music folder of the last finished scan and its song files.
-static LIBRARY: Mutex<(PathBuf, Vec<PathBuf>)> = Mutex::new((PathBuf::new(), Vec::new()));
-static LIBRARY_SEEN: AtomicBool = AtomicBool::new(false);
+static LIBRARY: Mutex<Option<(PathBuf, Vec<PathBuf>)>> = Mutex::new(None);
 
 /// The song files of a finished scan of the music folder `root`. With Normalize on, the unmeasured and changed
 /// ones are measured in the background; the list is kept for a later toggle.
 #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
 pub fn library_scanned(root: PathBuf, paths: Vec<PathBuf>) {
-  *LIBRARY.lock().unwrap() = (root, paths);
-  LIBRARY_SEEN.store(true, Ordering::Relaxed);
+  *LIBRARY.lock().unwrap() = Some((root, paths));
   if normalize_on() {
     measure_library_in_background();
   }
@@ -317,10 +314,9 @@ pub fn library_scanned(root: PathBuf, paths: Vec<PathBuf>) {
 
 /// Queues the last scanned library (nothing before a scan has finished; its end queues it).
 pub fn measure_library_in_background() {
-  if !LIBRARY_SEEN.load(Ordering::Relaxed) {
+  let Some((_, paths)) = LIBRARY.lock().unwrap().clone() else {
     return;
-  }
-  let paths = LIBRARY.lock().unwrap().1.clone();
+  };
   let w = worker();
   let mut q = w.queue.lock().unwrap();
   q.items.clear();
@@ -363,8 +359,10 @@ fn run(w: &Worker) {
         }
         if std::mem::take(&mut q.prune) {
           drop(q);
-          let (root, songs) = LIBRARY.lock().unwrap().clone();
-          store.prune(&root, &songs);
+          let library = LIBRARY.lock().unwrap().clone();
+          if let Some((root, songs)) = library {
+            store.prune(&root, &songs);
+          }
           q = w.queue.lock().unwrap();
         }
         if let Some(p) = q.items.pop_front() {

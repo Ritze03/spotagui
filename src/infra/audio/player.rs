@@ -488,10 +488,7 @@ impl LocalPlayer {
   /// Only the tempfile-based sources play files; a build with just
   /// `internet-radio` uses [`prepare_stream`](Self::prepare_stream) plus
   /// [`play_prepared`](Self::play_prepared) instead, and Qobuz stages.
-  #[cfg_attr(
-    not(any(feature = "local-files", feature = "subsonic", feature = "youtube")),
-    allow(dead_code)
-  )]
+  #[cfg_attr(not(any(feature = "subsonic", feature = "youtube")), allow(dead_code))]
   pub fn play_file(&self, path: &Path) -> Result<()> {
     self.refresh_output_gain();
     self.stage_file(path)?;
