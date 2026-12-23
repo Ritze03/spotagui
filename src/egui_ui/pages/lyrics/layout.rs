@@ -7,6 +7,7 @@ use crate::egui_ui::model::LyricLine;
 use crate::egui_ui::style;
 use eframe::egui::{Color32, FontId, Painter};
 use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// `.ly-line` font size, as 2.9em of the page's 14 px.
 pub const FONT: f32 = 2.9 * 14.0;
@@ -79,6 +80,51 @@ pub fn balanced_rows(words: &[f32], space: f32, max_width: f32) -> Vec<usize> {
   out
 }
 
+/// The texts of the rows `text` takes in a column (see [`balanced_rows`]). `width` measures a text.
+/// The rows hold every character of `text` in order, so the share of the line that is sung (by
+/// words or by time) falls on the same characters however it is broken.
+///
+/// Why between characters: Japanese, Chinese and Thai lines have no spaces, so the whole line was
+/// one word and both its ends were cut off. A character is a grapheme cluster: a letter with its
+/// combining marks and a joined emoji stay whole.
+fn broken(text: &str, space: f32, column: f32, width: impl Fn(&str) -> f32) -> Vec<String> {
+  // The pieces that stay whole, their widths, and whether a space stands before each.
+  let mut pieces: Vec<(&str, bool)> = Vec::new();
+  let mut widths = Vec::new();
+  for (n, word) in text.split(' ').enumerate() {
+    let whole = width(word);
+    if whole <= column {
+      pieces.push((word, n > 0));
+      widths.push(whole);
+      continue;
+    }
+    let characters: Vec<&str> = word.graphemes(true).collect();
+    let each: Vec<f32> = characters.iter().map(|c| width(c)).collect();
+    let (mut from, mut at) = (0, 0);
+    for count in balanced_rows(&each, 0.0, column) {
+      let bytes: usize = characters[from..from + count].iter().map(|c| c.len()).sum();
+      pieces.push((&word[at..at + bytes], n > 0 && from == 0));
+      widths.push(each[from..from + count].iter().sum());
+      from += count;
+      at += bytes;
+    }
+  }
+  let mut rows = Vec::new();
+  let mut from = 0;
+  for count in balanced_rows(&widths, space, column) {
+    let mut row = String::new();
+    for (n, (piece, spaced)) in pieces[from..from + count].iter().enumerate() {
+      if *spaced && n > 0 {
+        row.push(' ');
+      }
+      row.push_str(piece);
+    }
+    rows.push(row);
+    from += count;
+  }
+  rows
+}
+
 /// One row of a line: its text set at the full size, in white (the page tints it).
 pub struct Row {
   pub galley: Arc<eframe::egui::Galley>,
@@ -143,20 +189,14 @@ impl<'a> Measure<'a> {
   }
 
   /// `text` broken into balanced rows no wider than `column` (see [`balanced_rows`]). An empty
-  /// text (an instrumental gap) is one blank row, so it keeps its height.
+  /// text (an instrumental gap) is one blank row, so it keeps its height. A word wider than the
+  /// column is broken between its characters.
   pub fn rows(&self, text: &str, column: f32) -> Vec<Row> {
-    let words: Vec<&str> = text.split(' ').collect();
-    let widths: Vec<f32> = words
-      .iter()
-      .map(|word| self.galley(word).size().x)
-      .collect();
     let mut rows = Vec::new();
-    let mut from = 0;
-    for count in balanced_rows(&widths, self.space, column) {
-      let galley = self.galley(&words[from..from + count].join(" "));
+    for text in broken(text, self.space, column, |text| self.galley(text).size().x) {
+      let galley = self.galley(&text);
       let width = galley.size().x;
       rows.push(Row { galley, width });
-      from += count;
     }
     if rows.is_empty() {
       rows.push(Row {
@@ -267,6 +307,34 @@ mod tests {
       balanced_rows(&[10.0, 200.0, 10.0], 2.0, 100.0),
       vec![1, 1, 1]
     );
+  }
+
+  #[test]
+  fn a_line_without_spaces_breaks_between_characters_and_loses_none() {
+    // Every character is 10 wide, whatever it is made of.
+    let width = |text: &str| text.graphemes(true).count() as f32 * 10.0;
+    let rows = |text: &str| broken(text, 10.0, 60.0, width);
+    assert_eq!(rows("夜の街を歩きながら"), ["夜の街を歩", "きながら"]);
+    assert_eq!(rows("one two"), ["one", "two"]);
+    // A long word beside short ones: no space is made up inside it.
+    let mixed = rows("ah 君のことをずっと考えていた oh");
+    assert!(mixed.iter().all(|row| width(row) <= 60.0), "{mixed:?}");
+    assert_eq!(
+      mixed.concat().replace(' ', ""),
+      "ah君のことをずっと考えていたoh"
+    );
+    assert_eq!(mixed.concat().matches(' ').count(), 0, "{mixed:?}");
+    // Marks stay on their letter and a joined emoji stays one.
+    let family = "👩‍👩‍👧‍👦";
+    for (character, times) in [(family, 9), ("e\u{301}", 13), ("ที่", 8)] {
+      let text = character.repeat(times);
+      let rows = rows(&text);
+      assert!(rows.len() > 1);
+      assert_eq!(rows.concat(), text);
+      for row in rows {
+        assert_eq!(row.replace(character, ""), "", "split: {row:?}");
+      }
+    }
   }
 
   #[test]

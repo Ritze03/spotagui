@@ -207,7 +207,7 @@ gui = ["dep:httparse"]
 # view getters, `startup`, `instance`) applies without a cfg edit. `soloist` lets the engine run
 # Spotify's own player where librespot gets no audio keys. `local-files` is the Local files
 # playlist of music in a folder. Linux only.
-spotagui = ["gui", "telemetry", "streaming", "local-files", "mpris", "discord-rpc", "audio-viz", "audio-viz-cpal", "art-decode", "soloist", "dep:eframe", "dep:epaint", "dep:memmap2"]
+spotagui = ["gui", "telemetry", "streaming", "local-files", "mpris", "discord-rpc", "audio-viz", "audio-viz-cpal", "art-decode", "soloist", "dep:eframe", "dep:epaint", "dep:memmap2", "dep:unicode-segmentation"]
 self-update = ["dep:self_update"]
 # The librespot session without playback: browse, library, search and remote
 # control over Spotify's internal API. `streaming` adds native playback on top.

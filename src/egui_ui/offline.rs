@@ -26,6 +26,13 @@ pub(super) const STALE_ENV: &str = "SPOTAGUI_OFFLINE_STALE";
 /// `at=MS` (the playhead starts there). Without the variable the demo track has synced lyrics.
 const LYRICS_ENV: &str = "SPOTAGUI_OFFLINE_LYRICS";
 
+/// Lines as Japanese and Thai songs have them, and one of joined emoji.
+const LONG_LINES: [&str; 3] = [
+  "夜の街を歩きながら君のことをずっと考えていたら雨が静かに降り始めて窓の灯りがにじんで見えた",
+  "ฉันเดินไปตามถนนที่เงียบเหงาในคืนที่ฝนตกและคิดถึงเธออยู่เสมอไม่ว่าจะนานเท่าไร",
+  "👩‍👩‍👧‍👦👩‍👩‍👧‍👦👩‍👩‍👧‍👦👩‍👩‍👧‍👦👩‍👩‍👧‍👦👩‍👩‍👧‍👦👩‍👩‍👧‍👦👩‍👩‍👧‍👦👩‍👩‍👧‍👦👩‍👩‍👧‍👦👩‍👩‍👧‍👦👩‍👩‍👧‍👦",
+];
+
 /// What the visualizer hears offline, there being no capture: `beat` (the default, a slow beat
 /// like the mock's fake audio), `silence` or `loud`.
 const VIZ_ENV: &str = "SPOTAGUI_OFFLINE_VIZ";
@@ -103,6 +110,20 @@ fn seed_lyrics(snapshot: &mut Snapshot, flags: &[&str], now: Instant) {
   snapshot.lyrics = Arc::new(demo::lyrics(!has("unsynced")));
   if has("words") {
     snapshot.lyrics = Arc::new(demo::with_words(snapshot.lyrics.as_ref().clone()));
+  }
+  if has("long") {
+    let lyrics = Arc::make_mut(&mut snapshot.lyrics);
+    for (n, line) in lyrics
+      .lines
+      .iter_mut()
+      .enumerate()
+      .filter(|(n, _)| n % 2 == 1)
+    {
+      line.text = LONG_LINES[n / 2 % LONG_LINES.len()].to_owned();
+      if let Some(words) = lyrics.words.get_mut(n) {
+        words.clear();
+      }
+    }
   }
   let state = if has("none") {
     Some(LyricsState::NotFound)
