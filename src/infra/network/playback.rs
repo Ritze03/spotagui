@@ -3200,10 +3200,11 @@ impl PlaybackNetwork for Network {
   }
 
   async fn set_user_queue(&mut self, uris: Vec<String>) {
+    use crate::core::app::HandAnswer;
     let count = uris.len();
-    let body = serde_json::json!({ "uris": uris });
-    // A failed push is only logged: the boundary check corrects what plays, and the reconcile
-    // step pushes again.
+    // What the push may replace, read now: songs came in while it waited in the pump.
+    let known = self.app.lock().await.queue_known_entries();
+    let body = serde_json::json!({ "uris": uris, "known": known });
     match player_command_with_saved_device_retry(
       self,
       Method::PUT,
@@ -3213,11 +3214,22 @@ impl PlaybackNetwork for Network {
     )
     .await
     {
+      Ok(answer) if answer["foreign"] == true => {
+        log::debug!("own queue: someone else queued songs, taking them over first");
+        let mut app = self.app.lock().await;
+        app.queue_push_answered(&uris, HandAnswer::Foreign);
+      }
       Ok(_) => {
         log::debug!("own queue: pushed {count} entries");
-        self.app.lock().await.request_up_next();
+        let mut app = self.app.lock().await;
+        app.request_up_next();
+        app.queue_push_answered(&uris, HandAnswer::Taken);
       }
-      Err(e) => log::warn!("own queue: push of {count} entries failed: {e}"),
+      Err(e) => {
+        log::warn!("own queue: push of {count} entries failed: {e}");
+        let mut app = self.app.lock().await;
+        app.queue_push_answered(&uris, HandAnswer::Refused);
+      }
     }
   }
 

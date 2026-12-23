@@ -97,8 +97,8 @@ impl App {
     }
     let listed: Vec<String> = state.queue.iter().map(uri_of).collect();
     let (by_hand, rest) = listed.split_at(self.queue_manual_count().min(listed.len()));
-    // The own queue's head is also in Spotify's queue: it counts once.
-    let mirrored = crate::core::queue_plan::mirrored_manual(&self.delegated_queue_uris(), by_hand);
+    // What spotagui handed over is also in Spotify's queue: it counts once.
+    let mirrored = crate::core::queue_plan::mirrored_manual(&self.handed_queue_uris(), by_hand);
     let mut next: Vec<String> = self
       .native_queue
       .iter()

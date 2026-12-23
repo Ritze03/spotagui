@@ -2368,10 +2368,8 @@ impl App {
     self.mixed_drop_local();
     let mut uris = vec![head];
     uris.extend(following);
-    self.queue_start_muted_until = Some(Instant::now() + Duration::from_secs(12));
     self.mixed_dispatch_own(IoEvent::StartPlayback(None, Some(uris), Some(0)));
-    self.queue_pushed.clear();
-    self.queue_push_pending = true;
+    self.queue_group_is_unknown();
   }
 
   /// After a local song in a shuffle: Soloist's own shuffle goes on with its next song.

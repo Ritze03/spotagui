@@ -896,9 +896,29 @@ fn user_queue_command(
   set_queue_command(next, prev_tracks, revision)
 }
 
-/// `PUT me/player/queue` with `{"uris": [..]}`: replaces the queue group of the active device
+/// Whether the queue group of `next` holds a song that is not in `known` (a list of uris; no list:
+/// everything is known).
+fn group_holds_foreign(next: &[Value], known: &Value) -> bool {
+  let Some(known) = known.as_array() else {
+    return false;
+  };
+  next
+    .iter()
+    .take(crate::core::queue_plan::QUEUE_WINDOW)
+    .take_while(|track| track["provider"] == "queue")
+    .filter(|track| {
+      // What the queue read shows: a delimiter is nobody's song.
+      let uri = track["uri"].as_str().unwrap_or_default();
+      uri.starts_with("spotify:track:") || uri.starts_with("spotify:episode:")
+    })
+    .any(|track| !known.contains(&track["uri"]))
+}
+
+/// `PUT me/player/queue` with `{"uris": [..], "known": [..]}`: replaces the queue group of the active device
 /// with exactly these tracks, read-modify-write from a fresh cluster so the context's upcoming
-/// entries are kept. This is how the app-owned queue reaches Spotify (see `core/queue_plan.rs`).
+/// entries are kept. A group entry that is not `known` was queued by someone else (a phone) and
+/// would be wiped: then nothing is sent and the answer is `{"foreign": true}`, so the app takes
+/// those songs over first (only here is the group read at the moment it is replaced). This is how the app-owned queue reaches Spotify (see `core/queue_plan.rs`).
 /// UNVERIFIED against a real Soloist; the app does not trust it there and checks every boundary.
 pub async fn set_user_queue(
   session: &SpotifySession,
@@ -914,6 +934,9 @@ pub async fn set_user_queue(
   let cluster = observer(session).await?.cluster();
   let state = &cluster.player_state;
   let next: Vec<Value> = state.next_tracks.iter().map(provided_track_json).collect();
+  if group_holds_foreign(&next, body.map_or(&Value::Null, |body| &body["known"])) {
+    return Ok(json!({ "foreign": true }));
+  }
   let prev: Vec<Value> = state.prev_tracks.iter().map(provided_track_json).collect();
   command(
     session,
@@ -983,6 +1006,28 @@ pub async fn transfer(session: &SpotifySession, body: Option<&Value>) -> anyhow:
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_queue_group_with_a_song_someone_else_queued_is_not_replaced() {
+    let row = |uri: &str, provider: &str| json!({ "uri": uri, "provider": provider });
+    let next = [
+      row("spotify:track:ours", "queue"),
+      row("spotify:delimiter", "queue"),
+      row("spotify:track:phone", "queue"),
+      row("spotify:track:playlist", "context"),
+    ];
+    let ours = json!(["spotify:track:ours"]);
+    assert!(group_holds_foreign(&next, &ours));
+    assert!(!group_holds_foreign(&next[..2], &ours));
+    assert!(
+      !group_holds_foreign(&next[3..], &ours),
+      "the playlist's own songs"
+    );
+    assert!(
+      !group_holds_foreign(&next, &Value::Null),
+      "no list: replace all"
+    );
+  }
 
   #[test]
   fn speaker_login_errors_keep_the_full_cause_chain_in_every_language() {

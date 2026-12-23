@@ -1,14 +1,192 @@
 use super::context_switch;
 use super::*;
 use crate::core::queue_plan::{self, Fix, Started};
+use crate::infra::media_metadata::PlaybackSnapshot;
 
 /// A push is not compared against the cluster for this long: it has not echoed yet.
 const PUSH_SETTLE: Duration = Duration::from_secs(3);
-/// A start spotagui asked for makes the next track change no divergence for this long.
-const START_MUTE: Duration = Duration::from_secs(12);
+/// A start spotagui asked for explains track changes for at most this long.
+const START_PATIENCE: Duration = Duration::from_secs(12);
+/// ... and holds a push back for at most this long (the start replaces what a push would edit).
+const START_HOLD: Duration = Duration::from_secs(5);
+/// Once as many songs started as starts were asked for, the one that was asked for may still come
+/// this much later (a player that names another song first).
+const START_TAIL: Duration = Duration::from_secs(3);
 /// Pushes in a row the cluster may refuse to take over before the reconcile step gives up
 /// (an edit or a track change starts it again).
 const PUSH_RETRIES: u8 = 2;
+/// The waits before a refused push goes out again.
+const REFUSED_WAITS: [Duration; 3] = [
+  Duration::from_secs(1),
+  Duration::from_secs(3),
+  Duration::from_secs(10),
+];
+/// A push held up by entries of someone else this often in a row replaces them anyway.
+const FOREIGN_WAITS: u8 = 3;
+/// A Next that was asked for explains a song starting again for this long.
+const NEXT_PATIENCE: Duration = Duration::from_secs(5);
+/// A song this close to its end when another one starts has ended by itself.
+const NATURAL_END_MS: u64 = 3_000;
+/// How long before a song's end the own queue acts, on top of one tick (as the sorted list).
+const LEAD_MS: u64 = 150;
+/// At most this many handed songs are remembered.
+const OURS_MAX: usize = 40;
+
+/// Where the hand-over of the own queue's head stands. `App::queue_pushed` says which song.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Stage {
+  /// Nothing handed, or what the player holds is not known.
+  #[default]
+  Wanted,
+  /// The push went out (or was taken by Spotify); no queue read has shown it yet.
+  Sent,
+  /// A queue read showed it.
+  Confirmed,
+  /// The push was refused, or the player did not take it over.
+  Failed,
+}
+
+/// How Spotify answered a push.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandAnswer {
+  Taken,
+  /// The player's queue holds songs spotagui does not know: nothing was sent.
+  Foreign,
+  Refused,
+}
+
+/// A start spotagui asked for and has not seen yet.
+#[derive(Debug, Clone)]
+struct Asked {
+  /// The Spotify track it aims at, when the request names one.
+  target: Option<String>,
+  /// How many song changes the requests so far explain.
+  changes: u8,
+  at: Instant,
+  until: Instant,
+  /// It starts the own queue's head.
+  head: bool,
+  /// Its song already left the own queue: showing takes no further one.
+  taken: bool,
+}
+
+/// The place of the playing song at the last tick.
+#[derive(Debug, Clone, Copy)]
+struct SongPlace {
+  position_ms: u64,
+  duration_ms: u64,
+  at: Instant,
+}
+
+impl SongPlace {
+  /// The song has ended by now, or is about to.
+  fn at_end(&self) -> bool {
+    self.position_ms + self.at.elapsed().as_millis() as u64 + NATURAL_END_MS >= self.duration_ms
+  }
+}
+
+/// The bookkeeping of the hand-over (private to `core/app/`).
+#[derive(Debug, Default)]
+pub(super) struct HandOver {
+  stage: Stage,
+  /// Songs spotagui put into Spotify's queue (or took over from it) that it may still list:
+  /// never someone else's, and hidden in the Queue tab.
+  ours: Vec<String>,
+  /// The next push goes out even when it equals the last one: what the player holds is unknown.
+  force: bool,
+  /// Refused pushes in a row, and when the next try goes out.
+  refused: u8,
+  retry_at: Option<Instant>,
+  /// Pushes in a row held up by someone else's entries.
+  foreign: u8,
+  /// A queue read is wanted then (a push has settled).
+  recheck_at: Option<Instant>,
+  /// "Play now": skip to this song as soon as the player has it.
+  play_when_taken: Option<String>,
+  asked: Option<Asked>,
+  /// A song change was seen since the last start was asked for.
+  start_shown: bool,
+  next_at: Option<Instant>,
+  /// The start being dispatched is the own queue's: it ends no list.
+  own_start: bool,
+  /// The playlist (or album) a start of the queue's head replaced, and its song to go on with.
+  resume: Option<(String, String)>,
+  /// The song seen playing last.
+  seen: Option<String>,
+  place: Option<SongPlace>,
+  /// The end of the playing song was acted on.
+  acted: bool,
+}
+
+impl HandOver {
+  fn know(&mut self, uris: &[String]) {
+    for uri in uris {
+      if !self.ours.contains(uri) {
+        self.ours.push(uri.clone());
+      }
+    }
+    let excess = self.ours.len().saturating_sub(OURS_MAX);
+    self.ours.drain(..excess);
+  }
+
+  fn asked_now(&self) -> Option<&Asked> {
+    self
+      .asked
+      .as_ref()
+      .filter(|asked| asked.until > Instant::now())
+  }
+
+  /// A start is on its way and nothing of it has shown.
+  fn start_is_pending(&self) -> bool {
+    !self.start_shown
+      && self
+        .asked_now()
+        .is_some_and(|asked| asked.at.elapsed() < START_HOLD)
+  }
+
+  fn next_was_asked(&self) -> bool {
+    self.next_at.is_some_and(|at| at.elapsed() < NEXT_PATIENCE)
+  }
+
+  fn asks(&mut self, target: Option<String>, head: bool) {
+    let before = self.asked_now().map_or(0, |asked| asked.changes);
+    // The same song from its start is no song change, so nothing is to be waited for.
+    if before == 0 && target.is_some() && target == self.seen {
+      self.asked = None;
+      return;
+    }
+    self.asked = Some(Asked {
+      target,
+      changes: before.saturating_add(1),
+      at: Instant::now(),
+      until: Instant::now() + START_PATIENCE,
+      head,
+      taken: false,
+    });
+    self.start_shown = false;
+  }
+
+  /// `uri` started: whether a start spotagui asked for explains it, and that start when `uri` is
+  /// what it aimed at (or `swapped`: the player's other version of it).
+  fn explains(&mut self, uri: &str, swapped: bool) -> (bool, Option<Asked>) {
+    self.start_shown = true;
+    let Some(mut asked) = self.asked.take().filter(|a| a.until > Instant::now()) else {
+      return (false, None);
+    };
+    if asked.target.as_deref() == Some(uri) || swapped {
+      return (true, Some(asked));
+    }
+    asked.changes = asked.changes.saturating_sub(1);
+    if asked.changes == 0 {
+      if asked.target.is_none() {
+        return (true, None);
+      }
+      asked.until = asked.until.min(Instant::now() + START_TAIL);
+    }
+    self.asked = Some(asked);
+    (true, None)
+  }
+}
 
 /// The app-owned queue: `App::native_queue` is the master copy and lives only in spotagui.
 /// Spotify's Connect queue (librespot's or Soloist's) is handed at most ONE entry, the head when
@@ -28,10 +206,18 @@ impl App {
     self.queue_delegation = true;
   }
 
-  /// Whether the own queue's Spotify run goes through Spotify's queue now: asked for, and a
-  /// Spotify player (librespot or Soloist) is the owner and can take it.
+  /// Whether the own queue's Spotify run goes through Spotify's queue now: asked for, and the
+  /// Spotify player that takes it is ours, or one spotagui drives (a list in the window's order,
+  /// a party guest). A phone that plays by itself keeps its queue.
+  ///
+  /// Why: handed to any active device, songs queued on a phone were pulled out of the phone's
+  /// queue into spotagui's, and were gone from it once spotagui closed.
   pub(crate) fn queue_delegating(&self) -> bool {
-    self.queue_delegation && self.spotify_queue_is_editable()
+    self.queue_delegation
+      && self.spotify_queue_is_editable()
+      && (!self.another_device_is_active()
+        || self.sorted_runs()
+        || self.party_parked_queue().is_some())
   }
 
   /// The uris handed to Spotify's queue: the own queue's head when it is a Spotify track (at most
@@ -51,6 +237,31 @@ impl App {
       .collect()
   }
 
+  /// The entries of Spotify's queue group that spotagui put there: what it hands now and what an
+  /// earlier hand-over left. The Queue tab and the party's list hide them; they are listed as own
+  /// rows or as the list's continuation.
+  ///
+  /// Why not only the wanted one: right after an add the group still holds the song handed
+  /// before, which then showed twice until the push and the next read were through.
+  pub fn handed_queue_uris(&self) -> Vec<String> {
+    let mut uris = self.hand.ours.clone();
+    for uri in self.delegated_queue_uris().iter().chain(&self.queue_pushed) {
+      if !uris.contains(uri) {
+        uris.push(uri.clone());
+      }
+    }
+    uris
+  }
+
+  /// The entries of Spotify's queue group a push may replace; `None` when it replaces whatever is
+  /// there (a party guest's player, or entries that would not leave).
+  pub(crate) fn queue_known_entries(&self) -> Option<Vec<String>> {
+    if self.party_parked_queue().is_some() || self.hand.foreign >= FOREIGN_WAITS {
+      return None;
+    }
+    Some(self.handed_queue_uris())
+  }
+
   /// Whether the next entry of the own queue is one Spotify's player plays by itself, so the
   /// end of a context track must not suspend the context.
   pub(crate) fn queue_head_is_delegated(&self) -> bool {
@@ -61,28 +272,131 @@ impl App {
   pub(super) fn note_user_queue_edit(&mut self) {
     self.queue_push_pending = true;
     self.queue_push_retries = 0;
+    self.hand.refused = 0;
+  }
+
+  /// A start of ours went out: what the player keeps of its queue group is not known, so the next
+  /// push is sent whatever it holds (an empty one too). Only when something may be there.
+  pub(super) fn queue_group_is_unknown(&mut self) {
+    self.hand.force |= !self.queue_pushed.is_empty();
+    self.queue_pushed.clear();
+    self.hand.stage = Stage::Wanted;
+    self.queue_push_pending = true;
+  }
+
+  /// The own queue is emptied by hand: what Spotify's queue lists goes with it.
+  pub(super) fn queue_clears_the_group(&mut self) {
+    if !self.queue_delegating() || self.queue_manual_count == 0 {
+      return;
+    }
+    let group = self.queue_group_uris();
+    self.hand.know(&group);
+    self.hand.force = true;
+  }
+
+  /// The uris of the hand-queued entries the last read of Spotify's queue listed.
+  fn queue_group_uris(&self) -> Vec<String> {
+    let entries = self.queue.iter().flat_map(|state| state.queue.iter());
+    entries
+      .take(self.queue_manual_count.min(queue_plan::QUEUE_WINDOW))
+      .map(|item| match item {
+        PlayableInfo::Track(t) => t.uri.clone().unwrap_or_default(),
+        PlayableInfo::Episode(e) => e.uri.clone().unwrap_or_default(),
+      })
+      .collect()
   }
 
   /// Sends the wanted push, once per tick however many edits came. Called by the driver.
   pub fn flush_user_queue(&mut self) {
-    if !std::mem::take(&mut self.queue_push_pending) {
+    if self.hand.recheck_at.is_some_and(|at| at <= Instant::now()) {
+      self.hand.recheck_at = None;
+      self.request_up_next();
+    }
+    if self.hand.retry_at.is_some_and(|at| at <= Instant::now()) {
+      self.hand.retry_at = None;
+      self.queue_push_pending = true;
+    }
+    if !self.queue_push_pending {
       return;
     }
-    if !self.queue_delegating() {
+    // A guest's player holds the host's next song: `party_keep_next` hands it.
+    if self.party_parked_queue().is_some() {
+      self.queue_push_pending = false;
       return;
     }
+    // The wish stays: it goes out once the player can take it.
+    if !self.queue_delegating() || self.hand.start_is_pending() {
+      return;
+    }
+    if self.soloist_is_target() && self.soloist_reported_uri().is_none() {
+      return;
+    }
+    self.queue_push_pending = false;
     let uris = self.delegated_queue_uris();
-    if uris.is_empty() && self.queue_pushed.is_empty() {
+    // An edit that leaves the head alone (an add at the end) changes nothing for Spotify.
+    if uris == self.queue_pushed && !self.hand.force {
       return;
     }
-    // An edit that leaves the head alone (an add at the end) changes nothing for Spotify; a
-    // reconcile retry (`queue_push_retries > 0`) sends again.
-    if uris == self.queue_pushed && self.queue_push_retries == 0 {
-      return;
-    }
-    self.queue_pushed = uris.clone();
+    let before = std::mem::replace(&mut self.queue_pushed, uris.clone());
+    self.hand.know(&before);
+    self.hand.know(&uris);
+    self.hand.force = false;
+    self.hand.retry_at = None;
+    self.hand.stage = Stage::Sent;
     self.queue_push_settle_until = Some(Instant::now() + PUSH_SETTLE);
     self.dispatch(IoEvent::SetUserQueue(uris));
+  }
+
+  /// Spotify answered the push of `sent`. A refused one is not taken for done: it goes out again
+  /// after a moment, a few times, and the head is started by us at the song's end when none
+  /// worked (`queue_boundary`).
+  pub(crate) fn queue_push_answered(&mut self, sent: &[String], answer: HandAnswer) {
+    // A newer push is on its way, or the player is a guest's.
+    if sent != self.queue_pushed || self.party_parked_queue().is_some() {
+      return;
+    }
+    let plays_now = self
+      .hand
+      .play_when_taken
+      .as_ref()
+      .is_some_and(|uri| sent.first() == Some(uri));
+    match answer {
+      HandAnswer::Taken => {
+        self.hand.foreign = 0;
+        self.queue_push_settle_until = Some(Instant::now() + PUSH_SETTLE);
+        self.hand.recheck_at = Some(Instant::now() + PUSH_SETTLE);
+        if plays_now {
+          self.hand.play_when_taken = None;
+          self.queue_skip_to_head();
+        }
+      }
+      HandAnswer::Foreign => {
+        // The read that follows brings them into the own queue, and the push goes out then; the
+        // retry is for a read that fails.
+        self.hand.foreign += 1;
+        self.queue_pushed.clear();
+        self.hand.stage = Stage::Wanted;
+        self.hand.force = true;
+        self.hand.retry_at = Some(Instant::now() + PUSH_SETTLE);
+        self.queue_push_settle_until = None;
+        self.queue_push_retries = 0;
+        self.request_up_next();
+      }
+      HandAnswer::Refused => {
+        self.queue_pushed.clear();
+        self.hand.stage = Stage::Failed;
+        self.hand.force = true;
+        self.queue_push_settle_until = None;
+        if let Some(wait) = REFUSED_WAITS.get(usize::from(self.hand.refused)) {
+          self.hand.refused += 1;
+          self.hand.retry_at = Some(Instant::now() + *wait);
+        }
+        if plays_now {
+          self.hand.play_when_taken = None;
+          self.start_queue_head("");
+        }
+      }
+    }
   }
 
   /// Play next: puts `tracks` in front of the own queue, keeping their order (a later press
@@ -99,14 +413,172 @@ impl App {
     }) {
       return 0;
     }
+    let mut tracks = tracks;
+    // Last to first at the front: the selection ends up in row order. Another device's queue only
+    // takes songs at its end, first to last.
+    if !tracks
+      .iter()
+      .all(|track| self.queue_add_goes_to_the_device(track.uri.as_deref().unwrap_or_default()))
+    {
+      tracks.reverse();
+    }
     let mut queued = 0;
-    // Last to first at the front: the selection ends up in row order.
-    for track in tracks.into_iter().rev() {
+    for track in tracks {
       if self.queue_next(track) {
         queued += 1;
       }
     }
     queued
+  }
+
+  /// Once per tick, before the lists' own watchers: follows the song that plays. `snapshot` is
+  /// what the poll knows; Soloist's own report goes first when it is the player.
+  ///
+  /// Why: the queue was popped by the poll while the queue read hung on Soloist's report, a
+  /// quarter of a second earlier. The read then missed the song that had just started and handed
+  /// it over a second time while it played.
+  pub fn queue_watch(&mut self, snapshot: Option<&PlaybackSnapshot>) {
+    if !self.queue_delegation {
+      return;
+    }
+    let polled = snapshot.and_then(|s| s.item_uri.clone());
+    let Some(uri) = self.soloist_reported_uri().or_else(|| polled.clone()) else {
+      self.hand.seen = None;
+      self.hand.place = None;
+      return;
+    };
+    self.queue_song_seen(&uri);
+    let Some(snapshot) = snapshot.filter(|_| polled.as_deref() == Some(&uri)) else {
+      return;
+    };
+    let duration_ms = u64::from(snapshot.metadata.duration_ms);
+    if duration_ms == 0 {
+      return;
+    }
+    let position_ms = self
+      .soloist_position_ms()
+      .unwrap_or(snapshot.progress_ms as u64);
+    let repeats_one = snapshot.repeat == Some(rspotify::model::enums::RepeatState::Track);
+    // The same song from its start again, after its end or a Next: it was next in the queue.
+    let again = self.hand.place.is_some_and(|before| {
+      position_ms < 5_000
+        && position_ms + 1_000 < before.position_ms
+        && (before.position_ms + NATURAL_END_MS >= before.duration_ms || self.hand.next_was_asked())
+    });
+    if again && !repeats_one {
+      self.queue_song_again(&uri);
+    }
+    self.hand.place = Some(SongPlace {
+      position_ms,
+      duration_ms,
+      at: Instant::now(),
+    });
+    self.queue_boundary(
+      duration_ms.saturating_sub(position_ms),
+      snapshot.is_playing,
+      repeats_one,
+    );
+  }
+
+  /// Soloist named the song it plays (`new`: as a track that started, not in a state report).
+  /// Taken at once: a song it plays only for a moment (Next, Next) is seen too.
+  #[cfg_attr(not(feature = "soloist"), allow(dead_code))]
+  pub(crate) fn queue_note_report(&mut self, new: bool) {
+    let Some(uri) = self
+      .soloist_reported_uri()
+      .filter(|_| self.queue_delegation)
+    else {
+      return;
+    };
+    if self.hand.seen.as_ref() != Some(&uri) {
+      self.queue_song_seen(&uri);
+      return;
+    }
+    let ended = self.hand.place.is_some_and(|place| place.at_end()) || self.hand.next_was_asked();
+    let repeats_one = crate::infra::media_metadata::raw_playback_snapshot(self)
+      .is_some_and(|s| s.repeat == Some(rspotify::model::enums::RepeatState::Track));
+    if new && ended && !repeats_one {
+      #[cfg(feature = "soloist")]
+      if let Some(link) = self.soloist_link() {
+        // The report names no new place: without one the song would look ended for a second time.
+        link.note_seek(0);
+      }
+      self.queue_song_again(&uri);
+    }
+  }
+
+  fn queue_song_seen(&mut self, uri: &str) {
+    if self.hand.seen.as_deref() != Some(uri) {
+      let was_playing = self.hand.seen.is_some();
+      self.queue_track_started(uri, was_playing);
+    }
+  }
+
+  /// The playing song started once more: the next entry of the queue (or of a controlled list)
+  /// when that is the same song.
+  fn queue_song_again(&mut self, uri: &str) {
+    let queued = self
+      .native_queue
+      .first()
+      .is_some_and(|track| track.uri.as_deref() == Some(uri));
+    if queued {
+      self.queue_track_started(uri, true);
+    } else if self.native_queue.is_empty() && self.sorted_handed_next().as_deref() == Some(uri) {
+      self.sorted_note_song_again();
+      self.queue_track_started(uri, true);
+    }
+  }
+
+  /// The song that plays is about to end. Acts once per song, and only where the player will not
+  /// go on by itself: the hand-over failed, or the queue's song replaced the playlist.
+  fn queue_boundary(&mut self, remaining_ms: u64, playing: bool, repeats_one: bool) {
+    let lead = LEAD_MS + self.user_config.behavior.tick_rate_milliseconds;
+    if self.hand.acted
+      || self.hand.start_is_pending()
+      || !crate::core::mixed_plan::boundary_due(Some(remaining_ms), lead, playing)
+    {
+      return;
+    }
+    self.hand.acted = true;
+    if repeats_one || !self.queue_delegating() {
+      return;
+    }
+    if self.queue_head_is_delegated() {
+      if self.hand.stage == Stage::Failed {
+        log::info!("own queue: the player did not take the next song, starting it");
+        self.start_queue_head("");
+      }
+      return;
+    }
+    if self.native_queue.is_empty() {
+      self.queue_resume_context();
+    }
+  }
+
+  /// Goes on with the playlist a start of the queue's head replaced. Returns whether it started.
+  ///
+  /// Why: a player given one song (or a list of songs, of which Soloist plays only the first) has
+  /// left the playlist, so nothing would follow the queue.
+  fn queue_resume_context(&mut self) -> bool {
+    let Some((context, next)) = self.hand.resume.take() else {
+      return false;
+    };
+    if self.context_switch.is_some() {
+      self.start_pending_context_switch();
+      return true;
+    }
+    let player_next = self.hand.seen.as_deref().and_then(|current| {
+      super::sorted_play::player_next_of(self.queue.as_ref(), self.queue_manual_count, current)
+    });
+    if super::sorted_play::player_follows(player_next, &next) {
+      return false;
+    }
+    log::info!("own queue: done, the playlist goes on at {next}");
+    self.hand.own_start = true;
+    self.start_playback_track_in_context(context, next);
+    self.hand.own_start = false;
+    self.queue_group_is_unknown();
+    true
   }
 
   /// A track change was seen (`uri` plays now; `was_playing` when another track played before).
@@ -117,33 +589,63 @@ impl App {
     if !self.queue_delegation || self.queue_owns_playback() {
       return;
     }
-    let muted = self
-      .queue_start_muted_until
-      .take()
-      .is_some_and(|until| until > Instant::now())
-      || self.party_pick_settles();
+    let swapped = self.queue_head_was_swapped(uri);
+    self.hand.seen = Some(uri.to_owned());
+    let ended =
+      self.hand.place.take().is_some_and(|place| place.at_end()) || self.hand.next_was_asked();
+    self.hand.next_at = None;
+    self.hand.acted = false;
+    let (asked, shown) = self.hand.explains(uri, swapped);
+    let muted = asked || self.party_pick_settles();
     self.queue_push_retries = 0;
+    self.hand.refused = 0;
+    self.queue_push_pending |= self.hand.stage == Stage::Failed;
     let queued = self.delegated_queue_uris();
     let queue_was_empty = self.native_queue.is_empty();
     // The handed song is a controlled list's next, not an own queue entry: the list's session
     // judges it (and hands the one after); nothing is popped or corrected here.
     let queued = if queue_was_empty { Vec::new() } else { queued };
     if queue_was_empty && !self.queue_pushed.is_empty() {
+      // Our own start leaves the player's copy of the song where it was.
+      self.hand.force |= shown.is_some();
       self.queue_pushed.retain(|pushed| pushed != uri);
       self.queue_push_pending = true;
     }
-    match queue_plan::check_started(&queued, uri, muted) {
-      Started::Nothing => {}
+    let taken = shown.as_ref().is_some_and(|asked| asked.taken);
+    let started = if taken {
+      Started::Nothing
+    } else if swapped && !queued.is_empty() {
+      Started::Pop(0)
+    } else if !self.queue_delegating() && !self.queue_pushed.iter().any(|pushed| pushed == uri) {
+      // A device that plays by itself owes the own queue nothing.
+      Started::Nothing
+    } else {
+      queue_plan::check_started(&queued, uri, muted)
+    };
+    match started {
+      Started::Nothing => {
+        let resumes = self.hand.resume.as_ref().map(|(_, next)| next == uri);
+        if resumes == Some(true) {
+          self.hand.resume = None;
+        } else if resumes.is_some() && queue_was_empty && ended && !muted && was_playing {
+          self.queue_resume_context();
+        }
+      }
       Started::Pop(at) => {
         // Only the played entry leaves: an out-of-order start must not drop the ones before it.
         self.native_queue.remove(at);
-        if let Some(pos) = self.queue_pushed.iter().position(|u| u == uri) {
+        if shown.is_some() || swapped {
+          // Started by us, or under another uri: the player may still hold its copy.
+          self.queue_group_is_unknown();
+        } else if let Some(pos) = self.queue_pushed.iter().position(|u| u == uri) {
           self.queue_pushed.remove(pos);
         }
         // The next head goes to Spotify now (nothing when the queue is empty).
         self.queue_push_pending = true;
-        // A mixed playlist keeps its place while the queued song plays.
+        self.hand.play_when_taken = None;
+        // A mixed playlist and a sorted list keep their place while the queued song plays.
         self.mixed_note_queued_start(uri);
+        self.sorted_note_queued_start(uri);
         #[cfg(feature = "ai-dj")]
         self.dj.reset_refill_backoff();
         self
@@ -167,17 +669,111 @@ impl App {
     }
   }
 
-  /// Starts the first entry of the own queue now (a jump to a queue row, or the correction of a
-  /// wrong start): that track plus the context's continuation as one `PlayUris` list, because
+  /// Whether `uri` is the own queue's head under another uri: Spotify plays another version of a
+  /// song it cannot play here. True for a song nobody listed that starts exactly where the head
+  /// was due: after the song before it ended with the head in the player's queue, or on our own
+  /// start of the head.
+  ///
+  /// Why: compared by uri alone such a song never left the queue and started again after every
+  /// song. A song that starts in the middle of another was picked by someone (a phone), so it is
+  /// not taken for the head.
+  fn queue_head_was_swapped(&self, uri: &str) -> bool {
+    let Some(head) = self.native_queue.first().and_then(|t| t.uri.as_deref()) else {
+      return false;
+    };
+    let (Some(before), Some(state)) = (self.hand.seen.as_deref(), self.queue.as_ref()) else {
+      return false;
+    };
+    let is = |item: &PlayableInfo, uri: &str| match item {
+      PlayableInfo::Track(t) => t.uri.as_deref() == Some(uri),
+      PlayableInfo::Episode(e) => e.uri.as_deref() == Some(uri),
+    };
+    let listed = self
+      .native_queue
+      .iter()
+      .take(queue_plan::QUEUE_WINDOW)
+      .any(|t| t.uri.as_deref() == Some(uri))
+      || state.queue.iter().any(|item| is(item, uri))
+      || self.sorted_holds(uri);
+    if listed || before == uri {
+      return false;
+    }
+    let ours = self
+      .hand
+      .asked_now()
+      .is_some_and(|asked| asked.head && asked.target.as_deref() == Some(head));
+    let due = self.hand.stage == Stage::Confirmed
+      && self.queue_pushed.first().map(String::as_str) == Some(head)
+      && state
+        .currently_playing
+        .as_ref()
+        .is_some_and(|item| is(item, before))
+      && (self.hand.place.is_some_and(|place| place.at_end()) || self.hand.next_was_asked());
+    ours || (due && self.hand.asked_now().is_none())
+  }
+
+  /// The player holds exactly the own queue's head as its next song, as far as is known.
+  fn queue_head_is_held(&self) -> bool {
+    !self.hand.force
+      && !self.queue_pushed.is_empty()
+      && self.queue_pushed == self.delegated_queue_uris()
+      && self.hand.stage != Stage::Failed
+  }
+
+  /// Plays the own queue's head now: the player gets it as its next song and skips to it, so the
+  /// playlist or list that runs is not replaced and goes on after the queue. Without a player
+  /// that plays, or one that refuses the song, it is started instead.
+  pub(super) fn queue_play_head_now(&mut self) {
+    if self.hand.seen.is_none() {
+      self.start_queue_head("");
+    } else if self.queue_head_is_held() {
+      self.queue_skip_to_head();
+    } else {
+      self.hand.play_when_taken = self.delegated_queue_uris().pop();
+      self.hand.force = true;
+      self.hand.asked = None;
+      self.note_user_queue_edit();
+    }
+  }
+
+  fn queue_skip_to_head(&mut self) {
+    let paused = crate::infra::media_metadata::raw_playback_snapshot(self)
+      .is_some_and(|snapshot| !snapshot.is_playing);
+    self.dispatch(IoEvent::NextTrack);
+    if paused {
+      // A paused player may stay paused after a skip.
+      self.dispatch(IoEvent::StartPlayback(None, None, None));
+    }
+  }
+
+  /// Next pressed under a Spotify player: the head is handed first when the player does not hold
+  /// it yet, and after the queue the replaced playlist goes on. Returns whether it was handled.
+  pub(super) fn queue_transport_next(&mut self) -> bool {
+    if self.playback_owner() != PlaybackOwner::Spotify || !self.queue_delegating() {
+      return false;
+    }
+    if self.queue_head_is_delegated() {
+      if self.hand.seen.is_none() || self.queue_head_is_held() {
+        return false;
+      }
+      self.queue_play_head_now();
+      return true;
+    }
+    self.native_queue.is_empty() && self.queue_resume_context()
+  }
+
+  /// Starts the first entry of the own queue now (the correction of a wrong start, or a player
+  /// that refused it): that track plus the context's continuation as one `PlayUris` list, because
   /// Spotify's player holds no way to start a single track and keep its context. The rest of the
-  /// own queue reaches Spotify's queue by the push that follows. `avoid` is the uri that must not
+  /// own queue reaches Spotify's queue by the push that follows once the start has shown. The
+  /// playlist it replaces is noted and goes on after the queue. `avoid` is the uri that must not
   /// come again in the continuation (the wrong track that started).
   pub(super) fn start_queue_head(&mut self, avoid: &str) {
     let queued = self.delegated_queue_uris();
     let Some(head) = queued.first() else {
       return;
     };
-    let continuation: Vec<String> = self
+    let upcoming: Vec<String> = self
       .queue
       .as_ref()
       .map(|state| {
@@ -189,21 +785,36 @@ impl App {
             PlayableInfo::Track(t) => t.uri.clone(),
             PlayableInfo::Episode(_) => None,
           })
-          .filter(|uri| uri != avoid && uri != head)
           .collect()
       })
       .unwrap_or_default();
+    // A mixed or sorted list keeps its own place and goes on from it.
+    if self.hand.resume.is_none() && self.mixed_context().is_none() && !self.sorted_runs() {
+      let context = crate::infra::media_metadata::raw_playback_snapshot(self)
+        .and_then(|snapshot| snapshot.context_uri)
+        .filter(|uri| uri.starts_with("spotify:") && !uri.starts_with("spotify:track:"));
+      self.hand.resume = context.zip(upcoming.first().cloned());
+    }
+    let continuation: Vec<String> = if self.sorted_handed_next().is_some() {
+      // Its session gives the player one song at a time.
+      Vec::new()
+    } else {
+      upcoming
+        .into_iter()
+        .filter(|uri| uri != avoid && uri != head)
+        .collect()
+    };
     let uris = queue_plan::correction_uris(&queued[..1], &continuation);
-    self.queue_start_muted_until = Some(Instant::now() + START_MUTE);
+    self.sorted_note_queue_start(head);
     // Our own start is no hand-made one: it must not cancel a pending context switch.
     let pending = self.context_switch.take();
     let own = self.mixed_enter_own();
+    self.hand.own_start = true;
     self.dispatch(IoEvent::StartPlayback(None, Some(uris), Some(0)));
+    self.hand.own_start = false;
     self.mixed_leave_own(own);
     self.context_switch = pending;
-    // The new context dropped the cluster's queue group: hand the next head once it settles.
-    self.queue_pushed.clear();
-    self.queue_push_pending = true;
+    self.queue_group_is_unknown();
   }
 
   /// The own queue's Spotify song `uri` is due (it was taken off the queue) while no librespot
@@ -220,7 +831,6 @@ impl App {
       return false;
     }
     log::info!("queued {uri} starts on Soloist (no queue slot without librespot)");
-    self.queue_start_muted_until = Some(Instant::now() + START_MUTE);
     let pending = self.context_switch.take();
     let own = self.mixed_enter_own();
     self.dispatch(IoEvent::StartPlayback(
@@ -230,76 +840,99 @@ impl App {
     ));
     self.mixed_leave_own(own);
     self.context_switch = pending;
-    self.queue_pushed.clear();
-    self.queue_push_pending = true;
+    if let Some(asked) = self.hand.asked.as_mut() {
+      asked.taken = true;
+    }
+    self.queue_group_is_unknown();
     true
   }
 
   /// A fetched Spotify queue is stored: compares its queue group with the handed head. An entry
   /// that is not ours (a phone added it) goes to the end of the own queue and the push that
-  /// follows takes it out of Spotify's queue; a vanished head is handed again. Bounded, and
-  /// silent while a hand-over has not echoed yet.
+  /// follows takes it out of Spotify's queue; a vanished head is handed again, unless it is the
+  /// song that plays. Bounded, and silent while a hand-over has not echoed yet.
   pub(crate) fn reconcile_user_queue(&mut self) {
-    if !self.queue_delegating() || self.queue_push_pending {
+    if !self.queue_delegating() || self.queue_push_pending || self.hand.start_is_pending() {
       return;
     }
     // While a guest follows its host, Spotify's queue holds the host's next song, not an own one.
     if self.party_parked_queue().is_some() {
       return;
     }
-    if self
-      .queue_push_settle_until
-      .is_some_and(|until| until > Instant::now())
-    {
-      return;
-    }
     let Some(state) = self.queue.as_ref() else {
       return;
     };
     // Nothing plays: there is no cluster queue to compare, a push would find no device.
-    if state.currently_playing.is_none() {
+    let playing = match state.currently_playing.as_ref() {
+      Some(PlayableInfo::Track(t)) => t.uri.clone(),
+      Some(PlayableInfo::Episode(e)) => e.uri.clone(),
+      None => return,
+    };
+    let publishes = !state.queue.is_empty();
+    let cluster = self.queue_group_uris();
+    let handed = self.delegated_queue_uris();
+    if self
+      .queue_push_settle_until
+      .is_some_and(|until| until > Instant::now())
+    {
+      // Only good news counts this early: a read may still show the state before the push.
+      if !handed.is_empty() && cluster == handed && self.queue_pushed == handed {
+        self.hand.stage = Stage::Confirmed;
+      }
       return;
     }
-    let group: Vec<PlayableInfo> = state
-      .queue
-      .iter()
-      .take(self.queue_manual_count.min(queue_plan::QUEUE_WINDOW))
-      .cloned()
-      .collect();
-    let cluster: Vec<String> = group
-      .iter()
-      .map(|item| match item {
-        PlayableInfo::Track(t) => t.uri.clone().unwrap_or_default(),
-        PlayableInfo::Episode(e) => e.uri.clone().unwrap_or_default(),
-      })
-      .collect();
-    let mut own: Vec<String> = self
-      .native_queue
-      .iter()
-      .filter_map(|t| t.uri.clone())
-      .collect();
-    // A controlled list's earlier hand-over is a leftover too, never a phone's entry to import.
-    own.extend(self.sorted_controlled_uris());
-    let handed = self.delegated_queue_uris();
-    match queue_plan::reconcile(&handed, &cluster, &own) {
-      Fix::Nothing => self.queue_push_retries = 0,
+    // The head is what plays and its start was not seen here yet: it is played, not lost.
+    if handed.first() == playing.as_ref() && self.hand.seen != playing && !handed.is_empty() {
+      return;
+    }
+    self
+      .hand
+      .ours
+      .retain(|uri| cluster.contains(uri) || handed.contains(uri));
+    match queue_plan::reconcile(&handed, &cluster, &self.hand.ours) {
+      Fix::Nothing => {
+        self.hand.know(&handed);
+        self.hand.stage = if handed.is_empty() {
+          Stage::Wanted
+        } else {
+          Stage::Confirmed
+        };
+        self.queue_pushed = handed;
+        self.hand.force = false;
+        self.hand.refused = 0;
+        self.hand.retry_at = None;
+        self.queue_push_retries = 0;
+      }
       Fix::Push => {
+        // A refused push has its own clock.
+        if self.hand.stage == Stage::Failed {
+          return;
+        }
         if self.queue_push_retries < PUSH_RETRIES {
           self.queue_push_retries += 1;
+          self.hand.force = true;
           self.queue_push_pending = true;
+        } else if publishes && handed.first().is_some_and(|head| !cluster.contains(head)) {
+          // A player that lists nothing at all proves nothing.
+          self.hand.stage = Stage::Failed;
         }
       }
       Fix::Import(at) => {
-        if self.queue_push_retries >= PUSH_RETRIES {
-          return;
-        }
-        self.queue_push_retries += 1;
+        let group: Vec<PlayableInfo> = self
+          .queue
+          .iter()
+          .flat_map(|state| state.queue.iter().take(cluster.len()).cloned())
+          .collect();
         for index in at {
+          // Known from now on: a player that keeps the entry does not bring it in twice.
+          self.hand.know(&cluster[index..=index]);
           // An episode cannot join the own queue: it is only taken out of Spotify's.
           if let Some(PlayableInfo::Track(track)) = group.get(index) {
             self.native_queue.push(track.clone());
           }
         }
+        self.hand.force = true;
+        self.hand.retry_at = None;
         self.queue_push_pending = true;
         self
           .plugin_data_generations
@@ -308,32 +941,71 @@ impl App {
     }
   }
 
-  /// Marks the next track change as one spotagui asked for (called from `dispatch`).
+  /// Notes a start spotagui asks for, so the track change it causes is no divergence (called from
+  /// `dispatch`). The song it aims at is remembered, not a time: with two quick starts the first
+  /// one's song may show before the second's.
   pub(super) fn mute_queue_check_for(&mut self, event: &IoEvent) {
     self.party_log_start(event);
-    self.party_note_start(event);
     // A start that is not spotagui's own ends a mixed playlist session.
     self.mixed_note_dispatch(event);
-    // And one that is not a sorted list's own ends that list's session.
-    self.sorted_note_dispatch(event);
-    let starts = match event {
-      IoEvent::StartPlayback(context, uris, _) => context.is_some() || uris.is_some(),
-      IoEvent::PreviousTrack
-      | IoEvent::ForcePreviousTrack
-      | IoEvent::PlayQueueEntry(..)
-      | IoEvent::ResumeSpotifyContext(..) => true,
-      _ => false,
-    };
+    let replaces = matches!(event, IoEvent::StartPlayback(context, uris, _) if context.is_some() || uris.is_some())
+      || matches!(event, IoEvent::ResumeSpotifyContext(..));
+    if !self.hand.own_start {
+      self.party_note_start(event);
+      // And one that is not a sorted list's own ends that list's session.
+      self.sorted_note_dispatch(event);
+      if replaces || matches!(event, IoEvent::TransferPlaybackToDevice(..)) {
+        self.hand.resume = None;
+        self.hand.play_when_taken = None;
+      }
+    }
     // Playing something else by hand drops the switch (`PlayQueueEntry` and previous stay in the
     // context, so they keep it).
-    if matches!(event, IoEvent::StartPlayback(context, uris, _) if context.is_some() || uris.is_some())
-      || matches!(event, IoEvent::ResumeSpotifyContext(..))
-    {
+    if replaces {
       self.cancel_context_switch();
     }
-    if starts && self.queue_delegation {
-      self.queue_start_muted_until = Some(Instant::now() + START_MUTE);
+    if !self.queue_delegation {
+      return;
     }
+    let target = match event {
+      IoEvent::StartPlayback(_, Some(uris), offset) => uris.get(offset.unwrap_or(0)).cloned(),
+      IoEvent::ResumeSpotifyContext(_, track) => track.clone(),
+      IoEvent::PlayQueueEntry(uri, _) => Some(uri.clone()),
+      IoEvent::StartPlayback(Some(_), None, _)
+      | IoEvent::PreviousTrack
+      | IoEvent::ForcePreviousTrack => None,
+      IoEvent::NextTrack => {
+        self.hand.next_at = Some(Instant::now());
+        return;
+      }
+      _ => return,
+    };
+    // A song file is named by its path, not as the player reports it.
+    let target = target.filter(|uri| uri.starts_with("spotify:track:"));
+    let head = self.hand.own_start
+      && self
+        .native_queue
+        .first()
+        .is_some_and(|track| track.uri == target);
+    self.hand.asks(target, head);
+  }
+
+  /// The timers a later moment would have run out, and the playing song's place near its end.
+  #[cfg(test)]
+  pub(crate) fn queue_time_passes(&mut self) {
+    let now = Instant::now();
+    self.queue_push_settle_until = None;
+    self.up_next_after = None;
+    self.hand.asked = None;
+    self.hand.next_at = None;
+    self.hand.recheck_at = self.hand.recheck_at.map(|_| now);
+    self.hand.retry_at = self.hand.retry_at.map(|_| now);
+  }
+
+  /// What a poll says, for the tests outside `core/app/`.
+  #[cfg(all(test, feature = "soloist"))]
+  pub(crate) fn poll_for_test(&mut self, context: rspotify::model::CurrentPlaybackContext) {
+    self.current_playback_context = Some(context);
   }
 }
 
@@ -412,7 +1084,7 @@ mod tests {
     let mut app = App::default();
     app.enable_queue_delegation();
     app.native_queue = vec![spotify("spotify:track:a")];
-    app.queue_start_muted_until = Some(Instant::now() + Duration::from_secs(5));
+    app.start_playback_context("spotify:playlist:p".to_owned(), None);
     app.queue_track_started("spotify:track:ctx", true);
     assert_eq!(app.native_queue.len(), 1);
   }

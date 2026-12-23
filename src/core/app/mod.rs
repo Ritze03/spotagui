@@ -149,6 +149,7 @@ mod playlists;
 mod plugins;
 mod queue;
 mod queue_own;
+pub(crate) use queue_own::HandAnswer;
 mod queue_suspend;
 mod recap;
 mod route;
@@ -458,8 +459,8 @@ pub struct App {
   queue_push_retries: u8,
   /// Until then the cluster is not compared: a push was just sent and has not echoed.
   queue_push_settle_until: Option<Instant>,
-  /// Until then a changed track is no divergence: spotagui itself asked for a start.
-  queue_start_muted_until: Option<Instant>,
+  /// How the hand-over stands, and the starts spotagui asked for (`core/app/queue_own.rs`).
+  hand: queue_own::HandOver,
   /// When the queue fetch in flight went out (None: none). One fetch at a time: changes that
   /// come while it runs stay pending and go out as one trailing fetch.
   queue_fetch_started: Option<Instant>,

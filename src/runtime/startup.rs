@@ -1423,11 +1423,11 @@ async fn route_decoded_mpris_event(
       true
     }
     MprisEvent::Next => {
-      app_lock.dispatch(IoEvent::NextTrack);
+      app_lock.next_track();
       true
     }
     MprisEvent::Previous => {
-      app_lock.dispatch(IoEvent::PreviousTrack);
+      app_lock.previous_track();
       true
     }
     MprisEvent::Seek(offset_micros) => {
@@ -1773,10 +1773,10 @@ async fn route_decoded_macos_event(
       app_lock.dispatch(IoEvent::PausePlayback);
     }
     MacMediaEvent::Next => {
-      app_lock.dispatch(IoEvent::NextTrack);
+      app_lock.next_track();
     }
     MacMediaEvent::Previous => {
-      app_lock.dispatch(IoEvent::PreviousTrack);
+      app_lock.previous_track();
     }
   }
   true
@@ -1911,10 +1911,10 @@ async fn route_decoded_windows_event(
       app_lock.dispatch(IoEvent::PausePlayback);
     }
     WindowsMediaEvent::Next => {
-      app_lock.dispatch(IoEvent::NextTrack);
+      app_lock.next_track();
     }
     WindowsMediaEvent::Previous => {
-      app_lock.dispatch(IoEvent::PreviousTrack);
+      app_lock.previous_track();
     }
     WindowsMediaEvent::SetPosition(pos) => {
       app_lock.song_progress_ms = *pos as u128;

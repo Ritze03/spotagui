@@ -402,16 +402,54 @@ impl App {
     Some(session.uri_at(next).to_owned())
   }
 
-  /// Every song of a list spotagui controls (empty otherwise): a reconcile reads one of them in
-  /// the player's queue as an older hand-over, not as an entry a phone added.
-  pub(crate) fn sorted_controlled_uris(&self) -> Vec<String> {
-    match self.sorted.session.as_ref() {
-      Some(session) if session.controlled => session
-        .tracks
-        .iter()
-        .map(|track| uri_of(track).to_owned())
-        .collect(),
-      _ => Vec::new(),
+  /// Whether a list plays in the window's order.
+  pub(super) fn sorted_runs(&self) -> bool {
+    self.sorted.session.is_some()
+  }
+
+  /// Whether the running list holds `uri`.
+  pub(super) fn sorted_holds(&self, uri: &str) -> bool {
+    self
+      .sorted
+      .session
+      .as_ref()
+      .is_some_and(|session| session.tracks.iter().any(|track| uri_of(track) == uri))
+  }
+
+  /// A song of the own queue started: the list keeps its place while it plays, also when the
+  /// list holds that song.
+  ///
+  /// Why: the song leaves the own queue before the list looks at what plays, so without this it
+  /// was a wrong song to the list, which replaced it or ended.
+  pub(super) fn sorted_note_queued_start(&mut self, uri: &str) {
+    let Some(session) = self.sorted.session.as_mut() else {
+      return;
+    };
+    session.on_queued = true;
+    session.last_uri = Some(uri.to_owned());
+    session.last_remaining = None;
+    session.seq += 1;
+    if session
+      .expect
+      .as_ref()
+      .is_some_and(|(target, ..)| target == uri)
+    {
+      session.expect = None;
+    }
+  }
+
+  /// The own queue starts `head` itself: until it shows, the list judges nothing.
+  pub(super) fn sorted_note_queue_start(&mut self, head: &str) {
+    if let Some(session) = self.sorted.session.as_mut() {
+      session.expect = Some((head.to_owned(), session.last_uri.clone(), Instant::now()));
+    }
+  }
+
+  /// The playing song ended and started again as the list's next (the song stands twice in a row,
+  /// or a queued one was the list's next too): the list takes it as a new song.
+  pub(super) fn sorted_note_song_again(&mut self) {
+    if let Some(session) = self.sorted.session.as_mut() {
+      session.last_uri = Some(String::new());
     }
   }
 
@@ -455,9 +493,8 @@ impl App {
     if controlled {
       // One song, no context the player could order or go on in by itself.
       self.start_playback_uris(vec![uri], Some(0));
-      // The new play drops the player's queue: hand the next song again once it settles.
-      self.queue_pushed.clear();
-      self.queue_push_pending = true;
+      // The new play may drop the player's queue: hand the next song again once it shows.
+      self.queue_group_is_unknown();
     } else {
       match context {
         Some(context) => self.start_playback_uris_in_context(context, uris, Some(row), sort),
@@ -748,7 +785,8 @@ impl App {
   }
 
   /// What plays after the song that plays, from the list ("Next from ..." in the Queue tab):
-  /// the rows (their place in the shown list) in the order they will play. `None` when the
+  /// the rows (their place in the shown list) in the order they will play. While a queued song
+  /// plays, too: the list's place is its last played song. `None` when the
   /// player's own list is the truth (no session, the player's shuffle, repeat one).
   #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
   pub fn sorted_upcoming(&self, max: usize) -> Option<Vec<(usize, TrackInfo)>> {
@@ -758,11 +796,6 @@ impl App {
     }
     let mut out = Vec::new();
     let mut at = session.index;
-    // A queued song plays now: the list goes on from its own place.
-    if session.on_queued {
-      let row = session.row_at(at);
-      out.push((row, session.tracks[row].clone()));
-    }
     while out.len() < max {
       match next_index(session.len(), at, session.repeat_all()) {
         Some(next) if next != session.index => {
@@ -1027,7 +1060,7 @@ mod tests {
     let preview = app.sorted_upcoming(PREVIEW_MAX).expect("a preview");
     assert_eq!(
       preview.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
-      [0, 1, 2]
+      [1, 2]
     );
     see(&mut app, obs("q", 300, Some(Some("b"))));
     assert_eq!(sent(&rx).map(|(_, offset)| offset), Some(Some(1)));
@@ -1382,8 +1415,12 @@ mod tests {
     starts(&rx);
     // Next was pressed: "a" plays, its next is "b", but the player still holds the old "a".
     see(&mut app, obs("c", 60_000, None));
+    app.queue_track_started(&uri("c"), false);
+    app.flush_user_queue();
+    assert!(matches!(rx.try_recv(), Ok(IoEvent::SetUserQueue(uris)) if uris == vec![uri("a")]));
     assert!(app.sorted_transport(MixedTransport::Next));
     see(&mut app, obs("a", 60_000, None));
+    app.queue_track_started(&uri("a"), true);
     assert_eq!(app.delegated_queue_uris(), vec![uri("b")]);
     app.queue_push_pending = false;
     app.queue_push_settle_until = None;

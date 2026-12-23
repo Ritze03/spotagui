@@ -144,7 +144,7 @@ mod tests {
     assert!(app.native_queue.is_empty());
     assert!(app.pending_context_switch().is_some());
     // The next boundary is the old continuation: now it fires.
-    app.queue_start_muted_until = None;
+    app.queue_time_passes();
     app.queue_track_started(OLD, true);
     assert!(started(&rx));
     assert!(app.pending_context_switch().is_none());

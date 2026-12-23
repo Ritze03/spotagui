@@ -7,7 +7,8 @@
 //! - Escape and a click on empty space clear it.
 //!
 //! A row is keyed by its index in the list plus its URI, so two copies of one track in a
-//! playlist stay two rows. When the list changes, a table moves the selection with its songs
+//! playlist stay two rows. When the list changes, a table and the queue move the selection with
+//! its songs
 //! ([`Selection::remap`]); in the other lists an index whose row now holds another track no
 //! longer counts as selected ([`Selection::prune`]). The selection
 //! belongs to one list at a time (`owner`): selecting in another list starts it over. It is a

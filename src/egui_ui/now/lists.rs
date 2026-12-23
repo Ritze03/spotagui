@@ -15,6 +15,7 @@ use crate::egui_ui::widgets::{
 };
 use eframe::egui::style::ScrollStyle;
 use eframe::egui::{self, vec2, Id, Margin, RichText, ScrollArea, Sense, Ui, UiBuilder};
+use std::sync::Arc;
 
 /// The mock's `.qlist{margin:0 -8px;padding:0 8px 10px}`: the list's box is 8 wider than the rows
 /// on each side, the scrollbar lives in that gutter, and 10 points of padding end the list.
@@ -560,6 +561,62 @@ fn clear_button(ui: &mut Ui, palette: &Palette) -> Option<Command> {
     .then(|| Command::act(Action::ClearQueue))
 }
 
+/// Where row `row` of `old` is in `new`, the queue after a change: the song decides, not the
+/// number. Of several copies the nth stays the nth; `None` when the row is gone, or when a copy
+/// came or went so that it cannot be told which one this was (Delete must not hit another).
+fn follow(old: &QueueView, new: &QueueView, row: usize) -> Option<usize> {
+  let key = old.row(row)?.uri?;
+  let copies = |queue: &QueueView| -> Vec<usize> {
+    (0..queue.len())
+      .filter(|&at| {
+        queue
+          .row(at)
+          .is_some_and(|row| row.uri.as_ref() == Some(&key))
+      })
+      .collect()
+  };
+  let (was, is) = (copies(old), copies(new));
+  if was.len() != is.len() {
+    return None;
+  }
+  is.get(was.iter().position(|&at| at == row)?).copied()
+}
+
+/// The queue changed since the last frame (a song started, an edit): the selection and a running
+/// drag go with their songs.
+///
+/// *Why:* both are row numbers. When a song ended during a drag, the drop moved the row below the
+/// one that was picked up, and the selection was lost or, with two copies, on the wrong row.
+fn follow_queue(ctx: &egui::Context, owner: Id, queue: &Arc<QueueView>) {
+  let id = Id::unique("queue-last-shown");
+  let old: Option<Arc<QueueView>> = ctx.data(|data| data.get_temp(id));
+  if old.as_ref().is_some_and(|old| Arc::ptr_eq(old, queue)) {
+    return;
+  }
+  ctx.data_mut(|data| data.insert_temp(id, queue.clone()));
+  let Some(old) = old else { return };
+  select::with(ctx, |selection| {
+    selection.remap(owner, |row, _| follow(&old, queue, row));
+  });
+  let Some(mut tracks) = dnd::payload(ctx).map(|tracks| (*tracks).clone()) else {
+    return;
+  };
+  let Some(from) = tracks.from.as_mut().filter(|from| from.list == QUEUE) else {
+    return;
+  };
+  from.rows = from
+    .rows
+    .iter()
+    .filter_map(|&row| follow(&old, queue, row))
+    .filter(|&row| row < queue.native.len())
+    .collect();
+  from.rows.sort_unstable();
+  if from.rows.is_empty() {
+    tracks.from = None;
+  }
+  egui::DragAndDrop::set_payload(ctx, tracks);
+}
+
 pub fn queue(
   ui: &mut Ui,
   view: &Snapshot,
@@ -577,6 +634,7 @@ pub fn queue(
     reorder: Some((QUEUE, queue.native.len())),
     row: &|at| queue.row(at),
   };
+  follow_queue(ui.ctx(), rows.owner, queue);
   select::sync(ui.ctx(), rows.owner, |at, uri| rows.key(at) == uri);
   ui.spacing_mut().item_spacing.y = 0.0;
   if queue.context_start() > 0 && queue.len() > 0 {
@@ -986,7 +1044,49 @@ mod tests {
     queue.manual = queue.spotify.items.len();
     queue
   }
-  use std::sync::Arc;
+
+  fn own_queue(names: &[(&str, u64)]) -> Arc<QueueView> {
+    let mut queue = QueueView::default();
+    queue.native = names
+      .iter()
+      .map(|(name, seed)| demo::track(name, "Artist", *seed as _))
+      .collect();
+    Arc::new(queue)
+  }
+
+  #[test]
+  fn a_selection_and_a_drag_go_with_their_songs_when_the_first_one_starts() {
+    let ctx = egui::Context::default();
+    let owner = Id::unique("select-queue");
+    let old = own_queue(&[("a", 1), ("b", 2), ("c", 3)]);
+    follow_queue(&ctx, owner, &old);
+    let key = |at: usize| old.row(at).unwrap().uri.unwrap();
+    select::with(&ctx, |s| s.apply(owner, Mode::Replace, &[0, 1, 2], 2, key));
+    let mut tracks = dnd::Tracks::one(&key(2), "c", None);
+    tracks.from = Some(dnd::Origin {
+      list: QUEUE,
+      rows: vec![0, 2],
+    });
+    egui::DragAndDrop::set_payload(&ctx, tracks);
+    // "a" starts and leaves the queue.
+    follow_queue(&ctx, owner, &own_queue(&[("b", 2), ("c", 3)]));
+    assert_eq!(select::with(&ctx, |s| s.ordered(owner, &[0, 1])), [1]);
+    let from = dnd::payload(&ctx).unwrap().from.clone();
+    assert_eq!(from.unwrap().rows, [1], "the song that plays is let go");
+    // The dragged song starts too: nothing is left to move.
+    follow_queue(&ctx, owner, &own_queue(&[("b", 2)]));
+    assert!(dnd::payload(&ctx).unwrap().from.is_none());
+    assert_eq!(select::with(&ctx, |s| s.count(owner)), 0);
+  }
+
+  #[test]
+  fn a_song_that_stands_twice_keeps_its_own_row_and_is_let_go_when_a_copy_left() {
+    let old = own_queue(&[("x", 1), ("y", 2), ("x", 1)]);
+    let moved = own_queue(&[("y", 2), ("x", 1), ("x", 1)]);
+    assert_eq!(follow(&old, &moved, 2), Some(2));
+    assert_eq!(follow(&old, &moved, 0), Some(1));
+    assert_eq!(follow(&old, &own_queue(&[("y", 2), ("x", 1)]), 2), None);
+  }
 
   #[test]
   fn clicking_a_queue_row_plays_it_and_removing_names_its_position() {
@@ -1553,5 +1653,37 @@ mod tests {
       })
       .collect();
     assert!(!moves.is_empty(), "the drop sent moves: {:?}", rig.out);
+  }
+
+  #[test]
+  fn a_drop_moves_the_dragged_song_when_the_first_one_started_meanwhile() {
+    let mut rig = QueueRig::new();
+    let native = rig.view.queue.native.clone();
+    let dragged = native[2].uri.clone().unwrap();
+    rig.click(2, egui::Modifiers::NONE);
+    let button = |pressed, pos| egui::Event::PointerButton {
+      pos,
+      button: egui::PointerButton::Primary,
+      pressed,
+      modifiers: egui::Modifiers::NONE,
+    };
+    rig.frame(vec![egui::Event::PointerMoved(QueueRig::at(2))]);
+    rig.frame(vec![button(true, QueueRig::at(2))]);
+    rig.frame(vec![egui::Event::PointerMoved(QueueRig::at(3))]);
+    rig.frame(vec![]);
+    Arc::make_mut(&mut rig.view.queue).native.remove(0);
+    let drop = QueueRig::at(3) + vec2(0.0, 12.0);
+    rig.frame(vec![egui::Event::PointerMoved(drop)]);
+    rig.frame(vec![egui::Event::PointerMoved(drop + vec2(0.0, 1.0))]);
+    rig.frame(vec![button(false, drop)]);
+    let moves = rig.out.iter().filter_map(|command| match command {
+      Command::Act(action) => match &**action {
+        Action::MoveQueueItem { uri, from, to } => Some((uri.clone(), *from, *to)),
+        _ => None,
+      },
+      _ => None,
+    });
+    assert_eq!(moves.collect::<Vec<_>>(), [(dragged, 1, 3)]);
+    assert_eq!(rig.picked(), [1], "the selection went with the song too");
   }
 }
