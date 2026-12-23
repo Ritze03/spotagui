@@ -664,12 +664,6 @@ pub fn echo_call(snapshot: &mut Snapshot, call: &Call, now: Instant) {
   }
   match call {
     Call::RetryLyrics => snapshot.lyrics = Arc::new(demo::lyrics(true)),
-    Call::SwitchContext { uri, name } => {
-      Arc::make_mut(&mut snapshot.queue).switch = Some((uri.clone(), name.clone()));
-    }
-    Call::CancelContextSwitch => {
-      Arc::make_mut(&mut snapshot.queue).switch = None;
-    }
     _ => {}
   }
   if let Call::TrackDetails { uri } = call {

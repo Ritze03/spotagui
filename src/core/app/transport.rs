@@ -441,6 +441,12 @@ impl App {
       }
       return;
     }
+    // The list the user asked for next starts at once when nothing is queued before it,
+    // whatever plays: the old list's next song would be heard first.
+    if self.switch_on_next() {
+      self.song_progress_ms = 0;
+      return;
+    }
     if self.mixed_transport(MixedTransport::Next) {
       return;
     }

@@ -79,6 +79,21 @@ pub(super) enum DecodedAdvance {
   None,
 }
 
+/// Whether a pending context switch starts where a decoded source would go on by itself (its
+/// next track, or its end). The queue goes first, and repeat-one keeps replaying.
+#[cfg(feature = "audio-decode-queue")]
+pub(super) fn switch_takes_over(
+  advance: Option<&DecodedAdvance>,
+  queue_len: usize,
+  pending: bool,
+) -> bool {
+  let goes_on = matches!(
+    advance,
+    Some(DecodedAdvance::Dispatch { replay: false } | DecodedAdvance::Teardown)
+  );
+  goes_on && queue_len == 0 && pending
+}
+
 /// Decoded-source auto-advance for one tick, composing [`advance_decision`]
 /// (the shared end-of-track policy) with the action the driver takes on it.
 #[cfg(feature = "audio-decode-queue")]
@@ -413,5 +428,19 @@ mod tests {
         }
       );
     }
+  }
+
+  #[cfg(feature = "audio-decode-queue")]
+  #[test]
+  fn a_pending_switch_takes_over_where_a_decoded_list_would_go_on() {
+    let next = DecodedAdvance::Dispatch { replay: false };
+    assert!(switch_takes_over(Some(&next), 0, true));
+    assert!(switch_takes_over(Some(&DecodedAdvance::Teardown), 0, true));
+    assert!(!switch_takes_over(Some(&next), 1, true), "the queue first");
+    assert!(!switch_takes_over(Some(&next), 0, false));
+    let again = DecodedAdvance::Dispatch { replay: true };
+    assert!(!switch_takes_over(Some(&again), 0, true), "repeat one");
+    assert!(!switch_takes_over(Some(&DecodedAdvance::None), 0, true));
+    assert!(!switch_takes_over(None, 0, true));
   }
 }

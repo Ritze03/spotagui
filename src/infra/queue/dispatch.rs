@@ -972,6 +972,26 @@ async fn resume_or_finish(app: &Arc<Mutex<App>>, end: QueueEnd) {
   #[allow(unused_variables)]
   let playing = true;
 
+  // A list the user asked for next goes before the suspended context's next song.
+  #[cfg(any(feature = "audio-decode-queue", feature = "streaming"))]
+  if !matches!(end, QueueEnd::DeviceLost) && app.lock().await.pending_context_switch().is_some() {
+    #[cfg(feature = "streaming")]
+    {
+      let mut guard = app.lock().await;
+      if guard.queue_now_is_spotify() {
+        guard.pause_native_playback();
+      }
+    }
+    #[cfg(feature = "audio-decode-queue")]
+    if let Some(player) = app.lock().await.take_queue_now_decoded_player() {
+      player.stop();
+    }
+    let mut guard = app.lock().await;
+    guard.queue_now = None;
+    guard.start_pending_context_switch();
+    return;
+  }
+
   // A drain into a decoded context abandons librespot, whether the Spotify
   // slot was skipped mid-play or already ended at EndOfTrack. Any other drain
   // only silences a slot that is still playing (a mid-play skip with only

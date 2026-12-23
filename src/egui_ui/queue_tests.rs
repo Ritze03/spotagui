@@ -1117,3 +1117,148 @@ fn a_controlled_playlist_is_named_as_what_plays_though_the_player_knows_one_song
   let album = Some("spotify:album:x".to_owned());
   assert_eq!(context_shown(&b.app, album.clone()), album);
 }
+
+/// Every kind of list a Spotify song can play in, each started the way the window starts it.
+fn playing(kind: &str) -> Bench {
+  let mut b = Bench::new();
+  match kind {
+    "playlist" => {}
+    // Liked Songs, an artist's Popular list and the search's songs: a list with no context.
+    "liked" => b.liked(),
+    "sorted" => b.list(Some(PLAYLIST), false),
+    "controlled" => b.list(Some(PLAYLIST), true),
+    "one song" => {
+      b.app
+        .dispatch(IoEvent::StartPlayback(None, Some(vec![uri("s")]), Some(0)));
+      b.settle();
+    }
+    other => panic!("{other}"),
+  }
+  b.queue("x");
+  b.queue("y");
+  b.later();
+  b.settle();
+  b.played.clear();
+  b
+}
+
+const KINDS: [&str; 5] = ["playlist", "liked", "sorted", "controlled", "one song"];
+
+#[test]
+fn a_switch_from_any_list_starts_after_the_queue_at_a_songs_end() {
+  for kind in KINDS {
+    let mut b = playing(kind);
+    let next = "spotify:playlist:next".to_owned();
+    assert!(b.app.request_context_switch(next, "Next".to_owned()));
+    for _ in 0..3 {
+      b.plays_through();
+    }
+    assert_eq!(b.played, ["x", "y", "c0"], "{kind}");
+    assert!(b.app.pending_context_switch().is_none(), "{kind}");
+  }
+}
+
+#[test]
+fn next_goes_through_the_queue_and_then_to_the_switch_from_any_list() {
+  for kind in KINDS {
+    let mut b = playing(kind);
+    let next = "spotify:playlist:next".to_owned();
+    b.app.request_context_switch(next, "Next".to_owned());
+    for _ in 0..3 {
+      b.app.next_track();
+      b.pump();
+      b.settle();
+      b.later();
+      b.settle();
+    }
+    assert_eq!(b.played, ["x", "y", "c0"], "{kind}");
+    assert!(b.app.pending_context_switch().is_none(), "{kind}");
+  }
+}
+
+#[test]
+fn a_cancelled_switch_leaves_the_list_as_it_was_and_a_second_one_replaces_the_first() {
+  let mut b = playing("playlist");
+  b.app
+    .request_context_switch("spotify:playlist:next".to_owned(), "Next".to_owned());
+  assert!(b.app.cancel_context_switch());
+  for _ in 0..3 {
+    b.plays_through();
+  }
+  assert_eq!(b.played, ["x", "y", "c1"]);
+  b.sent.clear();
+  b.app
+    .request_context_switch("spotify:playlist:next".to_owned(), "Next".to_owned());
+  b.app
+    .request_context_switch("spotify:album:other".to_owned(), "Other".to_owned());
+  b.plays_through();
+  assert!(
+    b.sent.iter().any(|sent| sent == "play spotify:album:other"),
+    "{:?}",
+    b.sent
+  );
+  assert!(
+    !b.sent.iter().any(|sent| sent.ends_with(":next")),
+    "{:?}",
+    b.sent
+  );
+}
+
+#[test]
+fn the_queue_tab_lists_the_next_lists_songs_in_place_of_the_old_ones() {
+  let mut b = playing("playlist");
+  let listed = |b: &mut Bench| {
+    b.app.note_display_changes();
+    let view = queue_view(&b.app, &[]);
+    (0..view.len())
+      .filter_map(|at| view.row(at)?.uri)
+      .map(|u| short(&u))
+      .collect::<Vec<_>>()
+  };
+  let before = listed(&mut b);
+  b.app.request_switch(
+    "spotify:playlist:next".to_owned(),
+    "Next".to_owned(),
+    crate::core::app::SwitchStart::Context,
+    vec![track("n1"), track("n2")],
+  );
+  assert_eq!(listed(&mut b), ["x", "y", "n1", "n2"]);
+  b.app.cancel_context_switch();
+  assert_eq!(listed(&mut b), before);
+}
+
+#[test]
+fn a_switch_during_a_spotify_song_of_a_mixed_playlist_starts_before_its_local_next() {
+  use crate::core::mixed_plan::Entry;
+  let mut b = Bench::new();
+  b.app.mixed_soloist_for_test();
+  b.app.mixed_set_library(true);
+  b.app.mixed_play(crate::core::app::MixedPlay {
+    playlist: PLAYLIST.to_owned(),
+    order: Some(vec![
+      Entry::spotify(uri("c0")),
+      Entry::local(
+        "spotify:local:a:b:c:60".to_owned(),
+        "file:///music/c.mp3".to_owned(),
+      ),
+      Entry::spotify(uri("c1")),
+    ]),
+    shown: None,
+    shuffle: None,
+    target: crate::core::app::MixedTarget::First,
+  });
+  b.settle();
+  b.later();
+  b.settle();
+  assert!(b.app.mixed_context().is_some());
+  b.app
+    .request_context_switch("spotify:album:next".to_owned(), "Next".to_owned());
+  b.sent.clear();
+  b.ends();
+  b.settle();
+  assert_eq!(
+    b.sent.first().map(String::as_str),
+    Some("play spotify:album:next")
+  );
+  assert!(b.app.pending_context_switch().is_none());
+}

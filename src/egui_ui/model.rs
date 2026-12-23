@@ -283,6 +283,13 @@ pub struct QueueView {
   /// (`App::pending_context_switch`).
   #[serde(default)]
   pub switch: Option<(String, String)>,
+  /// The first songs of the pending target: listed in place of the context's upcoming tracks
+  /// while the switch waits. The old ones stay in `spotify`, so a cancel shows them at once.
+  #[serde(default)]
+  pub coming: Vec<TrackInfo>,
+  /// The pending target starts shuffled: no order of it is known yet.
+  #[serde(default)]
+  pub coming_shuffled: bool,
   /// The local songs of a mixed playlist that the continuation lists between Spotify's own
   /// entries (`App::mixed_upcoming`): which items of `spotify.items` they are, ascending. Empty
   /// with no mixed session, and in a view from before this field.
@@ -322,6 +329,9 @@ impl QueueView {
 
   /// The local song listed at `at` of `spotify.items`, if the item is one.
   pub fn local_at(&self, at: usize) -> Option<&LocalNext> {
+    if at >= self.spotify_listed() {
+      return None;
+    }
     self.locals.iter().find(|local| local.at == at)
   }
 
@@ -373,9 +383,29 @@ impl QueueView {
     }
   }
 
-  /// How many rows there are: the native queue first, then the Spotify queue.
+  /// How many of the Spotify queue's entries are listed: all, or only the hand-queued ones
+  /// while a pending switch lists its target after them.
+  fn spotify_listed(&self) -> usize {
+    match self.switch {
+      Some(_) => self.manual.min(self.spotify.items.len()),
+      None => self.spotify.items.len(),
+    }
+  }
+
+  /// Whether row `index` is a song of the pending target.
+  pub fn is_coming(&self, index: usize) -> bool {
+    self.switch.is_some() && index >= self.context_start()
+  }
+
+  /// How many rows there are: the native queue first, then the Spotify queue (or, after its
+  /// hand-queued entries, the pending target).
   pub fn len(&self) -> usize {
-    self.native.len() + self.spotify.items.len()
+    let coming = if self.switch.is_some() {
+      self.coming.len()
+    } else {
+      0
+    };
+    self.native.len() + self.spotify_listed() + coming
   }
 
   /// Where the context's own upcoming tracks start: the rows before are queued by hand (the
@@ -394,7 +424,15 @@ impl QueueView {
     if let Some(track) = self.native.get(index) {
       return Some(TrackRow::of_track(track));
     }
-    let item = self.spotify.items.get(index - self.native.len())?;
+    let at = index - self.native.len();
+    if at >= self.spotify_listed() {
+      let coming = self
+        .switch
+        .as_ref()
+        .and(self.coming.get(at - self.spotify_listed()));
+      return coming.map(TrackRow::of_track);
+    }
+    let item = &self.spotify.items[at];
     item.track.as_ref().map(TrackRow::of_track).or_else(|| {
       item.episode.as_ref().map(|episode| TrackRow {
         title: episode.name.clone(),

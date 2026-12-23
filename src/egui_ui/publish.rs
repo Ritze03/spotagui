@@ -669,8 +669,8 @@ impl Publisher {
     }
     let playback = playback.map(|(_, shown)| shown);
     // The same for the lists: an empty one the engine has not filled yet keeps last session's.
-    let queue = changes
-      .queue
+    // A pending switch's rows depend on the shuffle, which only moves the playback view.
+    let queue = (changes.queue || (changes.playback && app.pending_context_switch().is_some()))
       .then(|| {
         let held = self.shared.snapshot();
         let scanned = held
@@ -678,7 +678,9 @@ impl Publisher {
           .local
           .as_ref()
           .map_or(&[][..], |list| &list.tracks[..]);
-        queue_view(app, scanned)
+        let mut view = queue_view(app, scanned);
+        saved_coming(&mut view, &self.pages);
+        view
       })
       .filter(|view| !(waiting && view.len() == 0 && held.stale.queue))
       // Like every view here: one that came out the same publishes nothing (a stale one is fresh
@@ -1665,6 +1667,28 @@ fn history_view(app: &App) -> HistoryView {
   }
 }
 
+/// The songs of a pending target the window brought none of, from its saved page, if there is
+/// one, until the engine's read answers.
+fn saved_coming(view: &mut QueueView, pages: &Pages) {
+  let Some((uri, _)) = view.switch.as_ref() else {
+    return;
+  };
+  if view.coming_shuffled || !view.coming.is_empty() {
+    return;
+  }
+  let (kind, key) = match uri.split(':').nth(1) {
+    Some("playlist") => (Kind::Playlist, uri.as_str()),
+    Some("album") => (Kind::Album, uri.rsplit(':').next().unwrap_or(uri)),
+    _ => return,
+  };
+  let saved = crate::egui_ui::collections::page_key(kind, key)
+    .and_then(|key| pages.load::<CollectionView>(&key));
+  if let Some(saved) = saved {
+    view.coming = saved.tracks;
+    view.coming.truncate(crate::core::app::SORTED_PREVIEW_MAX);
+  }
+}
+
 fn queue_view(app: &App, scanned: &[TrackInfo]) -> QueueView {
   // A party guest sees what plays next for everyone: the host's queue and list, not its own
   // player's.
@@ -1706,6 +1730,12 @@ fn queue_view(app: &App, scanned: &[TrackInfo]) -> QueueView {
     switch: app
       .pending_context_switch()
       .map(|switch| (switch.uri.clone(), switch.name.clone())),
+    coming: app
+      .pending_context_switch()
+      .filter(|_| !app.context_switch_shuffled())
+      .map(|switch| switch.preview.clone())
+      .unwrap_or_default(),
+    coming_shuffled: app.context_switch_shuffled(),
     locals: Vec::new(),
     party: app.party_list_label(),
     shared: false,

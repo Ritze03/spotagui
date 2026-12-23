@@ -9,9 +9,11 @@
 
 use super::playlist_manage;
 use crate::core::action::Action;
+use crate::core::app::{SwitchStart, LIKED_TARGET, LOCAL_TARGET, SORTED_PREVIEW_MAX};
+use crate::core::plugin_api::TrackInfo;
 use crate::egui_ui::link::{Call, Command};
 use crate::egui_ui::menu;
-use crate::egui_ui::model::{Card, CardKind, LibraryView, Node};
+use crate::egui_ui::model::{Card, CardKind, CollectionView, LibraryView, Node, Snapshot};
 use crate::egui_ui::style::Palette;
 use crate::egui_ui::widgets::{note_menu_click, open_image, pending, Icon};
 use eframe::egui::{PointerButton, Popup, PopupCloseBehavior, Response, SetOpenCommand, Ui};
@@ -22,8 +24,8 @@ pub struct Facts {
   pub kind: CardKind,
   /// The library holds it (a saved album, a followed artist or playlist, a saved show).
   pub in_library: bool,
-  /// Another playlist or album is not what plays, while a Spotify context does: the card may
-  /// become the context once the playing track and the queue are done.
+  /// Something plays and it is not the card: the card may become the context once the playing
+  /// track and the queue are done.
   pub switchable: bool,
 }
 
@@ -107,10 +109,12 @@ pub fn commands(entry: Entry, card: &Card) -> Vec<Command> {
       Command::act(Action::SetShuffle(true)),
       Command::act(Action::PlayContext { uri, offset: None }),
     ],
-    (Entry::SwitchContext, _) => vec![Command::Call(Call::SwitchContext {
+    (Entry::SwitchContext, _) => vec![switch_command(
       uri,
-      name: card.name.clone(),
-    })],
+      card.name.clone(),
+      SwitchStart::Context,
+      Vec::new(),
+    )],
     (Entry::Keep, CardKind::Album) => act(Action::SaveAlbum(id)),
     (Entry::Keep, CardKind::Artist) => act(Action::FollowArtist(id)),
     (Entry::Keep, CardKind::Podcast) => act(Action::SaveShow(id)),
@@ -121,6 +125,67 @@ pub fn commands(entry: Entry, card: &Card) -> Vec<Command> {
     (Entry::Drop, CardKind::Playlist) => act(Action::UnfollowPlaylist(id)),
     _ => Vec::new(),
   }
+}
+
+/// What plays now, as "Switch context" tells it apart from its target: the context's uri (Liked
+/// Songs and the Local files list by their own names), empty for a song with none, `None` when
+/// nothing plays.
+pub fn playing_identity(view: &Snapshot) -> Option<String> {
+  if view.stale.playback {
+    return None;
+  }
+  let item = view.playback.item.as_ref()?;
+  let file = item
+    .uri
+    .as_deref()
+    .is_some_and(|uri| uri.starts_with("file:"));
+  Some(match view.playback.context_uri.as_deref() {
+    Some(context) if context.ends_with(":collection") => LIKED_TARGET.to_owned(),
+    Some(context) => context.to_owned(),
+    None if file => LOCAL_TARGET.to_owned(),
+    None => String::new(),
+  })
+}
+
+/// "Switch context" is offered for the list `uri`: something plays, and it is not that list.
+/// The one condition of the card menu and the pages' "..." menus.
+pub fn switch_offered(playing: Option<&str>, uri: &str) -> bool {
+  playing.is_some_and(|playing| playing != uri)
+}
+
+/// The one wording of the line, by its target.
+pub fn switch_label(uri: &str, kind: CardKind) -> &'static str {
+  match uri {
+    LIKED_TARGET => "Switch context to Liked Songs",
+    LOCAL_TARGET => "Switch context to Local files",
+    _ => Entry::SwitchContext.label(kind),
+  }
+}
+
+/// The one command of the line. `preview` is cut to what the Queue tab lists.
+pub fn switch_command(
+  uri: String,
+  name: String,
+  start: SwitchStart,
+  mut preview: Vec<TrackInfo>,
+) -> Command {
+  preview.truncate(SORTED_PREVIEW_MAX);
+  Command::Call(Call::SwitchContext {
+    uri,
+    name,
+    start,
+    preview,
+  })
+}
+
+/// The songs of the rows `rows` of `view` that play, in that order: what the Queue tab lists for
+/// a pending switch.
+pub fn switch_preview(view: &CollectionView, rows: impl Iterator<Item = usize>) -> Vec<TrackInfo> {
+  rows
+    .filter(|&row| view.line(row).is_some_and(|line| line.is_playable()))
+    .filter_map(|row| view.tracks.get(row).cloned())
+    .take(SORTED_PREVIEW_MAX)
+    .collect()
 }
 
 /// The folders a playlist can be moved into: (uri, name, depth), depth-first.
@@ -179,7 +244,7 @@ pub fn context_menu(response: &Response, palette: &Palette, card: &Card) {
   let facts = Facts {
     kind: card.kind,
     in_library: in_library(&library, card),
-    switchable: playlist_manage::playing_context(ctx).is_some_and(|playing| playing != card.uri),
+    switchable: switch_offered(playlist_manage::playing(ctx).as_deref(), &card.uri),
   };
   let managed = playlist_manage::playlist_of(ctx, card);
   let palette = *palette;
@@ -221,6 +286,15 @@ pub fn context_menu(response: &Response, palette: &Palette, card: &Card) {
               .data(|d| d.get_temp::<bool>(expanded_id))
               .unwrap_or(false);
             ui.data_mut(|d| d.insert_temp(expanded_id, !was));
+          }
+          Entry::SwitchContext => {
+            let preview = playlist_manage::held_list(ui.ctx(), &card.uri)
+              .map(|view| switch_preview(&view, 0..view.len()))
+              .unwrap_or_default();
+            let (uri, name) = (card.uri.clone(), card.name.clone());
+            let command = switch_command(uri, name, SwitchStart::Context, preview);
+            pending::push(ui.ctx(), vec![command]);
+            ui.close();
           }
           _ => {
             pending::push(ui.ctx(), commands(entry, card));
@@ -343,7 +417,9 @@ mod tests {
       commands(Entry::SwitchContext, &c),
       vec![Command::Call(Call::SwitchContext {
         uri: "spotify:playlist:p".into(),
-        name: "N".into()
+        name: "N".into(),
+        start: SwitchStart::Context,
+        preview: Vec::new(),
       })]
     );
     assert_eq!(
@@ -419,6 +495,42 @@ mod tests {
         before: None,
         into: Some("spotify:folder:2".into())
       })
+    );
+  }
+
+  #[test]
+  fn switch_context_is_offered_whatever_plays_but_not_for_the_list_itself() {
+    use crate::egui_ui::model::{NowPlaying, PlaybackView};
+    let playing = |context: Option<&str>, uri: &str| Snapshot {
+      playback: std::sync::Arc::new(PlaybackView {
+        item: Some(NowPlaying {
+          uri: Some(uri.into()),
+          ..NowPlaying::default()
+        }),
+        context_uri: context.map(str::to_owned),
+        ..PlaybackView::default()
+      }),
+      ..Snapshot::default()
+    };
+    let identity = |context, uri| playing_identity(&playing(context, uri));
+    assert_eq!(identity(None, "spotify:track:t").as_deref(), Some(""));
+    assert_eq!(
+      identity(None, "file:///a.mp3").as_deref(),
+      Some(LOCAL_TARGET)
+    );
+    assert_eq!(
+      identity(Some("spotify:user:me:collection"), "spotify:track:t").as_deref(),
+      Some(LIKED_TARGET)
+    );
+    assert_eq!(playing_identity(&Snapshot::default()), None);
+    let p = "spotify:playlist:p";
+    assert!(switch_offered(Some(""), p));
+    assert!(switch_offered(Some(LOCAL_TARGET), p));
+    assert!(!switch_offered(Some(p), p));
+    assert!(!switch_offered(None, p));
+    assert_eq!(
+      switch_label(LIKED_TARGET, CardKind::Playlist),
+      "Switch context to Liked Songs"
     );
   }
 }

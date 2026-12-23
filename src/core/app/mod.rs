@@ -102,7 +102,8 @@ mod apple_music;
 mod audio_analysis;
 mod construction;
 mod context_switch;
-pub use context_switch::PendingSwitch;
+#[cfg_attr(not(feature = "spotagui"), allow(unused_imports))]
+pub use context_switch::{PendingSwitch, SwitchStart, LIKED_TARGET, LOCAL_TARGET};
 mod mixed_playlist;
 #[cfg_attr(not(feature = "spotagui"), allow(unused_imports))]
 pub use mixed_playlist::{

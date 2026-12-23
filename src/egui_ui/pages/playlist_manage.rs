@@ -19,7 +19,9 @@
 
 use super::name_dialog::{clean_to, Answer, NameDialog, MAX_DESCRIPTION};
 use crate::egui_ui::link::{Call, Command};
-use crate::egui_ui::model::{Card, CardKind, LibraryView, Snapshot};
+use crate::egui_ui::model::{
+  Cached, Card, CardKind, CollectionView, Collections, LibraryView, Snapshot,
+};
 use crate::egui_ui::style::{self, Palette};
 use crate::egui_ui::widgets::{prefs, Icon};
 use eframe::egui::epaint::Shadow;
@@ -113,8 +115,11 @@ pub fn ask(ctx: &Context, ask: Ask) {
 #[derive(Clone)]
 struct Known {
   library: Arc<LibraryView>,
-  /// The Spotify context playing now (for the card menu's "Switch context").
+  /// What plays now, as `card_menu::playing_identity` names it (for "Switch context").
   playing: Option<String>,
+  /// The lists the window holds, for the songs a switch shows at once.
+  collections: Arc<Collections>,
+  cached: Arc<Vec<Cached>>,
 }
 
 /// Once a frame, before the rows: makes the library reachable for
@@ -122,7 +127,9 @@ struct Known {
 pub fn share(ctx: &Context, view: &Snapshot) {
   let known = Known {
     library: Arc::clone(&view.library),
-    playing: view.playback.context_uri.clone(),
+    playing: super::card_menu::playing_identity(view),
+    collections: Arc::clone(&view.collections),
+    cached: Arc::clone(&view.cached),
   };
   ctx.data_mut(|data| data.insert_temp(known_id(), known));
 }
@@ -592,9 +599,22 @@ pub fn library(ctx: &Context) -> Option<Arc<LibraryView>> {
     .map(|known| known.library)
 }
 
-/// The Spotify context playing now, as the window last shared it.
-pub fn playing_context(ctx: &Context) -> Option<String> {
+/// What plays now, as the window last shared it.
+pub fn playing(ctx: &Context) -> Option<String> {
   ctx
     .data(|data| data.get_temp::<Known>(known_id()))
     .and_then(|known| known.playing)
+}
+
+/// The songs of the playlist or album `uri` in a page the window holds, the live one first.
+pub fn held_list(ctx: &Context, uri: &str) -> Option<Arc<CollectionView>> {
+  let known: Known = ctx.data(|data| data.get_temp(known_id()))?;
+  let held = &known.collections;
+  let live = [&held.playlist, &held.album].into_iter().flatten();
+  let cached = known.cached.iter().map(|cached| &cached.view);
+  let found = live
+    .chain(cached)
+    .find(|view| view.len() > 0 && view.context_uri().as_deref() == Some(uri))
+    .cloned();
+  found
 }

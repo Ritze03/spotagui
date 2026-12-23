@@ -8,11 +8,13 @@
 //! engine's content counts only for the page it belongs to, so a header is never drawn over
 //! another page's rows.
 
+use super::card_menu;
 use super::local_folders::{self, FolderPage};
 use super::name_dialog::{Answer, NameDialog};
 use super::table::{self, Sort};
 use super::{heading, scroll, Pick};
 use crate::core::action::{Action, ListTarget};
+use crate::core::app::{SwitchStart, LIKED_TARGET, LOCAL_TARGET};
 use crate::egui_ui::cache::{Covers, Size};
 use crate::egui_ui::catalogue::count_label;
 use crate::egui_ui::collections::page_key;
@@ -20,7 +22,7 @@ use crate::egui_ui::edit;
 use crate::egui_ui::glyphs;
 use crate::egui_ui::link::{Call, Command};
 use crate::egui_ui::menu;
-use crate::egui_ui::model::{Card, CollectionView, Kind, LocalState, Snapshot};
+use crate::egui_ui::model::{Card, CardKind, CollectionView, Kind, LocalState, Snapshot};
 use crate::egui_ui::nav::Page;
 use crate::egui_ui::style::{self, mix, Palette};
 use crate::egui_ui::toast::Notice;
@@ -1507,6 +1509,77 @@ fn can_rename(snapshot: &Snapshot, playlist: &str) -> bool {
   snapshot.library.owned.iter().any(|uri| uri == playlist)
 }
 
+/// The "Switch context" line of this page's "..." menu, with the card menu's wording, condition
+/// and command: its start is what the page's Play button sends now (the shown order of a sorted
+/// or filtered list). `None` where the page is no target or is what plays.
+fn switch_line(
+  snapshot: &Snapshot,
+  view: &CollectionView,
+  state: &State,
+) -> Option<(&'static str, Command)> {
+  let (uri, name, kind) = match view.kind {
+    Kind::Playlist | Kind::Album if !view.from_search => {
+      let uri = view.context_uri()?;
+      let cards = snapshot.library.playlist_cards();
+      let known = cards.iter().find(|card| card.uri == uri);
+      let name = known.map_or(&view.title, |card| &card.name).clone();
+      let kind = if view.kind == Kind::Album {
+        CardKind::Album
+      } else {
+        CardKind::Playlist
+      };
+      (uri, name, kind)
+    }
+    Kind::Liked if !view.from_search => (
+      LIKED_TARGET.to_owned(),
+      "Liked Songs".to_owned(),
+      CardKind::Playlist,
+    ),
+    Kind::Local if view.key == crate::egui_ui::model::LOCAL_KEY => (
+      LOCAL_TARGET.to_owned(),
+      "Local files".to_owned(),
+      CardKind::Playlist,
+    ),
+    _ => return None,
+  };
+  if !card_menu::switch_offered(card_menu::playing_identity(snapshot).as_deref(), &uri) {
+    return None;
+  }
+  let shown = &state.shown.rows;
+  let filtered = !state.filter.trim().is_empty();
+  let mut play = play_shown(view, shown, state.sort, filtered, false);
+  play.extend(table::rest(view, state.sort, &state.filter, &play));
+  let start = switch_start(play)?;
+  let label = card_menu::switch_label(&uri, kind);
+  let preview = card_menu::switch_preview(view, shown.iter().copied());
+  Some((label, card_menu::switch_command(uri, name, start, preview)))
+}
+
+/// What a Play button's commands start, to be run later.
+fn switch_start(commands: Vec<Command>) -> Option<SwitchStart> {
+  let mut start = None;
+  for command in commands {
+    match command {
+      Command::Act(action) => match *action {
+        Action::PlayContext { .. } => start = Some(SwitchStart::Context),
+        Action::PlayUris { uris, offset } => start = Some(SwitchStart::Uris(uris, offset)),
+        _ => {}
+      },
+      Command::Call(Call::PlayMixed(play)) => start = Some(SwitchStart::Mixed(play)),
+      Command::Call(Call::PlaySorted(list)) => {
+        start = Some(SwitchStart::Sorted(Box::new(list), None));
+      }
+      Command::Call(Call::SortedRest(rest)) => {
+        if let Some(SwitchStart::Sorted(_, held)) = start.as_mut() {
+          *held = Some(rest);
+        }
+      }
+      _ => {}
+    }
+  }
+  start
+}
+
 /// The open popup, drawn above the page: the "more" menu or the playlist picker.
 fn popups(
   ui: &mut Ui,
@@ -1576,6 +1649,12 @@ fn popups(
               )
               .clicked()
             };
+            if let Some((label, command)) = switch_line(snapshot, view, state) {
+              if more_row(ui, Icon::Next, label) {
+                commands.push(command);
+                close = true;
+              }
+            }
             if more_row(ui, Icon::AddToQueue, "Add all to queue") {
               commands.extend(queue_all(view));
               close = true;
@@ -2852,5 +2931,93 @@ mod tests {
       total: rows as u32,
       ..CollectionView::default()
     }
+  }
+
+  /// A song with no context plays; the page under test holds `rows` rows.
+  fn switch_of(
+    kind: Kind,
+    key: &str,
+    set: impl FnOnce(&mut State),
+  ) -> Option<(&'static str, Call)> {
+    use crate::egui_ui::model::NowPlaying;
+    let view = Arc::new(view_of(kind, key, 3));
+    let mut snapshot = Snapshot::default();
+    Arc::make_mut(&mut snapshot.playback).item = Some(NowPlaying {
+      uri: Some("spotify:track:t".into()),
+      ..NowPlaying::default()
+    });
+    let mut state = State::default();
+    set(&mut state);
+    state
+      .shown
+      .rows(&view, &snapshot.info, state.sort, &state.filter, None);
+    let (label, command) = switch_line(&snapshot, &view, &state)?;
+    match command {
+      Command::Call(call) => Some((label, call)),
+      other => panic!("{other:?}"),
+    }
+  }
+
+  #[test]
+  fn the_more_menu_switches_with_what_the_pages_play_button_starts() {
+    let uri = "spotify:playlist:p";
+    let (label, call) = switch_of(Kind::Playlist, uri, |_| {}).unwrap();
+    assert_eq!(label, "Switch context to playlist");
+    assert!(matches!(
+      call,
+      Call::SwitchContext { uri: ref target, start: SwitchStart::Context, ref preview, .. }
+        if target == uri && preview.len() == 3
+    ));
+    let (label, call) = switch_of(Kind::Album, "a", |_| {}).unwrap();
+    assert_eq!(label, "Switch context to album");
+    assert!(matches!(
+      call,
+      Call::SwitchContext { ref uri, start: SwitchStart::Context, .. } if uri == "spotify:album:a"
+    ));
+    let (label, call) = switch_of(Kind::Liked, "liked", |_| {}).unwrap();
+    assert_eq!(label, "Switch context to Liked Songs");
+    assert!(matches!(
+      call,
+      Call::SwitchContext {
+        start: SwitchStart::Sorted(..),
+        ..
+      }
+    ));
+    let local = crate::egui_ui::model::LOCAL_KEY;
+    assert!(switch_of(Kind::Artist, "x", |_| {}).is_none());
+    assert!(switch_of(Kind::Local, "folder", |_| {}).is_none());
+    // The demo rows have Spotify uris; what matters is that the local list plays by uri.
+    assert!(matches!(
+      switch_of(Kind::Local, local, |_| {}),
+      Some((
+        _,
+        Call::SwitchContext {
+          start: SwitchStart::Uris(..),
+          ..
+        }
+      ))
+    ));
+  }
+
+  #[test]
+  fn a_sorted_or_filtered_page_switches_to_the_order_it_shows() {
+    let (_, call) = switch_of(Kind::Playlist, "spotify:playlist:p", |state| {
+      state.sort = Sort::default().clicked(table::Column::Title);
+      state.sort = state.sort.clicked(table::Column::Title);
+    })
+    .unwrap();
+    let Call::SwitchContext {
+      start: SwitchStart::Sorted(list, None),
+      preview,
+      ..
+    } = call
+    else {
+      panic!("not a sorted start");
+    };
+    let names = |tracks: &[crate::core::plugin_api::TrackInfo]| -> Vec<String> {
+      tracks.iter().map(|t| t.name.clone()).collect()
+    };
+    assert_eq!(names(&list.tracks), ["Song 2", "Song 1", "Song 0"]);
+    assert_eq!(names(&preview), names(&list.tracks));
   }
 }

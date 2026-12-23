@@ -132,9 +132,15 @@ pub enum Call {
   /// Play next: `App::queue_next_many`, the tracks go in front of the own queue in this order (a
   /// selection keeps its row order; the next press plays before an earlier one).
   QueueNext(Vec<TrackInfo>),
-  /// `App::request_context_switch`: play this playlist or album once the playing track and the
-  /// own queue are done (replaces an earlier request).
-  SwitchContext { uri: String, name: String },
+  /// `App::request_switch`: start this list once the playing track and the own queue are done
+  /// (replaces an earlier request). `start` is what its Play button does, `preview` the first
+  /// songs the window holds of it.
+  SwitchContext {
+    uri: String,
+    name: String,
+    start: crate::core::app::SwitchStart,
+    preview: Vec<TrackInfo>,
+  },
   /// `App::cancel_context_switch`.
   CancelContextSwitch,
   /// `App::request_track_details`: everything Spotify says about the track, for the Info dialog;
@@ -272,8 +278,15 @@ pub fn run_call(app: &mut crate::core::app::App, call: Call) {
       app.refresh_up_next();
       app.note_display_changes();
     }
-    Call::SwitchContext { uri, name } => {
-      app.request_context_switch(uri, name);
+    Call::SwitchContext {
+      uri,
+      name,
+      start,
+      preview,
+    } => {
+      if app.request_switch(uri, name, start, preview) {
+        app.request_switch_preview();
+      }
       app.note_display_changes();
     }
     Call::CancelContextSwitch => {

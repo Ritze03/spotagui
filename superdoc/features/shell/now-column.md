@@ -112,4 +112,4 @@ A track change animates the cover (`widgets/cover.rs:Swap`, the circle that grow
 
 ## Pending context switch
 
-While `QueueView::switch` is set, the Queue tab's "Next from NAME" heading reads "Then: NAME" with a Cancel link (`Call::CancelContextSwitch`), even when the old context lists no upcoming track. See [card menu](../pages/card-menu.md#switch-context).
+While `QueueView::switch` is set, the Queue tab's "Next from NAME" heading reads "Then: NAME" with a Cancel link (`Call::CancelContextSwitch`), even when the old context lists no upcoming track, and the target's first songs (`QueueView::coming`) stand under it in place of the old ones as plain rows. See [card menu](../pages/card-menu.md#switch-context).

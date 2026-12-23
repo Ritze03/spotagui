@@ -349,12 +349,35 @@ pub fn optimistic(
     | Call::RetryLyrics
     | Call::SmartDj(_)
     | Call::QueueNext(_)
-    | Call::SwitchContext { .. }
     | Call::PlayMixed(_)
     | Call::PlaySorted(_)
     | Call::SortedRest(_)
-    | Call::SortedControl(_)
-    | Call::CancelContextSwitch => {}
+    | Call::SortedControl(_) => {}
+    Call::SwitchContext {
+      uri, name, preview, ..
+    } => {
+      // The local list has a shuffle of its own, which the window sees only while a file plays.
+      let file = snapshot.playback.item.as_ref();
+      let file = file
+        .and_then(|item| item.uri.as_deref())
+        .unwrap_or_default();
+      let shuffled = snapshot.playback.shuffle
+        && (uri != crate::core::app::LOCAL_TARGET || file.starts_with("file:"));
+      let queue = Arc::make_mut(&mut snapshot.queue);
+      queue.switch = Some((uri.clone(), name.clone()));
+      queue.coming = if shuffled {
+        Vec::new()
+      } else {
+        preview.clone()
+      };
+      queue.coming_shuffled = shuffled;
+    }
+    Call::CancelContextSwitch => {
+      let queue = Arc::make_mut(&mut snapshot.queue);
+      queue.switch = None;
+      queue.coming.clear();
+      queue.coming_shuffled = false;
+    }
     Call::MoveLibraryItem { item, before, into } => {
       let library = Arc::make_mut(&mut snapshot.library);
       // Both trees: the rootlist's own order (what Custom order draws) and the sorted one.
@@ -1733,5 +1756,38 @@ mod custom_move_tests {
       .map(|node| node.card.uri.as_str())
       .collect();
     assert_eq!(order, ["b", "c", "a"]);
+  }
+
+  #[test]
+  fn a_switch_lists_the_new_songs_at_once_and_a_cancel_brings_the_old_ones_back() {
+    let mut snapshot = Snapshot {
+      queue: std::sync::Arc::new(crate::egui_ui::demo::queue()),
+      ..Snapshot::default()
+    };
+    let before = snapshot.queue.titles();
+    let split = snapshot.queue.context_start();
+    let mut song = crate::egui_ui::demo::track("New", "Artist", 1);
+    song.uri = Some("spotify:track:new".into());
+    let switch = |preview| Call::SwitchContext {
+      uri: "spotify:playlist:p".into(),
+      name: "P".into(),
+      start: crate::core::app::SwitchStart::Context,
+      preview,
+    };
+    optimistic(&mut snapshot, &switch(vec![song.clone()]), |_, _| None);
+    assert_eq!(snapshot.queue.len(), split + 1);
+    assert_eq!(
+      snapshot.queue.titles().last().map(String::as_str),
+      Some("New")
+    );
+    assert_eq!(snapshot.queue.titles()[..split], before[..split]);
+    assert!(snapshot.queue.is_coming(split) && !snapshot.queue.is_coming(split - 1));
+    optimistic(&mut snapshot, &Call::CancelContextSwitch, |_, _| None);
+    assert_eq!(snapshot.queue.titles(), before);
+    // With shuffle on the order is not known: no rows rather than a wrong order.
+    std::sync::Arc::make_mut(&mut snapshot.playback).shuffle = true;
+    optimistic(&mut snapshot, &switch(vec![song]), |_, _| None);
+    assert_eq!(snapshot.queue.len(), split);
+    assert!(snapshot.queue.coming_shuffled);
   }
 }

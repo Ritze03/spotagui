@@ -247,6 +247,8 @@ pub fn queue() -> QueueView {
     loaded: true,
     editable: true,
     origin: Vec::new(),
+    coming: Vec::new(),
+    coming_shuffled: false,
     switch: None,
     locals: Vec::new(),
     party: None,

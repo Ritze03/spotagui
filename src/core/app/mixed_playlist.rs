@@ -1228,8 +1228,30 @@ impl App {
     }
   }
 
+  /// Has the order of `playlist` read now, for a start that comes later (a context switch): read
+  /// at the start itself, the list before it would play on meanwhile.
+  pub(super) fn mixed_prefetch_order(&mut self, playlist: &str) {
+    if playlist.starts_with("spotify:playlist:")
+      && self.mixed_active()
+      && self.mixed.cached(playlist).is_none()
+      && !self.mixed_reading()
+      && self.mixed.want_read.is_none()
+    {
+      self.mixed.want_read = Some(playlist.to_owned());
+    }
+  }
+
+  /// Whether `playlist`'s order is known to hold local songs that this engine would insert.
+  pub(super) fn mixed_knows_local(&self, playlist: &str) -> bool {
+    self.mixed_active()
+      && self
+        .mixed
+        .cached(playlist)
+        .is_some_and(|order| order.has_local)
+  }
+
   /// The shuffle state the next song is judged by.
-  fn mixed_shuffle_now(&self) -> bool {
+  pub(super) fn mixed_shuffle_now(&self) -> bool {
     crate::infra::media_metadata::tracking_playback_snapshot(self)
       .map_or(self.runtime_state.shuffle_enabled, |s| s.shuffle)
   }
@@ -5565,4 +5587,23 @@ mod tests {
 
   mod history;
   mod shown;
+
+  #[test]
+  fn next_during_a_song_file_of_a_mixed_playlist_takes_the_queue_first_then_the_pending_switch() {
+    let (mut app, rx) = adopted(two_in_a_row(), "r2");
+    at(&mut app, spotify_obs("r2", 300));
+    drain(&rx);
+    assert!(app.request_context_switch("spotify:album:n".into(), "N".into()));
+    app.native_queue.push(queued_track(&file("q"), "q"));
+    app.next_track();
+    assert!(is_file_start(&drain(&rx)[0], "q"), "the queue first");
+    assert!(app.pending_context_switch().is_some());
+    app.native_queue.clear();
+    app.next_track();
+    assert!(drain(&rx).iter().any(|event| matches!(
+      event,
+      IoEvent::StartPlayback(Some(context), None, None) if context == "spotify:album:n"
+    )));
+    assert!(app.pending_context_switch().is_none() && app.mixed_context().is_none());
+  }
 }

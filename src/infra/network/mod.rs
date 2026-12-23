@@ -12,6 +12,7 @@ pub mod requests;
 pub mod rootlist;
 pub mod search;
 pub mod search_page;
+mod switch_preview;
 pub mod sync;
 pub mod track_info;
 pub mod user;
@@ -140,6 +141,10 @@ pub enum IoEvent {
     offset: usize,
     generation: u64,
   },
+  /// The first songs of a playlist or album that waits as the next context (uri), for the
+  /// window's Queue tab (`switch_preview.rs`).
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  GetSwitchPreview(String),
   /// Sound features of many tracks (uris, run generation), one request at a time, paced.
   #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
   GetTrackFeatures(Vec<String>, u64),
@@ -859,6 +864,10 @@ impl Network {
       IoEvent::GetTrackDetails(uri) => {
         // A detached task, so the pump does not wait for it.
         tokio::spawn(track_info::fetch_track_details(Arc::clone(&self.app), uri));
+      }
+      IoEvent::GetSwitchPreview(uri) => {
+        // A detached task, so a slow list does not hold the pump.
+        tokio::spawn(switch_preview::fetch(Arc::clone(&self.app), uri));
       }
       IoEvent::GetSearchPage {
         query,

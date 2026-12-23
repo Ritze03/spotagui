@@ -428,6 +428,11 @@ pub fn wide(
   }
   let id = ui.scope_id().with(("wide", &card.uri, &card.name));
   let response = ui.interact(rect, id, Sense::click());
+  // The same menu as a tile's. Not on Liked Songs, which is no playlist of the service's.
+  let managed = card.uri.starts_with("spotify:") && card.uri != super::library::LIKED_URI;
+  if managed {
+    super::card_menu::context_menu(&response, palette, card);
+  }
   let hovered = ui.rect_contains_pointer(rect);
   let t = ui
     .ctx()
@@ -465,7 +470,10 @@ pub fn wide(
     art,
     10.0,
   );
-  image_menu(ui, palette, art, card.image_url.as_deref(), &card.name);
+  // The card menu lists "Open image" itself.
+  if !managed {
+    image_menu(ui, palette, art, card.image_url.as_deref(), &card.name);
+  }
   if let (None, Some(icon)) = (&card.image_url, glyph) {
     icon.paint(
       ui.painter(),

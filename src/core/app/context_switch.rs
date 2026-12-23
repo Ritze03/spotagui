@@ -1,11 +1,33 @@
 use super::*;
 
-/// A context (a playlist) the user asked to move to once the playing track and everything queued
-/// are done. One at a time: a later request replaces it.
+/// The Liked Songs and Local files targets of a switch (no context of their own).
+pub const LIKED_TARGET: &str = "spotify:collection:tracks";
+pub const LOCAL_TARGET: &str = "local:files";
+
+/// How a pending switch starts its target: what the target's own Play button sends.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+pub enum SwitchStart {
+  /// A playlist or album in its own order. A playlist goes through the mixed start, so its
+  /// local songs play too.
+  Context,
+  /// A playlist with local songs, in the order its page shows.
+  Mixed(MixedPlay),
+  /// A sorted or filtered list, or the Liked Songs, with the rows still loading.
+  Sorted(Box<SortedStart>, Option<ListRest>),
+  /// The Local files list.
+  Uris(Vec<String>, Option<usize>),
+}
+
+/// A list the user asked to move to once the playing track and everything queued are done. One
+/// at a time: a later request replaces it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingSwitch {
   pub uri: String,
   pub name: String,
+  pub start: SwitchStart,
+  /// The first songs the target will play, for the Queue tab; empty until they are known.
+  pub preview: Vec<TrackInfo>,
 }
 
 /// Whether a track change starts the pending switch: one waits, the own queue held nothing when
@@ -30,18 +52,89 @@ pub fn is_switchable(uri: &str) -> bool {
 /// trade-off the corrective start already makes); Spotify's player has no way to swap only the
 /// continuation without it.
 impl App {
-  /// Asks for the switch; replaces an earlier request. Refused (false) for a uri that is no
-  /// playlist or album.
+  /// Asks for a switch to a playlist or album in its own order; replaces an earlier request.
+  /// Refused (false) for a uri that is neither.
   #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
   pub fn request_context_switch(&mut self, uri: String, name: String) -> bool {
+    self.request_switch(uri, name, SwitchStart::Context, Vec::new())
+  }
+
+  /// [`App::request_context_switch`] with the target's own way to start, and the songs the window
+  /// holds of it (`preview`).
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn request_switch(
+    &mut self,
+    uri: String,
+    name: String,
+    start: SwitchStart,
+    preview: Vec<TrackInfo>,
+  ) -> bool {
     if self.party_guest_refuses("Playing a list next") {
+      // The window showed it at the click: publish the queue without it.
+      self.display_revisions.bump(DisplayDomain::Queue);
       return false;
     }
-    if !is_switchable(&uri) {
-      return false;
+    if start == SwitchStart::Context {
+      if !is_switchable(&uri) {
+        return false;
+      }
+      // The order of a playlist that may hold local songs is read now, not at the boundary.
+      self.mixed_prefetch_order(&uri);
     }
-    self.context_switch = Some(PendingSwitch { uri, name });
+    self.context_switch = Some(PendingSwitch {
+      uri,
+      name,
+      start,
+      preview,
+    });
     self.note_context_switch_changed();
+    true
+  }
+
+  /// Reads the first songs of a pending playlist or album the window brought none of.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn request_switch_preview(&mut self) {
+    let wanted = self
+      .context_switch
+      .as_ref()
+      .filter(|switch| switch.preview.is_empty() && is_switchable(&switch.uri))
+      .map(|switch| switch.uri.clone());
+    if let Some(uri) = wanted.filter(|_| self.spotify_connected) {
+      self.dispatch_without_spinner(IoEvent::GetSwitchPreview(uri));
+    }
+  }
+
+  /// The songs of the pending target, read in the background. Dropped when another switch (or
+  /// none) waits by now, or the window had brought songs itself.
+  pub(crate) fn set_switch_preview(&mut self, uri: &str, mut tracks: Vec<TrackInfo>) {
+    let Some(switch) = self.context_switch.as_mut() else {
+      return;
+    };
+    if switch.uri != uri || !switch.preview.is_empty() {
+      return;
+    }
+    tracks.truncate(SORTED_PREVIEW_MAX);
+    switch.preview = tracks;
+    self.note_context_switch_changed();
+  }
+
+  /// Whether the pending target will be shuffled, so no order of it can be shown yet.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub fn context_switch_shuffled(&self) -> bool {
+    match self.context_switch.as_ref().map(|switch| &switch.start) {
+      Some(SwitchStart::Uris(..)) => self.decoded_shuffle,
+      Some(_) => self.mixed_shuffle_now(),
+      None => false,
+    }
+  }
+
+  /// Next, with nothing queued before the pending target: it starts now. Returns whether it did.
+  pub(super) fn switch_on_next(&mut self) -> bool {
+    if self.context_switch.is_none() || !self.native_queue.is_empty() || self.queue_owns_playback()
+    {
+      return false;
+    }
+    self.start_pending_context_switch();
     true
   }
 
@@ -67,14 +160,33 @@ impl App {
     self.display_revisions.bump(DisplayDomain::Queue);
   }
 
-  /// Starts the pending context from its first track and clears the switch. The current shuffle
-  /// setting applies, as for any context start.
-  pub(super) fn start_pending_context_switch(&mut self) {
+  /// Starts the pending target and clears the switch, as its Play button starts it (the current
+  /// shuffle setting applies).
+  pub(crate) fn start_pending_context_switch(&mut self) {
     let Some(switch) = self.context_switch.take() else {
       return;
     };
     self.note_context_switch_changed();
-    self.start_playback_context(switch.uri, None);
+    match switch.start {
+      // Only a playlist known to hold local songs: any other order would have to be read first,
+      // and the old list would play on meanwhile.
+      SwitchStart::Context if self.mixed_knows_local(&switch.uri) => self.mixed_play(MixedPlay {
+        playlist: switch.uri,
+        order: None,
+        shown: None,
+        shuffle: None,
+        target: MixedTarget::First,
+      }),
+      SwitchStart::Context => self.start_playback_context(switch.uri, None),
+      SwitchStart::Mixed(play) => self.mixed_play(play),
+      SwitchStart::Sorted(start, rest) => {
+        self.sorted_play(*start);
+        if let Some(rest) = rest {
+          self.sorted_expect_rest(rest);
+        }
+      }
+      SwitchStart::Uris(uris, offset) => self.start_playback_uris(uris, offset),
+    }
   }
 }
 
@@ -190,5 +302,81 @@ mod tests {
       .filter(|e| matches!(e, IoEvent::StartPlayback(Some(_), None, None)))
       .count();
     assert_eq!(count, 1);
+  }
+
+  fn track(name: &str) -> TrackInfo {
+    queued_track(&format!("spotify:track:{name}"), name)
+  }
+
+  fn requested(start: SwitchStart, uri: &str) -> (App, std::sync::mpsc::Receiver<IoEvent>) {
+    let (mut app, rx) = session_free_app();
+    app.spotify_connected = true;
+    app.enable_queue_delegation();
+    assert!(app.request_switch(uri.into(), "T".into(), start, Vec::new()));
+    (app, rx)
+  }
+
+  #[test]
+  fn a_sorted_target_starts_as_its_page_plays_it() {
+    let list = SortedStart {
+      context: None,
+      tracks: vec![track("b"), track("a")],
+      offset: 0,
+      sort: None,
+      controlled: false,
+    };
+    let (mut app, rx) = requested(SwitchStart::Sorted(Box::new(list), None), LIKED_TARGET);
+    app.queue_track_started(OLD, true);
+    let first = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|event| match event {
+      IoEvent::StartPlayback(None, Some(uris), _) => uris.first().cloned(),
+      _ => None,
+    });
+    assert_eq!(first.as_deref(), Some("spotify:track:b"));
+    assert!(app.sorted_runs() && app.pending_context_switch().is_none());
+  }
+
+  #[test]
+  fn a_local_files_target_starts_its_songs() {
+    let start = SwitchStart::Uris(vec!["file:///m/a.mp3".into()], Some(0));
+    let (mut app, rx) = requested(start, LOCAL_TARGET);
+    app.next_track();
+    assert!(
+      std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(
+        event,
+        IoEvent::StartPlayback(None, Some(uris), Some(0)) if uris == ["file:///m/a.mp3"]
+      ))
+    );
+  }
+
+  #[test]
+  fn next_while_a_song_file_plays_starts_the_switch_and_the_queue_still_goes_first() {
+    let (mut app, rx) = requested(SwitchStart::Context, "spotify:album:n");
+    app.claim_decoded_sink(crate::core::source::Source::Local);
+    app.native_queue.push(track("q"));
+    app.next_track();
+    assert!(app.pending_context_switch().is_some(), "the queue first");
+    app.native_queue.clear();
+    while rx.try_recv().is_ok() {}
+    app.next_track();
+    assert!(matches!(
+      rx.try_recv(),
+      Ok(IoEvent::StartPlayback(Some(context), None, None)) if context == "spotify:album:n"
+    ));
+  }
+
+  #[test]
+  fn the_window_is_sent_a_read_only_for_a_target_it_brought_no_songs_of() {
+    let (mut app, rx) = requested(SwitchStart::Context, "spotify:playlist:p");
+    app.request_switch_preview();
+    assert!(matches!(
+      rx.try_recv(),
+      Ok(IoEvent::GetSwitchPreview(uri)) if uri == "spotify:playlist:p"
+    ));
+    app.set_switch_preview("spotify:playlist:other", vec![track("x")]);
+    assert!(app.pending_context_switch().unwrap().preview.is_empty());
+    app.set_switch_preview("spotify:playlist:p", vec![track("y")]);
+    app.request_switch_preview();
+    assert!(rx.try_recv().is_err());
+    assert_eq!(app.pending_context_switch().unwrap().preview.len(), 1);
   }
 }

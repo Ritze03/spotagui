@@ -82,6 +82,10 @@ pub enum Entry {
 /// Which way row `index` is addressed, or `None` when nothing can be done to it: a Spotify entry
 /// of a player that does not take edits (a decoded source or an external device).
 pub fn entry_of(queue: &QueueView, index: usize) -> Option<Entry> {
+  // A song of a list that is yet to start: nothing to start or take out.
+  if queue.is_coming(index) {
+    return None;
+  }
   let native_len = queue.native.len();
   if index < native_len {
     Some(Entry::Own)
@@ -390,6 +394,7 @@ fn queue_trailing(removable: bool, always_shown: bool) -> Trailing {
 fn row_subject(queue: &QueueView, index: usize, row: &TrackRow, liked: bool) -> Subject {
   let local = index
     .checked_sub(queue.native.len())
+    .filter(|_| !queue.is_coming(index))
     .and_then(|at| queue.local_at(at));
   match (local, &row.track, &row.uri) {
     (Some(local), Some(track), Some(file)) => Subject::of_local_row(
@@ -406,6 +411,8 @@ enum Slot {
   Row(usize),
   /// "Next from NAME": the context's own upcoming tracks.
   Context,
+  /// Why a pending switch lists no songs.
+  Shuffled,
 }
 
 /// The lines of a queue of `len` rows whose context part starts at `split`. The "Next in queue"
@@ -650,7 +657,11 @@ pub fn queue(
   let area = ui.available_rect_before_wrap();
   let mut over_row = false;
   let mut drop = Reorder::new(ui, area, queue.native.len());
-  let slots = slots_with(queue.len(), queue.context_start(), queue.switch.is_some());
+  let mut slots = slots_with(queue.len(), queue.context_start(), queue.switch.is_some());
+  if queue.switch.is_some() && queue.coming_shuffled {
+    let at = slots.iter().position(|slot| *slot == Slot::Context);
+    slots.insert(at.map_or(slots.len(), |at| at + 1), Slot::Shuffled);
+  }
   let context = super::playing::playing_from(view).map(|from| from.name);
   list(
     ui,
@@ -661,6 +672,7 @@ pub fn queue(
     |ui, slot| {
       let i = match &slots[slot] {
         Slot::Row(i) => *i,
+        Slot::Shuffled => return heading(ui, palette, "Shuffled when it starts", false),
         Slot::Context => {
           if let Some((_, name)) = &queue.switch {
             out.extend(switch_heading(ui, palette, name, queue.context_start() > 0));

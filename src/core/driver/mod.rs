@@ -724,7 +724,17 @@ impl Driver {
               repeat,
             )
           });
-          match advance {
+          // The list the user asked for next starts where this one would go on: a file has no
+          // song change of a player's that would start it.
+          let pending = $app.pending_context_switch().is_some();
+          let switching = plan::switch_takes_over(advance.as_ref(), queue_len, pending);
+          if switching {
+            if let Some(s) = $app.$playback.as_mut() {
+              s.advancing = true;
+            }
+            $app.start_pending_context_switch();
+          }
+          match advance.filter(|_| !switching) {
             Some(plan::DecodedAdvance::Dispatch { replay }) => {
               if let Some(s) = $app.$playback.as_mut() {
                 s.advancing = true; // atomic check-and-set: one dispatch only
