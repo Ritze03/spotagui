@@ -916,31 +916,60 @@ fn artists(
     let card = seg
       .artist
       .and_then(|artist| artist_card(track?, names.get(artist)?, artist));
-    let mut galley = galley;
-    if let Some(card) = card {
-      let response = ui.interact(own, id.with(at), Sense::click());
-      if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        let mut job = LayoutJob::simple(
-          seg.text.clone(),
-          font.clone(),
-          palette.text,
-          own.width() + 1.0,
-        );
-        job.sections[0].format.underline = egui::Stroke::new(1.0, palette.text);
-        job.wrap.max_rows = 1;
-        galley = ui.painter().layout_job(job);
+    match card {
+      Some(card) => {
+        if link(ui, id.with(at), own, galley, palette) {
+          out.open.push(card);
+        }
       }
-      if response.clicked() {
-        out.open.push(card);
-      }
+      None => ui.painter().galley(own.min, galley, palette.text_2),
     }
-    ui.painter().galley(own.min, galley, palette.text_2);
     x = own.right();
     if cut {
       break;
     }
   }
+}
+
+/// A name drawn as a link over its own rectangle `own`: under the pointer a hand, underlined
+/// and lit. True when it was clicked.
+fn link(
+  ui: &Ui,
+  id: Id,
+  own: Rect,
+  mut galley: std::sync::Arc<egui::Galley>,
+  palette: &Palette,
+) -> bool {
+  let response = ui.interact(own, id, Sense::click());
+  if response.hovered() {
+    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    // The same layout, so a cut name keeps its ellipsis.
+    let mut job = (*galley.job).clone();
+    job.sections[0].format.color = palette.text;
+    job.sections[0].format.underline = egui::Stroke::new(1.0, palette.text);
+    galley = ui.painter().layout_job(job);
+  }
+  ui.painter().galley(own.min, galley, palette.text_2);
+  response.clicked()
+}
+
+/// The page of a Spotify track's album, by the album id the track carries. A local file (or
+/// another source's track, whose id is not Spotify's) has none.
+fn album_card(track: &TrackInfo, image_url: Option<&str>) -> Option<Card> {
+  let spotify = !track.is_local
+    && track
+      .uri
+      .as_deref()
+      .is_some_and(|uri| uri.starts_with("spotify:track:"));
+  let id = track.album_id.as_deref().filter(|id| !id.is_empty())?;
+  spotify.then(|| Card {
+    kind: crate::egui_ui::model::CardKind::Album,
+    uri: format!("spotify:album:{id}"),
+    name: track.album.clone(),
+    sub: track.artists.join(", "),
+    image_url: image_url.map(str::to_owned),
+    pinned: false,
+  })
 }
 
 /// The page of the `at`th artist of a track, by the id the track's credits carry.
@@ -1276,15 +1305,18 @@ fn row(
     out,
   );
   if let Some(album) = cells.album {
-    text(
-      ui,
-      album,
-      0.0,
-      line.album,
-      style::regular(13.0),
-      palette.text_2,
-      Align::Min,
-    );
+    let font = style::regular(13.0);
+    match track.and_then(|track| album_card(track, line.image_url)) {
+      Some(card) => {
+        let galley = single_line(ui, line.album, font, palette.text_2, album.width());
+        let top = album.center().y - galley.size().y / 2.0;
+        let own = Rect::from_min_size(pos2(album.left(), top), galley.size());
+        if link(ui, id.with("album"), own, galley, palette) {
+          out.open.push(card);
+        }
+      }
+      None => text(ui, album, 0.0, line.album, font, palette.text_2, Align::Min),
+    }
   }
   if let Some(cell) = cells.added {
     let shown = props
@@ -3010,6 +3042,61 @@ mod tests {
       "spotify:artist:ar1"
     );
     assert_eq!(artist_card(&track, "Guest", 1), None, "no id, no page");
+  }
+
+  /// A point `dx` into row 0's album cell.
+  fn in_album_cell(view: &CollectionView, dx: f32) -> egui::Pos2 {
+    let row = Rect::from_min_size(pos2(0.0, HEAD), vec2(900.0, ROW));
+    let album = Cols::new(900.0, true, 4, view.len())
+      .cells(row)
+      .album
+      .unwrap();
+    pos2(album.left() + dx, album.center().y)
+  }
+
+  #[test]
+  fn clicking_an_album_name_opens_the_albums_page_without_starting_playback() {
+    let mut view = sample();
+    view.tracks[0].album_id = Some("al1".into());
+    let mut rig = Rig::new();
+    let at = in_album_cell(&view, 3.0);
+    let out = rig.click(&view, None, at);
+    assert_eq!(out.open.len(), 1);
+    assert_eq!(out.open[0].uri, "spotify:album:al1");
+    assert_eq!(out.open[0].name, view.tracks[0].album);
+    assert_eq!(out.open[0].sub, view.tracks[0].artists.join(", "));
+    assert_eq!(out.play, None);
+    assert!(out.commands.is_empty());
+    assert!(picked(&rig, &view).is_empty());
+  }
+
+  #[test]
+  fn clicking_beside_an_album_name_selects_the_row_and_opens_nothing() {
+    let mut view = sample();
+    view.tracks[0].album_id = Some("al1".into());
+    let mut rig = Rig::new();
+    let at = in_album_cell(&view, 150.0);
+    let out = rig.click(&view, None, at);
+    assert!(out.open.is_empty());
+    assert_eq!(picked(&rig, &view), [0]);
+  }
+
+  #[test]
+  fn an_album_name_without_a_spotify_album_id_opens_nothing() {
+    let mut none = sample();
+    none.tracks[0].album_id = None;
+    let mut empty = sample();
+    empty.tracks[0].album_id = Some(String::new());
+    let mut local = sample();
+    local.tracks[0].album_id = Some("al1".into());
+    local.tracks[0].is_local = true;
+    for view in [none, empty, local] {
+      let mut rig = Rig::new();
+      let at = in_album_cell(&view, 3.0);
+      let out = rig.click(&view, None, at);
+      assert!(out.open.is_empty());
+      assert_eq!(picked(&rig, &view), [0]);
+    }
   }
 }
 
