@@ -1100,17 +1100,7 @@ async fn handle_mpris_events(
       continue;
     }
 
-    // A decoded source (local file, Subsonic, radio, or YouTube) owns the
-    // session: route transport through the same IoEvents the keyboard uses
-    // (intercepted by the per-source route_*_event dispatchers before the
-    // Spotify network) so media keys follow the audible source instead of
-    // librespot. This must run *before* the streaming-player branches below,
-    // since librespot is initialized even while a decoded source is playing.
-    #[cfg(feature = "audio-decode")]
-    if route_decoded_mpris_event(&event, &app, &mpris_manager).await {
-      continue;
-    }
-
+    // A party guest's play and pause are the party's, whichever player of its own makes the sound.
     let play_key = match &event {
       MprisEvent::PlayPause => Some(None),
       MprisEvent::Play => Some(Some(true)),
@@ -1121,6 +1111,17 @@ async fn handle_mpris_events(
       if app.lock().await.relay_party_play_key(play) {
         continue;
       }
+    }
+
+    // A decoded source (local file, Subsonic, radio, or YouTube) owns the
+    // session: route transport through the same IoEvents the keyboard uses
+    // (intercepted by the per-source route_*_event dispatchers before the
+    // Spotify network) so media keys follow the audible source instead of
+    // librespot. This must run *before* the streaming-player branches below,
+    // since librespot is initialized even while a decoded source is playing.
+    #[cfg(feature = "audio-decode")]
+    if route_decoded_mpris_event(&event, &app, &mpris_manager).await {
+      continue;
     }
 
     // Dynamically fetch the current active player so MPRIS can target the correct player
@@ -1514,17 +1515,7 @@ async fn handle_macos_media_events(
       continue;
     }
 
-    // A decoded source (local file, Subsonic, radio, or YouTube) owns the
-    // session: route transport through the same IoEvents the keyboard uses
-    // (intercepted by the per-source route_*_event dispatchers before the
-    // Spotify network) so media keys follow the audible source instead of
-    // librespot. This must run *before* `active_streaming_player` below, since
-    // a paused librespot stays active while a decoded source is playing.
-    #[cfg(feature = "audio-decode")]
-    if route_decoded_macos_event(&event, &app).await {
-      continue;
-    }
-
+    // A party guest's play and pause are the party's, whichever player of its own makes the sound.
     let play_key = match &event {
       MacMediaEvent::PlayPause => Some(None),
       MacMediaEvent::Play => Some(Some(true)),
@@ -1535,6 +1526,17 @@ async fn handle_macos_media_events(
       if app.lock().await.relay_party_play_key(play) {
         continue;
       }
+    }
+
+    // A decoded source (local file, Subsonic, radio, or YouTube) owns the
+    // session: route transport through the same IoEvents the keyboard uses
+    // (intercepted by the per-source route_*_event dispatchers before the
+    // Spotify network) so media keys follow the audible source instead of
+    // librespot. This must run *before* `active_streaming_player` below, since
+    // a paused librespot stays active while a decoded source is playing.
+    #[cfg(feature = "audio-decode")]
+    if route_decoded_macos_event(&event, &app).await {
+      continue;
     }
 
     if route_remote_spotify_macos_event(&event, &mut *app.lock().await, &shared_is_playing) {
@@ -1795,17 +1797,7 @@ async fn handle_windows_media_events(
       continue;
     }
 
-    // A decoded source (local file, Subsonic, radio, or YouTube) owns the
-    // session: route transport through the same IoEvents the keyboard uses
-    // (intercepted by the per-source route_*_event dispatchers before the
-    // Spotify network) so SMTC controls follow the audible source instead of
-    // librespot. This must run *before* the streaming-player branches below,
-    // since a paused librespot stays active while a decoded source is playing.
-    #[cfg(feature = "audio-decode")]
-    if route_decoded_windows_event(&event, &app).await {
-      continue;
-    }
-
+    // A party guest's play and pause are the party's, whichever player of its own makes the sound.
     let play_key = match &event {
       WindowsMediaEvent::Play => Some(Some(true)),
       WindowsMediaEvent::Pause => Some(Some(false)),
@@ -1815,6 +1807,17 @@ async fn handle_windows_media_events(
       if app.lock().await.relay_party_play_key(play) {
         continue;
       }
+    }
+
+    // A decoded source (local file, Subsonic, radio, or YouTube) owns the
+    // session: route transport through the same IoEvents the keyboard uses
+    // (intercepted by the per-source route_*_event dispatchers before the
+    // Spotify network) so SMTC controls follow the audible source instead of
+    // librespot. This must run *before* the streaming-player branches below,
+    // since a paused librespot stays active while a decoded source is playing.
+    #[cfg(feature = "audio-decode")]
+    if route_decoded_windows_event(&event, &app).await {
+      continue;
     }
 
     // The local player takes the same paths as the TUI's play/pause, so the App

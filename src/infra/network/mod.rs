@@ -482,6 +482,9 @@ pub struct Network {
   native_idle_recovery: playback::NativeIdleRecoveryState,
   pub party_connection: Option<sync::PartyConnection>,
   pub party_incoming_rx: Option<tokio::sync::mpsc::UnboundedReceiver<sync::SyncMessage>>,
+  /// The party that starts once the relay took the connection, and a guest's name in it.
+  party_opening: Option<(sync::PartySession, String)>,
+  party_limits: sync::SocketLimits,
   /// The pairing prompt of an in-app login that waits for the approval in the browser.
   login_prompt: Option<SpotifyPairingPrompt>,
   /// How many playback polls in a row came back 401. A lone 401 is noise; only
@@ -570,6 +573,8 @@ impl Network {
       native_idle_recovery: playback::NativeIdleRecoveryState::default(),
       party_connection: None,
       party_incoming_rx: None,
+      party_opening: None,
+      party_limits: sync::SocketLimits::default(),
       login_prompt: None,
       consecutive_playback_auth_failures: 0,
       artist_cache: Default::default(),
@@ -1718,51 +1723,54 @@ impl Network {
         .await;
       return;
     }
-    {
-      let mut app = self.app.lock().await;
-      app.set_party_status(sync::PartyStatus::Connecting);
-    }
-
-    let relay_url = {
-      let app = self.app.lock().await;
-      app.user_config.behavior.relay_server_url.clone()
-    };
-
     let mode_str = match &control_mode {
       sync::ControlMode::HostOnly => "host_only",
       sync::ControlMode::SharedControl => "shared_control",
     };
+    let session = sync::PartySession {
+      role: sync::PartyRole::Host,
+      code: String::new(),
+      guests: Vec::new(),
+      control_mode,
+      host_name: "Host".to_string(),
+      host_state_at: None,
+    };
+    self
+      .open_party(
+        "create",
+        &[("control_mode", mode_str)],
+        session,
+        String::new(),
+      )
+      .await;
+  }
 
-    match sync::connect_to_relay(&relay_url, "create", &[("control_mode", mode_str)]).await {
-      Ok((conn, read)) => {
-        let (incoming_tx, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(sync::start_party_reader(read, incoming_tx));
-        self.party_connection = Some(conn);
-        self.party_incoming_rx = Some(incoming_rx);
+  /// Connects to the relay for a new party. The session starts when the relay answers
+  /// (`SyncMessage::Connected`), so the pump goes on and a cancel works at once.
+  async fn open_party(
+    &mut self,
+    action: &str,
+    params: &[(&str, &str)],
+    session: sync::PartySession,
+    name: String,
+  ) {
+    let relay_url = {
+      let mut app = self.app.lock().await;
+      if app.party_session().is_some() {
+        app.set_party_session(None);
+      }
+      app.set_party_status(sync::PartyStatus::Connecting);
+      app.user_config.behavior.relay_server_url.clone()
+    };
+    self.party_opening = Some((session, name));
+    self.connect_party(&relay_url, action, params);
+  }
 
-        let mut app = self.app.lock().await;
-        app.set_party_status(sync::PartyStatus::Hosting);
-        app.set_party_session(Some(sync::PartySession {
-          role: sync::PartyRole::Host,
-          code: String::new(),
-          guests: Vec::new(),
-          control_mode,
-          host_name: "Host".to_string(),
-          host_state_at: None,
-        }));
-      }
-      Err(e) => {
-        let mut app = self.app.lock().await;
-        app.set_party_status(sync::PartyStatus::Disconnected);
-        {
-          let strings = app.strings();
-          app.handle_error_with_message(
-            anyhow!("Failed to start party: {}", e),
-            strings.status.infra.party_start_failed(&e.to_string()),
-          )
-        };
-      }
-    }
+  fn connect_party(&mut self, relay_url: &str, action: &str, params: &[(&str, &str)]) {
+    let (connection, incoming) =
+      sync::open_party_socket(relay_url, action, params, self.party_limits);
+    self.party_connection = Some(connection);
+    self.party_incoming_rx = Some(incoming);
   }
 
   async fn join_party(&mut self, code: String, name: String) {
@@ -1782,51 +1790,22 @@ impl Network {
         .await;
       return;
     }
-    {
-      let mut app = self.app.lock().await;
-      app.set_party_status(sync::PartyStatus::Connecting);
-    }
-
-    let relay_url = {
-      let app = self.app.lock().await;
-      app.user_config.behavior.relay_server_url.clone()
+    let session = sync::PartySession {
+      role: sync::PartyRole::Guest,
+      code: code.to_uppercase(),
+      guests: Vec::new(),
+      control_mode: sync::ControlMode::default(),
+      host_name: String::new(),
+      host_state_at: None,
     };
-
-    match sync::connect_to_relay(&relay_url, "join", &[("code", &code), ("name", &name)]).await {
-      Ok((conn, read)) => {
-        let (incoming_tx, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(sync::start_party_reader(read, incoming_tx));
-        self.party_connection = Some(conn);
-        self.party_incoming_rx = Some(incoming_rx);
-
-        let mut app = self.app.lock().await;
-        app.set_party_status(sync::PartyStatus::Joined);
-        app.set_party_session(Some(sync::PartySession {
-          role: sync::PartyRole::Guest,
-          code: code.to_uppercase(),
-          guests: Vec::new(),
-          control_mode: sync::ControlMode::default(),
-          host_name: String::new(),
-          host_state_at: None,
-        }));
-        app.party_set_me(&name);
-      }
-      Err(e) => {
-        let mut app = self.app.lock().await;
-        app.set_party_status(sync::PartyStatus::Disconnected);
-        {
-          let strings = app.strings();
-          app.handle_error_with_message(
-            anyhow!("Failed to join party: {}", e),
-            strings.status.infra.party_join_failed(&e.to_string()),
-          )
-        };
-      }
-    }
+    let params = [("code", code.as_str()), ("name", name.as_str())];
+    self
+      .open_party("join", &params, session, name.clone())
+      .await;
   }
 
-  /// A guest's connection broke: it joins again with its code and name, three times at most,
-  /// with its session (and so its own queue, put aside) kept meanwhile. Why: a phone that
+  /// A guest's connection broke: it joins again with its code and name, a few times over
+  /// more than a minute, with its session (and so its own queue, put aside) kept meanwhile. Why: a phone that
   /// changes networks, or a relay that restarts, must not end the party for the guest.
   async fn party_connection_lost(&mut self) {
     self.party_connection = None;
@@ -1846,7 +1825,7 @@ impl Network {
     );
     let shared = Arc::clone(&self.app);
     tokio::spawn(async move {
-      tokio::time::sleep(crate::core::app::REJOIN_DELAY * u32::from(tries)).await;
+      tokio::time::sleep(crate::core::app::rejoin_wait(tries)).await;
       shared.lock().await.dispatch(IoEvent::RejoinParty);
     });
   }
@@ -1866,27 +1845,13 @@ impl Network {
         app.user_config.behavior.relay_server_url.clone(),
       )
     };
-    match sync::connect_to_relay(&relay_url, "join", &[("code", &code), ("name", &name)]).await {
-      Ok((conn, read)) => {
-        let (incoming_tx, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
-        tokio::spawn(sync::start_party_reader(read, incoming_tx));
-        self.party_connection = Some(conn);
-        self.party_incoming_rx = Some(incoming_rx);
-        // The relay may still refuse after the upgrade (a full room, a closed one, too many
-        // connections while the old one still counts): only its `joined_room` is a way back in.
-        log::info!("[party] connected again; waiting for the relay to let us in");
-      }
-      Err(e) => {
-        log::info!("[party] joining again failed: {e}");
-        self.party_connection_lost().await;
-      }
-    }
+    // The relay may still refuse after the upgrade (a full room, a closed one, too many
+    // connections while the old one still counts): only its `joined_room` is a way back in.
+    self.connect_party(&relay_url, "join", &[("code", &code), ("name", &name)]);
   }
 
   async fn leave_party(&mut self) {
-    if let Some(conn) = &mut self.party_connection {
-      conn.close().await;
-    }
+    self.party_opening = None;
     self.party_connection = None;
     self.party_incoming_rx = None;
 
@@ -1916,8 +1881,8 @@ impl Network {
     }
 
     self.app.lock().await.party_note_shared(&sync_state);
-    if let Some(conn) = &mut self.party_connection {
-      if let Err(e) = conn.send(&sync_state).await {
+    if let Some(conn) = &self.party_connection {
+      if let Err(e) = conn.send(&sync_state) {
         log::error!("Failed to send sync state: {}", e);
       }
     }
@@ -1933,8 +1898,8 @@ impl Network {
       control_mode: control_mode.to_string(),
     };
 
-    if let Some(conn) = &mut self.party_connection {
-      if let Err(e) = conn.send(&msg).await {
+    if let Some(conn) = &self.party_connection {
+      if let Err(e) = conn.send(&msg) {
         log::error!("Failed to send control mode update: {}", e);
       }
     }
@@ -1982,7 +1947,7 @@ impl Network {
     }
     let shuffled = {
       let app = self.app.lock().await;
-      app.party_host_list().is_some_and(|host| host.shuffle)
+      app.party_room_shuffles()
     };
     // The song's place among the songs that can be sent.
     let mut at = None;
@@ -2038,24 +2003,56 @@ impl Network {
       .await;
   }
 
-  /// The names of songs the host will play, for a guest's Queue tab.
+  /// The names of songs the host will play, for a guest's Queue tab: `ids` holds bare track ids
+  /// and episodes' uris.
   async fn get_party_tracks(&mut self, ids: Vec<String>) {
     #[derive(serde::Deserialize)]
     struct Tracks {
       tracks: Vec<Option<rspotify::model::FullTrack>>,
     }
-    let query = [("ids", ids.join(","))];
-    match self.spotify_get_typed::<Tracks>("tracks", &query).await {
-      Ok(answer) => {
-        let tracks = answer
-          .tracks
-          .iter()
-          .flatten()
-          .map(crate::core::plugin_api::TrackInfo::from)
-          .collect();
-        self.app.lock().await.party_learn_tracks(tracks);
+    let (episodes, tracks): (Vec<String>, Vec<String>) = ids
+      .into_iter()
+      .partition(|id| id.starts_with("spotify:episode:"));
+    if !tracks.is_empty() {
+      let query = [("ids", tracks.join(","))];
+      let answer = self.spotify_get_typed::<Tracks>("tracks", &query).await;
+      let mut app = self.app.lock().await;
+      match answer {
+        Ok(answer) => app.party_learn_tracks(
+          answer
+            .tracks
+            .iter()
+            .flatten()
+            .map(crate::core::plugin_api::TrackInfo::from)
+            .collect(),
+        ),
+        Err(e) => {
+          log::warn!("[party] the host's next songs could not be read: {e:#}");
+          app.party_names_failed(tracks.iter().map(|id| format!("spotify:track:{id}")));
+        }
       }
-      Err(e) => log::warn!("[party] the host's next songs could not be read: {e:#}"),
+    }
+    if !episodes.is_empty() {
+      let bare: Vec<&str> = episodes
+        .iter()
+        .filter_map(|uri| uri.rsplit(':').next())
+        .collect();
+      let answer = self
+        .spotify_api_request_json(
+          reqwest::Method::GET,
+          "episodes",
+          &[("ids", bare.join(","))],
+          None,
+        )
+        .await;
+      let mut app = self.app.lock().await;
+      match answer {
+        Ok(answer) => app.party_learn_tracks(named_episodes(&answer)),
+        Err(e) => {
+          log::warn!("[party] the host's next episodes could not be read: {e:#}");
+          app.party_names_failed(episodes);
+        }
+      }
     }
   }
 
@@ -2065,12 +2062,12 @@ impl Network {
     info: Option<sync::PartyInfo>,
   ) {
     log::debug!("[party] guest sends command {action:?}");
-    let (seen, pic) = {
+    let (seen, pic, rejoining) = {
       let app = self.app.lock().await;
       let pic = matches!(action, sync::PlaybackAction::Hello)
         .then(|| app.party_account_pic())
         .flatten();
-      (app.party_seen(), pic)
+      (app.party_seen(), pic, app.party_rejoining())
     };
     let msg = sync::SyncMessage::PlaybackCommand {
       action,
@@ -2082,8 +2079,8 @@ impl Network {
         ..info.unwrap_or_default()
       })),
     };
-    if let Some(conn) = &mut self.party_connection {
-      if let Err(e) = conn.send(&msg).await {
+    if let Some(conn) = self.party_connection.as_ref().filter(|_| !rejoining) {
+      if let Err(e) = conn.send(&msg) {
         log::error!("Failed to send playback command: {}", e);
       }
     } else {
@@ -2133,6 +2130,48 @@ impl Network {
     let mut latest_state = None;
     for msg in messages {
       match msg {
+        sync::SyncMessage::Connected => {
+          let Some((session, name)) = self.party_opening.take() else {
+            log::info!("[party] connected again; waiting for the relay to let us in");
+            continue;
+          };
+          let mut app = self.app.lock().await;
+          let guest = session.role == sync::PartyRole::Guest;
+          app.set_party_status(if guest {
+            sync::PartyStatus::Joined
+          } else {
+            sync::PartyStatus::Hosting
+          });
+          app.set_party_session(Some(session));
+          if guest {
+            app.party_set_me(&name);
+          }
+        }
+        sync::SyncMessage::ConnectFailed { message } => {
+          let Some((session, _)) = self.party_opening.take() else {
+            log::info!("[party] joining again failed: {message}");
+            self.party_connection_lost().await;
+            return;
+          };
+          self.party_connection = None;
+          self.party_incoming_rx = None;
+          let mut app = self.app.lock().await;
+          app.set_party_status(sync::PartyStatus::Disconnected);
+          let strings = app.strings();
+          let (error, text) = if session.role == sync::PartyRole::Host {
+            (
+              anyhow!("Failed to start party: {message}"),
+              strings.status.infra.party_start_failed(&message),
+            )
+          } else {
+            (
+              anyhow!("Failed to join party: {message}"),
+              strings.status.infra.party_join_failed(&message),
+            )
+          };
+          app.handle_error_with_message(error, text);
+          return;
+        }
         sync::SyncMessage::RoomCreated { code, .. } => {
           let mut app = self.app.lock().await;
           if let Some(session) = app.party_session_mut() {
@@ -2293,16 +2332,23 @@ impl Network {
     app.party_host_plays();
     // The canonical URI: a bare id would compare unequal to the current
     // track's URI and restart it on every state. A song file comes as its tags.
-    let Some(track_uri) = crate::core::party_plan::read_uri(&track_uri) else {
+    // One whose tags are too long to take is a song file this member has no copy of.
+    let readable = crate::core::party_plan::read_uri(&track_uri);
+    let unreadable = readable.is_none();
+    if unreadable && !crate::core::local_entry::is_local_uri(&track_uri) {
       return;
-    };
+    }
+    let track_uri = readable.unwrap_or(track_uri);
     app.note_host_state();
     app.party_park();
     app.party_hear_note(party.note.as_deref());
     let unnamed = app.party_take_list(&party, &track_uri);
+    if !unnamed.is_empty() {
+      app.dispatch_without_spinner(IoEvent::GetPartyTracks(unnamed));
+    }
     // A song file plays as this member's own copy, found the way a playlist's local rows are.
     let track_uri = if crate::core::local_entry::is_local_uri(&track_uri) {
-      match app.party_file_of(&track_uri) {
+      match app.party_file_of(&track_uri).filter(|_| !unreadable) {
         Some(file) => file,
         None => {
           app.party_lacks(&track_uri);
@@ -2313,9 +2359,6 @@ impl Network {
       track_uri
     };
     app.party_has_song();
-    if !unnamed.is_empty() {
-      app.dispatch_without_spinner(IoEvent::GetPartyTracks(unnamed));
-    }
 
     // Latency compensation: estimate how much time passed since the host sent this state
     // The smallest difference seen in this party is the clock skew, so a guest whose clock is
@@ -2338,52 +2381,7 @@ impl Network {
       },
       is_playing,
     };
-
-    let guest = app.party_now();
-    if app.party_rolls_on(&host, &guest) {
-      log::debug!("[party] guest rolls into {track_uri} by itself");
-      return;
-    }
-    let follow = app.party_follow_track(&host, &guest);
-    log::debug!(
-      "[party] guest sync: host={track_uri} at {} playing={is_playing}, here={:?} at {} playing={}, {follow:?}",
-      host.position_ms,
-      guest.uri,
-      guest.position_ms,
-      guest.is_playing
-    );
-    if follow.hold {
-      return;
-    }
-    if follow.start {
-      app.party_forget_seeks();
-      let list = app.party_list_to_load(&track_uri);
-      app.party_start(list, host.position_ms, is_playing);
-    }
-    if follow.on_track {
-      app.party_keep_next(&track_uri);
-    }
-
-    // Play/pause sync
-    // After a track switch, explicitly apply host pause state since starting playback may
-    // begin playing even when host is paused.
-    if (!follow.on_track && !is_playing) || (follow.on_track && guest.is_playing != is_playing) {
-      if is_playing {
-        app.dispatch(IoEvent::StartPlayback(None, None, None));
-      } else {
-        app.dispatch(IoEvent::PausePlayback);
-      }
-    }
-
-    // Position drift correction (>3s triggers one seek, then the guest waits for it to settle)
-    if follow.on_track {
-      if let Some(position_ms) =
-        app.party_follow_seek(host.position_ms, guest.position_ms, is_playing)
-      {
-        log::debug!("[party] guest follows the host to {position_ms} ms");
-        app.party_seek_player(position_ms);
-      }
-    }
+    app.party_follow_host(&host);
   }
 
   async fn handle_incoming_playback_command(
@@ -2459,6 +2457,22 @@ impl Network {
     // Queued behind the command on the serial pump; the 2 s tick repeats it.
     app.dispatch(IoEvent::SyncPlayback);
   }
+}
+
+/// The episodes of an `episodes?ids=` answer as rows of the Queue tab.
+fn named_episodes(answer: &serde_json::Value) -> Vec<crate::core::plugin_api::TrackInfo> {
+  let episodes = answer["episodes"].as_array().into_iter().flatten();
+  episodes
+    .filter_map(|episode| {
+      let mut row = crate::core::app::unnamed_track(episode["uri"].as_str()?);
+      row.name = episode["name"].as_str()?.to_owned();
+      row.duration_ms = episode["duration_ms"].as_u64().unwrap_or(0);
+      row
+        .artists
+        .extend(episode["show"]["name"].as_str().map(str::to_owned));
+      Some(row)
+    })
+    .collect()
 }
 
 /// The songs of a list answer: `uris` (a playlist read by uri), else the uri of each item.

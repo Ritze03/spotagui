@@ -136,9 +136,10 @@ mod party_profile;
 mod persistence;
 mod playback_routing;
 pub(crate) use party::{
-  clean_text, party_lost_text, PartyNow, PartyStartAt, PARTY_VERSION, REJOIN_DELAY,
+  clean_text, party_lost_text, rejoin_wait, PartyNow, PartyStartAt, PARTY_VERSION,
 };
 pub(crate) use party_commands::GuestAsk;
+pub(crate) use party_list::unnamed_track;
 pub(crate) use playback_routing::PlaybackOwner;
 #[cfg(test)]
 pub(crate) use playback_routing::NOTHING_PLAYING_STATUS;
@@ -760,6 +761,9 @@ pub struct App {
   /// What a guest remembers of following the host: its seeks and the start it issued
   /// (`party.rs:PartyFollowState`).
   party_seek: party::PartyFollowState,
+  /// The party bench's player is a model of Soloist.
+  #[cfg(test)]
+  party_soloist_for_test: bool,
   /// A StartPlayback request parked while no usable backend exists (native
   /// session recovering, or startup init still materializing one). Replayed
   /// once the backend is ready so the user's press isn't silently dropped.

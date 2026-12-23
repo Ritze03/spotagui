@@ -24,6 +24,7 @@ enum Route {
   AudioAnalysis(String),
   ArtistAlbums(String),
   Show(String),
+  Episodes,
   ShowEpisodes(String),
   Recommendations,
   MadeForYou,
@@ -100,6 +101,7 @@ impl Route {
       ("GET", ["artists", artist, "related-artists"]) => Self::RelatedArtists(id(artist)),
       ("GET", ["artists", artist, "albums"]) => Self::ArtistAlbums(id(artist)),
       ("GET", ["shows", show]) => Self::Show(id(show)),
+      ("GET", ["episodes"]) => Self::Episodes,
       ("GET", ["shows", show, "episodes"]) => Self::ShowEpisodes(id(show)),
       ("GET", ["recommendations"]) => Self::Recommendations,
       ("GET", ["audio-analysis", track]) => Self::AudioAnalysis(id(track)),
@@ -211,6 +213,7 @@ async fn run(
     Route::RelatedArtists(id) => catalog::related_artists(session, &id).await,
     Route::ArtistAlbums(id) => catalog::artist_albums(session, &id, paging(20)).await,
     Route::Show(id) => catalog::show(session, &id).await,
+    Route::Episodes => catalog::episodes_by_ids(session, value("ids").unwrap_or_default()).await,
     Route::ShowEpisodes(id) => catalog::show_episodes(session, &id, paging(20)).await,
     Route::Recommendations => catalog::recommendations(session, query).await,
     Route::AudioAnalysis(id) => catalog::audio_analysis(session, &id).await,
@@ -451,6 +454,10 @@ mod tests {
       Some(Route::AlbumTracks("xyz".into()))
     );
     assert_eq!(Route::parse(&Method::GET, "tracks"), Some(Route::Tracks));
+    assert_eq!(
+      Route::parse(&Method::GET, "episodes"),
+      Some(Route::Episodes)
+    );
     assert_eq!(
       Route::parse(&Method::GET, "tracks/abc/lyrics"),
       Some(Route::TrackLyrics("abc".into()))

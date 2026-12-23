@@ -93,6 +93,8 @@ impl App {
   /// A guest lacks the host's song file `entry`: its player is silent for the song and it says
   /// once which song it is. Why not a Spotify song of the same name: it may be another recording.
   pub(crate) fn party_lacks(&mut self, entry: &str) {
+    self.party_seek.list.heard = Some(entry.to_string());
+    self.party_seek.last_host = None;
     if self.party_seek.lacked.as_deref() == Some(entry) {
       return;
     }
@@ -118,8 +120,13 @@ impl App {
     let (title, artist) = names_of(entry);
     let note = format!("The host doesn't have '{title}' by {artist}, so it was skipped");
     log::info!("[party] host has no file for a guest's song {entry}");
-    self.set_status_message(note.clone(), 6);
+    self.party_host_says(note);
+  }
+
+  /// Something about a guest's request that everyone should read.
+  pub(super) fn party_host_says(&mut self, note: String) {
     self.party_seek.list.note = Some((clean_text(&note), Instant::now()));
+    self.set_status_message(note, 6);
   }
 
   /// The host's note while it is fresh.

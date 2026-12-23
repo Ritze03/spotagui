@@ -102,7 +102,8 @@ worth knowing before adding an event:
 ### Listening Party / sync
 
 `src/infra/network/sync.rs` is pure WebSocket transport (`SyncMessage`,
-`PartyConnection`); lifecycle logic lives in `src/infra/network/mod.rs`. Handlers
+`PartyConnection`). `open_party_socket` never blocks the pump: one task connects (10 s), writes,
+reads and tells a guest when the host went silent (15 s), and `Connected` starts the session; lifecycle logic lives in `src/infra/network/mod.rs`. Handlers
 dispatch `StartParty` / `JoinParty` / `SetPartyControlMode` / `LeaveParty`;
 `SyncPlayback` is fired by `App::on_tick` every 2s while hosting, not by a handler.
 

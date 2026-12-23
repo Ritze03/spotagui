@@ -17,6 +17,11 @@ const SHARE_PACE: Duration = Duration::from_millis(250);
 const ROLL_LEFT_MS: u64 = 4000;
 /// ... and is started there after this long when it did not.
 const ROLL_PATIENCE: Duration = Duration::from_secs(5);
+/// Names that could not be read are asked for again after this long.
+#[cfg(not(test))]
+const NAMES_RETRY: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const NAMES_RETRY: Duration = Duration::from_millis(30);
 
 /// The host's list as a guest shows and plays it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -53,6 +58,9 @@ pub(super) struct ListState {
   /// Guest: the songs of the host's list by uri, and the ones already asked for.
   tracks: HashMap<String, TrackInfo>,
   asked: HashSet<String>,
+  names_again_at: Option<Instant>,
+  /// Guest: the host's song it is on, or silent for, by the uri the host shares.
+  pub(super) heard: Option<String>,
   /// Host: the guest whose list plays.
   provider: Option<Provider>,
   /// Host: a song of a guest it skipped, and when.
@@ -236,6 +244,16 @@ impl App {
     }
   }
 
+  /// The host starts a list of its own.
+  ///
+  /// Why not left to [`Self::party_note_start`]: a list kept in order starts with one song, and
+  /// that one is easily in the guest's list too, which then named the host's list for good.
+  pub(super) fn party_forget_provider(&mut self) {
+    if self.party_seek.list.provider.take().is_some() {
+      self.display_revisions.bump(DisplayDomain::Queue);
+    }
+  }
+
   #[cfg(test)]
   pub(crate) fn party_forget_pick_for_test(&mut self) {
     self.party_seek.picked = None;
@@ -248,7 +266,8 @@ impl App {
 
   // ---- a guest ----
 
-  /// The host shared its list. Returns the ids of the tracks whose names are not known here.
+  /// The host shared its list. Returns the songs whose names are not known here: tracks by id,
+  /// episodes by uri.
   pub(crate) fn party_take_list(&mut self, info: &PartyInfo, song: &str) -> Vec<String> {
     if info.v == 0 {
       return Vec::new();
@@ -283,9 +302,15 @@ impl App {
       }),
       song: Some(song.to_string()),
     };
-    if self.party_seek.list.host.as_ref() == Some(&host) {
-      return Vec::new();
+    let asked = &mut self.party_seek.commands.asked_shuffle;
+    if asked.is_some_and(|(on, _)| on == host.shuffle) {
+      *asked = None;
     }
+    let waits = self
+      .party_seek
+      .list
+      .names_again_at
+      .is_some_and(|at| at > Instant::now());
     let mut missing = Vec::new();
     for uri in host.next.iter().flatten() {
       if self.party_seek.list.tracks.contains_key(uri) {
@@ -297,16 +322,27 @@ impl App {
       let list = &mut self.party_seek.list;
       if let Some(track) = known {
         list.tracks.insert(uri.clone(), track);
-      } else if let Some(id) = uri.strip_prefix("spotify:track:") {
-        if list.asked.insert(uri.clone()) {
-          missing.push(id.to_string());
-        }
+      } else if !waits && party_plan::is_spotify(uri) && list.asked.insert(uri.clone()) {
+        let id = uri.strip_prefix("spotify:track:").unwrap_or(uri);
+        missing.push(id.to_string());
       }
+    }
+    if self.party_seek.list.host.as_ref() == Some(&host) {
+      return missing;
     }
     self.party_seek.list.host = Some(host);
     self.display_revisions.bump(DisplayDomain::Queue);
     self.display_revisions.bump(DisplayDomain::Playback);
     missing
+  }
+
+  /// The names of `uris` could not be read: a guest asks again in a while.
+  pub(crate) fn party_names_failed(&mut self, uris: impl IntoIterator<Item = String>) {
+    let list = &mut self.party_seek.list;
+    for uri in uris {
+      list.asked.remove(&uri);
+    }
+    list.names_again_at = Some(Instant::now() + NAMES_RETRY);
   }
 
   /// The names of the host's songs arrived.
@@ -382,12 +418,17 @@ impl App {
 
   /// What a guest's player is given with the host's song `uri`: the song and the host's next ones,
   /// up to the first that Spotify's player cannot play. From there the host's states lead.
+  /// Soloist gets the song alone, and the host's next one through its queue
+  /// ([`Self::party_keep_next`]). Why: it plays only the first song of a list with no context, so
+  /// the others counted as loaded and were never handed over, and every song ended in Spotify's
+  /// autoplay or in silence.
   pub(crate) fn party_list_to_load(&mut self, uri: &str) -> Vec<String> {
     let mut list = vec![uri.to_string()];
     let host = self.party_seek.list.host.as_ref();
     // A song file plays alone: the host's next state brings the song after it.
     // Only the list that belongs to this song: without one, the song alone.
     if let Some(next) = host
+      .filter(|_| !self.party_player_takes_one_song())
       .filter(|host| host.song.as_deref() == Some(uri))
       .and_then(|host| host.next.as_ref())
       .filter(|_| party_plan::is_spotify(uri))
@@ -404,7 +445,36 @@ impl App {
     // The start turns repeat off; `party_keep_next` turns it on again when the host has it on.
     state.repeats_one = false;
     state.rolling_since = None;
+    // The host's song is on its way here, not on yet.
+    state.heard = None;
     list
+  }
+
+  #[cfg(test)]
+  pub(crate) fn party_play_on_soloist_for_test(&mut self, on: bool) {
+    self.party_soloist_for_test = on;
+  }
+
+  /// This member's player is Soloist, whatever plays before it.
+  fn party_player_takes_one_song(&self) -> bool {
+    #[cfg(test)]
+    if self.party_soloist_for_test {
+      return true;
+    }
+    #[cfg(feature = "soloist")]
+    {
+      self.soloist_engine_selected() && !self.another_device_is_active()
+    }
+    #[cfg(not(feature = "soloist"))]
+    {
+      false
+    }
+  }
+
+  /// Whether the host repeats its song.
+  pub(super) fn party_host_repeats_one(&self) -> bool {
+    let host = self.party_seek.list.host.as_ref();
+    host.is_some_and(|host| host.repeat == Some(RepeatSetting::Track))
   }
 
   /// Whether this guest is about to roll into the host's song by itself: the host got there
@@ -444,6 +514,7 @@ impl App {
     let next = host.next.as_ref().map(|next| next.first().cloned());
     let takes_queue = self.queue_delegating();
     let list = &mut self.party_seek.list;
+    list.heard = list.host.as_ref().and_then(|host| host.song.clone());
     list.loaded.playing(host_uri);
     let push = match next {
       Some(next) if takes_queue => list.loaded.correct(next.as_deref()),
@@ -533,7 +604,7 @@ fn shared_part(state: &SyncMessage) -> Option<(String, bool, PartyInfo)> {
 }
 
 /// A row for a song nothing is known of but its uri.
-pub(super) fn unnamed_track(uri: &str) -> TrackInfo {
+pub(crate) fn unnamed_track(uri: &str) -> TrackInfo {
   let tags = crate::core::local_entry::parse_uri(uri);
   let named = |text: &str| clean_text(text);
   TrackInfo {

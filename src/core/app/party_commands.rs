@@ -22,9 +22,29 @@ pub(crate) enum GuestAsk {
 pub(super) struct CommandState {
   limiter: Limiter,
   skip: Skip,
+  /// Guest: the shuffle it asked the host for, until the host's state says the same.
+  pub(super) asked_shuffle: Option<(bool, Instant)>,
 }
 
+/// The host answered a shuffle request by then, one way or the other.
+const SHUFFLE_ASKED: Duration = Duration::from_secs(5);
+
 impl App {
+  /// Whether the room shuffles, for a guest's pick: what this guest asked for a moment ago, else
+  /// what the host said last. Why: the window's Shuffle button asks for shuffle and starts the
+  /// list in one go, before the host could answer, so the list went out as its first 100 songs.
+  pub(crate) fn party_room_shuffles(&self) -> bool {
+    let asked = self
+      .party_seek
+      .commands
+      .asked_shuffle
+      .filter(|(_, at)| at.elapsed() < SHUFFLE_ASKED);
+    match (asked, self.party_host_list()) {
+      (Some((on, _)), Some(_)) => on,
+      (_, host) => host.is_some_and(|host| host.shuffle),
+    }
+  }
+
   /// A guest that follows its host (Everyone controls or not).
   pub(crate) fn party_guest_follows(&self) -> bool {
     self
@@ -50,18 +70,20 @@ impl App {
     let host = self.party_host_list().cloned().unwrap_or_default();
     let action = match ask {
       GuestAsk::Queue { uris, front } => {
-        let tracks: Vec<String> = uris
-          .iter()
-          .filter_map(|uri| party_plan::wire_uri(&self.party_entry_of(uri)?))
-          .take(party_plan::LIST_MAX)
-          .collect();
+        let tracks = party_plan::queue_add(
+          uris
+            .iter()
+            .filter_map(|uri| party_plan::wire_uri(&self.party_entry_of(uri)?)),
+        );
         if tracks.is_empty() {
           self.set_status_message("The party cannot play that".to_string(), 4);
           return true;
         }
         let count = tracks.len();
         self.set_status_message(
-          if count == 1 {
+          if count < uris.len() {
+            format!("{count} of {} songs sent to the host's queue", uris.len())
+          } else if count == 1 {
             "Sent to the host's queue".to_string()
           } else {
             format!("{count} songs sent to the host's queue")
@@ -70,9 +92,11 @@ impl App {
         );
         PlaybackAction::QueueTracks { tracks, front }
       }
-      GuestAsk::Shuffle(on) => PlaybackAction::SetShuffle {
-        on: on.unwrap_or(!host.shuffle),
-      },
+      GuestAsk::Shuffle(on) => {
+        let on = on.unwrap_or(!host.shuffle);
+        self.party_seek.commands.asked_shuffle = Some((on, Instant::now()));
+        PlaybackAction::SetShuffle { on }
+      }
       GuestAsk::Repeat(mode) => {
         let mode = mode.unwrap_or(match host.repeat {
           Some(RepeatSetting::Context) => RepeatSetting::Track,
@@ -112,10 +136,12 @@ impl App {
       })
   }
 
-  /// The song the guest's screen shows as the host's: what a skip is meant for.
+  /// The song the guest's screen shows as the host's: what a skip is meant for. By the name the
+  /// host shares it under. Why: a song file has another path at everyone, and a guest without it
+  /// is still on the song before, so its Next was taken for a late one, or for one more.
   pub(crate) fn party_seen(&self) -> Option<String> {
-    let uri = self.party_seek.on_song()?;
-    party_plan::wire_uri(uri)
+    let heard = self.party_seek.list.heard.as_deref();
+    party_plan::wire_uri(heard.or(self.party_seek.on_song())?)
   }
 
   // ---- the host ----
@@ -139,7 +165,13 @@ impl App {
   /// A guest's skip that reached the host: whether it counts. Why: two members pressing Next for
   /// the same song must skip one song, not two; the guest says which song it saw.
   pub(crate) fn party_host_skip_counts(&mut self, from: Option<&str>, seen: Option<&str>) -> bool {
-    let now = self.party_now().uri;
+    let now = self.party_now().uri.and_then(|uri| {
+      if uri.starts_with("file:") {
+        self.party_playing_entry(&uri)
+      } else {
+        Some(uri)
+      }
+    });
     let seen = seen.and_then(party_plan::read_uri);
     let counts = self.party_seek.commands.skip.counts(
       from.unwrap_or_default(),
@@ -180,7 +212,13 @@ impl App {
         self.party_host_lacks(&uri);
       }
     }
+    let left_out = tracks.len().saturating_sub(room);
     tracks.truncate(room);
+    if left_out > 0 {
+      self.party_host_says(format!(
+        "The host's queue is full: {left_out} songs were left out"
+      ));
+    }
     if tracks.is_empty() {
       return;
     }
@@ -198,12 +236,24 @@ impl App {
       })
       .collect();
     log::info!("[party] host queues {} songs of a guest", tracks.len());
-    if front {
-      self.queue_next_many(tracks);
+    let (asked, title) = (tracks.len(), clean_text(&tracks[0].name));
+    let queued = if front {
+      self.queue_next_many(tracks)
     } else {
-      for track in tracks {
-        self.add_track_to_native_queue(track);
+      tracks
+        .into_iter()
+        .filter(|track| self.add_track_to_native_queue(track.clone()))
+        .count()
+    };
+    // The guest read "Sent to the host's queue": it is told when the host's player takes it not.
+    match asked - queued {
+      0 => {}
+      1 if asked == 1 => {
+        self.party_host_says(format!("The host's player cannot queue '{title}'"));
       }
+      refused => self.party_host_says(format!(
+        "The host's player cannot queue {refused} of a guest's songs"
+      )),
     }
     if !unnamed.is_empty() {
       self.dispatch_without_spinner(IoEvent::GetPartyTracks(unnamed));

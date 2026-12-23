@@ -36,7 +36,7 @@ A song from your music folder is shared by its tags only (artist, album, title a
 
 ## A broken connection
 
-A guest whose connection breaks joins again by itself with the same code and name (three tries). A host cannot get its code back: it is told and starts a new party; its guests get their own queue back.
+A guest whose connection breaks joins again by itself with the same code and name (five tries over about a minute). A connection that dies without a sign is noticed after 15 seconds of silence. A host cannot get its code back: it is told and starts a new party; its guests get their own queue back.
 
 ## Names and pictures
 
@@ -46,7 +46,7 @@ Your Spotify display name and profile picture are shared with the party: the des
 
 | Mode | Behavior |
 | --- | --- |
-| **Host only** (default) | Only the host controls playback; guests follow. A guest's seek, Next and Previous are refused; pause stays its own. |
+| **Host only** (default) | Only the host controls playback; guests follow. A guest's seek, Next and Previous are refused; pause stays its own: it holds, also when the host changes the song, until the guest presses play and goes on where the host is. |
 | **Shared control** | The host accepts playback commands from guests: play, pause, next, previous, picking a track (with its list), seeking (progress bar, seek keys, a click on a lyric line, media keys) and, in the desktop app, the queue, shuffle and repeat. The guest's own player moves at once and the host tells everyone the new place. A guest in **Host only** mode who tries to seek or pick is told "The host controls playback" and nothing moves. |
 
 ## While a party runs

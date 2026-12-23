@@ -362,7 +362,7 @@ async fn engine(link: EngineLink) -> Result<()> {
   };
   // Save where the playhead ended and let the page writer finish before the process goes.
   publisher.finish(&*app.lock().await);
-  app.lock().await.close_io_channel();
+  leave_party_and_close(&app).await;
   shutdown_frontend(&app, &mut driver, history_collector, |_| {}).await;
   drop(driver);
   match stop {
@@ -371,6 +371,18 @@ async fn engine(link: EngineLink) -> Result<()> {
     None => engine_crashed(&shared),
   }
   Ok(())
+}
+
+/// Closes the engine's command channel, after a party guest's player got its own queue, shuffle
+/// and repeat back.
+///
+/// Why before: a closed channel drops what leaving sends, so the player kept the party's shuffle,
+/// repeat or next song.
+async fn leave_party_and_close(app: &Arc<Mutex<App>>) {
+  if app.lock().await.party_leave_on_quit() {
+    tokio::time::sleep(Duration::from_millis(400)).await;
+  }
+  app.lock().await.close_io_channel();
 }
 
 /// Soloist is compiled in and Spotify ships a build for this system.
@@ -1272,6 +1284,39 @@ mod tests {
   use crate::egui_ui::model::{CollectionView, Kind};
 
   const LIST: &str = "spotify:playlist:a";
+
+  #[tokio::test]
+  async fn closing_the_window_in_a_party_sends_a_guests_own_state_before_the_channel_closes() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let config = crate::core::user_config::UserConfig::new();
+    let mut app = App::new(tx, config, Some(std::time::SystemTime::now()));
+    app.enable_queue_delegation();
+    app.set_party_session(Some(crate::infra::network::sync::PartySession {
+      role: crate::infra::network::sync::PartyRole::Guest,
+      code: "ABC123".into(),
+      guests: Vec::new(),
+      control_mode: Default::default(),
+      host_name: "Host".into(),
+      host_state_at: Some(Instant::now()),
+    }));
+    let mut context = crate::core::test_helpers::playing_with_art("a", "");
+    context.shuffle_state = true;
+    app.native_device_id = context.device.id.clone();
+    app.current_playback_context = Some(context);
+    let own = "spotify:track:0000000000000000000009";
+    app.native_queue = vec![crate::core::test_helpers::queued_track(own, "Own")];
+    app.party_park();
+    rx.try_iter().count();
+
+    leave_party_and_close(&Arc::new(Mutex::new(app))).await;
+    let sent: Vec<IoEvent> = rx.iter().collect();
+    assert!(sent
+      .iter()
+      .any(|event| matches!(event, IoEvent::Shuffle(true))));
+    assert!(sent
+      .iter()
+      .any(|event| matches!(event, IoEvent::SetUserQueue(uris) if uris == &[own.to_string()])));
+  }
 
   /// A song with an id of its own (a one-letter name).
   fn song(name: &str) -> crate::core::plugin_api::TrackInfo {
