@@ -171,7 +171,7 @@ pub fn sections(
       shelf.cards.len().min(grid.columns)
     };
     for row in 0..grid.rows(shown) {
-      grid.row(ui, row, shown, |ui, index| {
+      grid.shelf_row(ui, shelf.title, row, shown, |ui, index| {
         let card = shelf.cards[index];
         let mut tile = card.clone();
         if shelf.title != FANS {

@@ -146,6 +146,24 @@ impl Harness {
     self.frame(vec![]);
   }
 
+  /// The wheel over the rows by `y` points, and the frames its glide takes.
+  fn wheel(&mut self, y: f32) {
+    let at = Pos2::new(self.screen.x * 0.6, self.screen.y * 0.5);
+    self.frame(vec![
+      Event::PointerMoved(at),
+      Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, y),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: Modifiers::NONE,
+      },
+    ]);
+    for _ in 0..6 {
+      self.frame(vec![]);
+    }
+  }
+
   fn text(&self, wanted: &str) -> Option<Rect> {
     self
       .texts
@@ -1703,4 +1721,115 @@ fn closing_the_sheet_drops_a_typed_folder() {
     "{:?}",
     h.texts
   );
+}
+
+/// The sheet on `leaf` of `view`, drawn.
+fn on_leaf(view: Snapshot, screen: egui::Vec2, leaf: Leaf) -> Harness {
+  let mut h = Harness::modal(view, screen);
+  h.state.set_leaf(leaf);
+  h.settle();
+  h
+}
+
+#[test]
+fn typing_goes_on_in_the_key_field_after_the_page_scrolled() {
+  let mut h = on_leaf(
+    snapshot(&["installed"]),
+    egui::vec2(1000.0, 600.0),
+    Leaf::Engine,
+  );
+  for _ in 0..20 {
+    if h.text("Paste the key").is_some_and(|r| r.bottom() < 540.0) {
+      break;
+    }
+    h.wheel(-60.0);
+  }
+  let row = h.text("Paste the key").expect("the key row is on screen");
+  let field = h.text("Soloist API key").expect("the field's hint");
+  h.click(field.center());
+  assert!(h.state.editing());
+  h.frame(vec![Event::Text("ab".into())]);
+  h.wheel(-30.0);
+  let moved = h.text("Paste the key").unwrap();
+  assert_ne!(row.top(), moved.top(), "the page scrolled");
+  h.frame(vec![Event::Text("cd".into())]);
+  assert!(h.state.editing(), "the field kept the focus");
+  assert!(h.has("\u{2022}\u{2022}\u{2022}\u{2022}"), "{:?}", h.texts);
+}
+
+#[test]
+fn page_down_moves_the_sheets_page_wherever_the_pointer_is() {
+  let mut h = on_leaf(snapshot(&[]), egui::vec2(1000.0, 500.0), Leaf::Engine);
+  let before = h.text("Player").unwrap().top();
+  // Over the category list, not over the rows.
+  let at = h.text("System").unwrap().center();
+  h.frame(vec![Event::PointerMoved(at)]);
+  h.frame(vec![key(egui::Key::PageDown)]);
+  for _ in 0..5 {
+    h.frame(vec![]);
+  }
+  let after = h.text("Player").map_or(f32::MIN, |r| r.top());
+  assert!(after < before - 50.0, "{before} -> {after}");
+}
+
+#[test]
+fn tab_never_leaves_the_sheet_for_the_window_under_it() {
+  let mut h = on_leaf(snapshot(&[]), WINDOW, Leaf::Colours);
+  h.frame(vec![key(egui::Key::Tab)]);
+  h.frame(vec![]);
+  let focused = h.ctx.memory(|memory| memory.focused()).expect("a focus");
+  let rect = h.ctx.read_response(focused).unwrap().rect;
+  assert!(
+    modal::geometry(Rect::from_min_size(Pos2::ZERO, WINDOW))
+      .rect
+      .contains_rect(rect),
+    "{rect:?} is under the sheet"
+  );
+}
+
+#[test]
+fn enter_on_an_entry_of_the_engine_list_chooses_and_closes_it() {
+  let mut h = on_leaf(snapshot(&[]), WINDOW, Leaf::Engine);
+  let engine = choice_value(&h.view, soloist::ENGINE);
+  let other = if engine == "librespot" {
+    "Soloist"
+  } else {
+    "librespot"
+  };
+  let row = h
+    .text(&h.view.settings.row(soloist::ENGINE).unwrap().name.clone())
+    .unwrap();
+  let shown = h
+    .texts
+    .iter()
+    .find(|(text, at)| *text == engine && at.left() > row.right())
+    .unwrap()
+    .1;
+  h.click(shown.center());
+  assert!(Popup::is_any_open(&h.ctx));
+  let entry = h
+    .texts
+    .iter()
+    .rev()
+    .find(|(text, _)| text == other)
+    .unwrap()
+    .1
+    .center();
+  let layer = h.ctx.layer_id_at(entry).unwrap();
+  let id = h.ctx.viewport(|viewport| {
+    viewport
+      .prev_pass
+      .widgets
+      .get_layer(layer)
+      .filter(|widget| widget.sense.senses_click() && widget.rect.contains(entry))
+      .last()
+      .unwrap()
+      .id
+  });
+  h.ctx.memory_mut(|memory| memory.request_focus(id));
+  h.frame(vec![]);
+  let sent = h.frame(vec![key(egui::Key::Enter)]).commands;
+  assert_eq!(sent, vec![soloist::choose(soloist::ENGINE, other)]);
+  h.frame(vec![]);
+  assert!(!Popup::is_any_open(&h.ctx));
 }

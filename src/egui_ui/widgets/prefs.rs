@@ -121,13 +121,18 @@ pub fn row(
       ui.add_space(ROW_PAD);
     });
   let label_height = labels.response.rect.height();
+  // The control's id scope is the row's name, never its place: a text field keeps the focus and a
+  // list stays open while the page scrolls or a row above grows.
+  let scope = ("prow", name);
   if stacked {
     // Below the label, laid out the same way as beside it: right to left, in a row of its own.
-    ui.allocate_ui_with_layout(
-      vec2(width, PILL_HEIGHT + 8.0),
-      Layout::right_to_left(Align::Center),
-      control,
-    );
+    ui.push_id(scope, |ui| {
+      ui.allocate_ui_with_layout(
+        vec2(width, PILL_HEIGHT + 8.0),
+        Layout::right_to_left(Align::Center),
+        control,
+      );
+    });
   } else {
     let height = label_height.max(ROW_MIN);
     let rect = Rect::from_min_size(
@@ -136,7 +141,7 @@ pub fn row(
     );
     let mut child = ui.new_child(
       UiBuilder::new()
-        .id_salt(("prow", origin.y.to_bits()))
+        .id_salt(scope)
         .max_rect(rect)
         .layout(Layout::right_to_left(Align::Center)),
     );
@@ -382,8 +387,10 @@ pub fn select(
       .icon(move |ui, rect, _visuals, _open| chevron_down(ui, rect, chevron))
       .show_ui(ui, |ui| {
         for (value, label) in options {
-          if ui.selectable_label(value == current, label).clicked() && value != current {
-            picked = Some(value.clone());
+          if ui.selectable_label(value == current, label).clicked() {
+            // egui closes the list on a pointer click only; Enter on an entry is a choice too.
+            ui.close();
+            picked = (value != current).then(|| value.clone());
           }
         }
       });
@@ -486,9 +493,12 @@ pub fn field(
       frame
         .show(ui, |ui| {
           ui.spacing_mut().interact_size.y = 18.0;
+          // Not the automatic id, which counts the widgets drawn before it.
+          let id = ui.scope_id().with(("field", hint));
           ui.add_enabled(
             enabled,
             TextEdit::singleline(text)
+              .id(id)
               .password(secret)
               .hint_text(RichText::new(hint).color(palette.text_3))
               .font(style::regular(13.0))

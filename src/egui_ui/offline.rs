@@ -328,7 +328,10 @@ fn demo_settings(flags: &[String]) -> SettingsView {
       demo_row(
         super::soloist::QUALITY,
         settings.behavior_soloist_audio_quality_name,
-        settings.behavior_soloist_audio_quality_description,
+        &super::publish::own_device_text(
+          settings.behavior_soloist_audio_quality_description,
+          "spotagui",
+        ),
         choice(
           "Lossless",
           &[

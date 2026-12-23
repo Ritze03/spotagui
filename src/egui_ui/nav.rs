@@ -299,20 +299,29 @@ impl History {
 
   fn forget_where(&mut self, is: impl Fn(&Page) -> bool) -> bool {
     let was_open = is(self.current());
-    let keep: Vec<bool> = self.pages.iter().map(|page| !is(page)).collect();
-    if keep.iter().all(|kept| *kept) {
+    if !self.pages.iter().any(&is) {
       return false;
     }
-    let up_to_here = keep[..=self.at].iter().filter(|kept| **kept).count();
-    let mut flags = keep.iter();
-    self.pages.retain(|_| *flags.next().unwrap_or(&true));
-    let mut flags = keep.iter();
-    self.folders.retain(|_| *flags.next().unwrap_or(&true));
+    let steps = std::mem::take(&mut self.pages)
+      .into_iter()
+      .zip(std::mem::take(&mut self.folders));
+    let mut at = 0;
+    for (index, (page, folders)) in steps.enumerate() {
+      // Two steps that now stand side by side and show the same are one: Back must always move.
+      let repeats = self.pages.last() == Some(&page) && self.folders.last() == Some(&folders);
+      if !is(&page) && !repeats {
+        self.pages.push(page);
+        self.folders.push(folders);
+      }
+      if index == self.at {
+        at = self.pages.len().saturating_sub(1);
+      }
+    }
     if self.pages.is_empty() {
       *self = History::default();
       return true;
     }
-    self.at = up_to_here.saturating_sub(1).min(self.pages.len() - 1);
+    self.at = at;
     was_open
   }
 
@@ -405,6 +414,40 @@ mod tests {
     assert_eq!(*history.current(), Page::Home, "the pages of 'a' are gone");
     assert!(history.forward() && history.forward());
     assert_eq!(*history.current(), playlist("b"));
+  }
+
+  #[test]
+  fn forgetting_a_page_between_two_equal_ones_leaves_one_step_so_back_always_moves() {
+    let mut history = History::default();
+    history.push(Page::Library);
+    history.push_folders(path(&["f"]));
+    history.push(Page::Home);
+    history.push(playlist("a"));
+    history.push(Page::Home);
+    history.push(playlist("b"));
+    assert!(!history.forget_playlist("a"));
+    assert_eq!(*history.current(), playlist("b"));
+    assert!(history.back());
+    assert_eq!(*history.current(), Page::Home);
+    assert!(history.back());
+    // The Library in a folder and at its root are two steps, not one.
+    assert_eq!(
+      (history.current(), history.folders().len()),
+      (&Page::Library, 1)
+    );
+    assert!(history.back());
+    assert_eq!(
+      (history.current(), history.folders().len()),
+      (&Page::Library, 0)
+    );
+    // The open page is the one that goes, between two equal ones.
+    let mut history = History::default();
+    history.push(playlist("a"));
+    history.push(Page::Home);
+    assert!(history.back());
+    assert!(history.forget_playlist("a"));
+    assert_eq!(*history.current(), Page::Home);
+    assert!(!history.can_back() && !history.can_forward());
   }
 
   #[test]

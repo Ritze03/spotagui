@@ -29,9 +29,20 @@ pub enum Ask {
 pub struct Props {
   pub follow: bool,
   pub offset_ms: i64,
+  /// The lyrics carry the time of each word, not only of each line.
+  pub by_words: bool,
 }
 
 impl Props {
+  /// The menu's last line: how finely the lyrics are timed.
+  pub fn source(&self) -> &'static str {
+    if self.by_words {
+      "Lyrics: word-synced"
+    } else {
+      "Lyrics: line-synced"
+    }
+  }
+
   /// The state line: `Paused`, `Offset +0.5 s` or `Synced`.
   pub fn state(&self) -> String {
     if !self.follow {
@@ -199,7 +210,7 @@ fn menu(ui: &mut Ui, palette: &Palette, props: &Props, asks: &mut Vec<Ask>) {
   );
   ui.add_space(8.0);
   ui.label(
-    RichText::new("Lyrics: line-synced")
+    RichText::new(props.source())
       .font(style::regular(11.5))
       .color(palette.text_3),
   );
@@ -260,7 +271,11 @@ mod tests {
 
   #[test]
   fn the_state_line_and_tooltip_say_paused_then_the_offset_then_synced() {
-    let props = |follow, offset_ms| Props { follow, offset_ms };
+    let props = |follow, offset_ms| Props {
+      follow,
+      offset_ms,
+      by_words: false,
+    };
     assert_eq!(props(true, 0).state(), "Synced");
     assert_eq!(props(true, 500).state(), "Offset +0.5 s");
     assert_eq!(props(true, -1000).state(), "Offset \u{2212}1.0 s");
@@ -288,5 +303,19 @@ mod tests {
       left
     };
     assert_eq!(plus_left(0), plus_left(500));
+  }
+
+  #[test]
+  fn the_menu_says_whether_words_or_lines_are_timed() {
+    let source = |by_words| {
+      let props = Props {
+        follow: true,
+        offset_ms: 0,
+        by_words,
+      };
+      props.source()
+    };
+    assert_eq!(source(true), "Lyrics: word-synced");
+    assert_eq!(source(false), "Lyrics: line-synced");
   }
 }

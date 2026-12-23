@@ -49,7 +49,14 @@ pub fn show(
     }
     if !home.jump_back.is_empty() {
       heading(ui, palette, "Jump back in", false);
-      tiles(ui, palette, covers, &home.jump_back, Tile::Grid, picks);
+      tiles(
+        ui,
+        palette,
+        covers,
+        ("jump-back", &home.jump_back),
+        Tile::Grid,
+        picks,
+      );
     }
     let many = home.made_for_you.len() > 1;
     for shelf in home.made_for_you.iter().take(SHELVES) {
@@ -59,11 +66,18 @@ pub fn show(
         "Made for you"
       };
       heading(ui, palette, title, false);
-      wide_cards(ui, palette, covers, &shelf.cards, picks);
+      wide_cards(ui, palette, covers, (&shelf.title, &shelf.cards), picks);
     }
     if !home.recent.is_empty() {
       heading(ui, palette, "Recently played", false);
-      tiles(ui, palette, covers, &home.recent, Tile::Small, picks);
+      tiles(
+        ui,
+        palette,
+        covers,
+        ("recent", &home.recent),
+        Tile::Small,
+        picks,
+      );
     }
   });
 }
@@ -73,13 +87,13 @@ fn tiles(
   ui: &mut Ui,
   palette: &Palette,
   covers: &Covers,
-  cards: &[Card],
+  (shelf, cards): (&str, &[Card]),
   look: Tile,
   picks: &mut Vec<Pick>,
 ) {
   let grid = Grid::new(ui.available_width(), look);
   for row in 0..grid.rows(cards.len()) {
-    grid.row(ui, row, cards.len(), |ui, index| {
+    grid.shelf_row(ui, shelf, row, cards.len(), |ui, index| {
       let card = &cards[index];
       push_pick(
         card::tile(ui, palette, covers, card, grid.width, look, false),
@@ -95,7 +109,7 @@ fn wide_cards(
   ui: &mut Ui,
   palette: &Palette,
   covers: &Covers,
-  cards: &[Card],
+  (shelf, cards): (&str, &[Card]),
   picks: &mut Vec<Pick>,
 ) {
   let columns = if ui.available_width() >= WIDE_TWO_COLUMNS {
@@ -104,15 +118,16 @@ fn wide_cards(
     1
   };
   let width = (ui.available_width() - WIDE_GAP * (columns as f32 - 1.0)) / columns as f32;
-  for pair in cards.chunks(columns) {
+  for (row, pair) in cards.chunks(columns).enumerate() {
     ui.horizontal_top(|ui| {
       ui.spacing_mut().item_spacing = vec2(WIDE_GAP, 0.0);
-      for card in pair {
-        push_pick(
-          card::wide(ui, palette, covers, card, width, Some(Icon::Lyrics)),
-          card,
-          picks,
-        );
+      for (column, card) in pair.iter().enumerate() {
+        let out = ui
+          .push_id((shelf, row, column), |ui| {
+            card::wide(ui, palette, covers, card, width, Some(Icon::Lyrics))
+          })
+          .inner;
+        push_pick(out, card, picks);
       }
     });
     ui.add_space(WIDE_GAP);
@@ -167,5 +182,67 @@ mod tests {
     push_pick(card::Out::default(), &card, &mut picks);
     assert_eq!(picks.len(), 1);
     assert!(matches!(picks[0], Pick::Play(_)));
+  }
+
+  #[test]
+  fn a_card_in_two_shelves_opens_from_either_tile() {
+    use eframe::egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+    let cards = vec![Card {
+      kind: crate::egui_ui::model::CardKind::Album,
+      uri: "spotify:album:a".into(),
+      name: "A".into(),
+      sub: String::new(),
+      image_url: None,
+      pinned: false,
+    }];
+    for wide in [false, true] {
+      let ctx = Context::default();
+      crate::egui_ui::style::install(&ctx);
+      let mut tops = Vec::new();
+      let mut opened = 0;
+      let mut frame = |events: Vec<Event>, tops: &mut Vec<Pos2>| {
+        let input = RawInput {
+          screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 900.0))),
+          events,
+          ..Default::default()
+        };
+        let mut picks = Vec::new();
+        tops.clear();
+        let mut output = ctx.run_ui(input, |ui| {
+          for shelf in ["one", "two"] {
+            tops.push(ui.cursor().min);
+            let (palette, covers) = (Palette::NEUTRAL, Covers::off());
+            if wide {
+              wide_cards(ui, &palette, &covers, (shelf, &cards), &mut picks);
+            } else {
+              tiles(
+                ui,
+                &palette,
+                &covers,
+                (shelf, &cards),
+                Tile::Small,
+                &mut picks,
+              );
+            }
+          }
+        });
+        output.textures_delta.clear();
+        picks.len()
+      };
+      frame(vec![], &mut tops);
+      for shelf in 0..2 {
+        let at = tops[shelf] + vec2(20.0, 20.0);
+        let press = |pressed| Event::PointerButton {
+          pos: at,
+          button: PointerButton::Primary,
+          pressed,
+          modifiers: Modifiers::NONE,
+        };
+        for event in [Event::PointerMoved(at), press(true), press(false)] {
+          opened += frame(vec![event], &mut tops);
+        }
+        assert_eq!(opened, shelf + 1, "shelf {shelf}, wide {wide}");
+      }
+    }
   }
 }
