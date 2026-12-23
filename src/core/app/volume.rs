@@ -68,16 +68,6 @@ impl App {
     }
   }
 
-  /// Another Spotify device (a phone, a speaker) has the sound: the volume shown and set is that
-  /// device's own.
-  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
-  pub(crate) fn another_device_sounds(&self) -> bool {
-    self.playback_owner() == PlaybackOwner::Spotify
-      && self
-        .cached_playback_device_id()
-        .is_some_and(|id| self.native_device_id.as_deref() != Some(id))
-  }
-
   /// Returns the volume the UI should show and volume-up/down should use as a base.
   ///
   /// If the user just pressed a volume key, we show their input (not what the API
@@ -438,6 +428,13 @@ mod tests {
     assert!(!app.another_device_sounds(), "nothing plays");
     let mut context = make_external_context();
     context.device.id = Some("phone".to_string());
+    context.device.name = app.user_config.behavior.streaming_device_name.clone();
+    app.current_playback_context = Some(context.clone());
+    assert!(
+      !app.another_device_sounds(),
+      "ours, its engine still starts"
+    );
+    context.device.name = "Phone".to_string();
     app.current_playback_context = Some(context);
     assert!(app.another_device_sounds());
     // This computer's own device, whichever engine is behind it.

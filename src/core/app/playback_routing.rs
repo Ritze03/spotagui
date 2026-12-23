@@ -410,6 +410,20 @@ impl App {
       .and_then(|ctx| ctx.device.id.as_deref())
   }
 
+  /// Another Spotify device (a phone, a speaker) has the sound: the volume shown and set is that
+  /// device's own. Before this computer's device has its id (Soloist still starts) its name tells.
+  #[cfg_attr(not(feature = "spotagui"), allow(dead_code))]
+  pub(crate) fn another_device_sounds(&self) -> bool {
+    let Some(device) = self.current_playback_context.as_ref().map(|c| &c.device) else {
+      return false;
+    };
+    let ours = match self.native_device_id.as_deref() {
+      Some(id) => device.id.as_deref() == Some(id),
+      None => device.name == self.user_config.behavior.streaming_device_name,
+    };
+    self.playback_owner() == PlaybackOwner::Spotify && device.id.is_some() && !ours
+  }
+
   /// After a handoff, a poll that finds no playback means the other device left (#693).
   #[cfg(feature = "streaming")]
   pub(crate) fn forget_handed_off_playback(&mut self) {
