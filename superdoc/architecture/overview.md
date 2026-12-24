@@ -107,6 +107,7 @@ The feature indices are [features/pages/README.md](../features/pages/README.md) 
 | `src/egui_ui/collections.rs` | Engine-side builders for the playlist, album, artist, podcast and liked-songs views (each view carries the key of the page it belongs to) |
 | `src/egui_ui/catalogue.rs` | Engine-side builders for the Home and Library views; a section the engine has not loaded keeps the previous view |
 | `src/egui_ui/model.rs` | The view types the UI reads (`Snapshot`, `Phase`, `PlaybackView`, `CollectionView`, `HomeView`, ...); a new screen adds its struct here, an `Arc` field on `Snapshot` and a builder in `publish.rs` |
+| `src/egui_ui/predict.rs` | What a click or a song's end will play, laid over the snapshot until the engine confirms ([prediction](../features/shell/prediction.md)) |
 | `src/egui_ui/link.rs` | `Command` (UI to engine), `Inbound` (what the engine loop receives), `Load`, `Shared`, `UiLink`/`EngineLink`, `pair` |
 | `src/egui_ui/shell.rs` | The frame: bottom bar, left column, content area as nested panes; overlays (Preferences, key cheat sheet); fullscreen mode; small-layout screens (`Screen::{Player, Content}`) |
 | `src/egui_ui/nav.rs` | `Page`, `Target`, `Tab` and the back/forward history; pure data with no egui |

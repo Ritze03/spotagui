@@ -5,6 +5,7 @@ The parts of the egui frontend that are not a page: the bottom bar, the layouts,
 ## Window regions
 
 - [Player bar](player-bar.md) — `bar/`: transport, scrubber, volume, device picker, like.
+- [Prediction](prediction.md) — `predict.rs`: the song, place and queue shown at the click, before the engine answers.
 - [Small layout](small-layout.md) — `layout.rs`, `bar/small.rs`: enter/leave thresholds, the Player and Content screens, the now-playing strip.
 - [Now column](now-column.md) — `now/`: cover, title, Queue / History tabs and rows.
 - [Preferences](preferences.md) — `prefs/`, `widgets/prefs.rs`: the sheet, frontend vs engine settings, the dropdown.

@@ -25,6 +25,8 @@ custom, if that earns us more and better control." Additive-only because upstrea
 Spotify's internal API changes; a diverged engine would have to redo each of them by hand, while
 additions merge cleanly.
 
+- **Read the engine's content with `Shared::engine_snapshot()`** in `publish.rs` and `runtime/egui.rs`. `Shared::snapshot()` carries the window's guess of what plays ([prediction](../features/shell/prediction.md)); an engine decision made from it would act on a guess.
+
 ## 2. The ratchets in `src/gates.rs` that spotagui files trip
 
 `src/gates.rs` is a test run by `cargo test`. It measures coupling counters by text-scanning the
