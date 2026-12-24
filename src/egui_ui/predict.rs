@@ -371,7 +371,9 @@ impl Layer {
           && !pending.passed.iter().any(|passed| same(passed, report))
           && !(held && pending.heard.iter().any(|heard| same(heard, report)))
       });
-      match report.filter(|_| other) {
+      // The player pauses another list's song for a moment before the asked one (`queue_hush`).
+      let hushed = |report: &NowPlaying| held && pending.playing && !report.is_playing;
+      match report.filter(|report| other && !hushed(report)) {
         Some(report) => {
           if !pending
             .other
