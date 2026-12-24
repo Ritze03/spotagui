@@ -36,14 +36,16 @@ Check a test filter ran: a filter that matches nothing still exits 0, so read th
 
 Playback behaviour and delays (mixed playlists, queue, skips, context switch) have their own
 scripted test, `tools/playtest.sh`: see [playtest.md](playtest.md). Its `--live` mode builds the
-`spotagui-playtest` binary (feature `playtest`) and uses the real login: **never start it from an
-agent session**, not even to see it refuse. Lint it with
+`spotagui-playtest` binary (feature `playtest`) and uses the real login: **an agent starts it only
+after the user's yes for that run**, muted and in a headless sway if there is one, as
+[Running it from an agent session](playtest.md#running-it-from-an-agent-session) says. Lint it with
 `cargo clippy --no-default-features --features playtest --bin spotagui-playtest -- -D warnings`.
 
 ## Safety rules for running the app
 
 1. **NEVER run the `spotagui` binary bare, and never with the real engine, from an agent
-   session.** Not even `--help` or `--version` is a safe habit: a bare start opens a window on
+   session.** (The one exception, the live playtest after the user's yes, is under Commands.)
+   Not even `--help` or `--version` is a safe habit: a bare start opens a window on
    the user's desktop with their real Spotify login and starts the real player. *Why:* the comment
    in `run_spotagui` says "a mistyped flag must never start the real player".
    `runtime/egui.rs:parse_args` answers help, version and unknown arguments before the lock,

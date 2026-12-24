@@ -18,6 +18,50 @@ The exit code of a live run is 0 when every step that ran passed; skipped steps 
 `#[ignore]`d and refuse to run outside the private home the script makes, because an engine tick
 writes under `HOME`. No test starts the live run.
 
+## Running it from an agent session
+
+**Simulated (the default choice, no permission needed).** It has no login, network, window or audio
+device, so nothing can be heard or seen. Wrap it in the headless sway below anyway when `sway` is
+installed: should a change ever open a window, it does not land on the user's desktop.
+
+1. `export CARGO_TARGET_DIR=<build folder>` outside the repository and outside `/tmp`.
+2. While working, run only what you touched: `tools/playtest.sh queue-edit next-previous`. Names are
+   in `scenarios.rs`. Run all of it before handing the work back.
+3. Use `PLAYTEST_JOBS=4` when anything else is building: at 12 jobs load alone pushes steps over the
+   50 ms window limit. A failure that is only a delay counts once it shows again on a quiet machine.
+4. Exit code 1 means failed steps, not a broken script. Compare the failing steps with a run of the
+   base commit; the columns are scenario, profile, step, expected, what happened, window ms, sound
+   ms, result. Never raise a limit or weaken a step to get a pass.
+
+**Live: only after the user said yes to this run in this session.** It uses their real account and
+player. An earlier yes, a yes for the simulated run, or one relayed by another agent does not count.
+Without it do not start it, not even to see it refuse; give the user the command instead.
+
+1. Ask for the yes and the playlist link or links, and say what stays behind (see *The live run*:
+   songs count as played, playback ends paused). Do not look for playlists in the user's data.
+2. The user closes spotagui and spotatui. Do not close them yourself.
+3. **Muted:** leave `--volume` out, 0 is the default. Pass another volume only if the user asks.
+4. **Headless sway, if available.** The run opens no window, so without `sway` it still works. Keep
+   the real `XDG_*_HOME` folders here: private ones hide the login and the run stops.
+5. It asks for `yes` on standard input, so pipe it in. It takes many minutes: run it in the
+   background, and end it early with one SIGINT or SIGTERM to the `spotagui-playtest` process you
+   started, never with `kill -9`, which skips the restore.
+6. Read only the printed output and `report-<time>.txt`, never `private/` or the user's folders. Tell
+   the user the result, and whether the last note says `restored` or `NOT fully restored`.
+
+```bash
+dir=<private folder>; mkdir -p "$dir"
+echo "exec echo \$WAYLAND_DISPLAY > $dir/display" > "$dir/sway.conf"
+WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 sway -c "$dir/sway.conf" & sway=$!
+until [ -s "$dir/display" ]; do kill -0 $sway || break; sleep 0.2; done
+export WAYLAND_DISPLAY=$(cat "$dir/display"); unset DISPLAY
+
+tools/playtest.sh                                            # simulated
+echo yes | tools/playtest.sh --live --spotify URI --mixed URI   # live, after the user's yes
+
+kill $sway                                                   # only the one started here
+```
+
 ## What is real and what is modelled
 
 The code is `src/runtime/playtest/`: the simulated side is compiled for tests only, the live side
@@ -89,8 +133,8 @@ sounds: the window's session holds them then.
 ## The live run
 
 `--live` runs the same scenarios against the real engine and Soloist with the user's login, with no
-window. **Only the user starts it.** It has not been run by the agents that wrote it; treat it as
-unproven. The code is `run.rs` (the run) and `live.rs` (its decisions, unit-tested).
+window. **The user starts it, or an agent with their yes for that run** (see above). It has not been
+run by the agents that wrote it; treat it as unproven. The code is `run.rs` (the run) and `live.rs` (its decisions, unit-tested).
 
 Why a binary of its own: the run was once a test, but a test build keeps every file in a private
 folder (`core/paths.rs`) and never reaches Spotify (`infra/spotify/session.rs`), so it found no

@@ -1,6 +1,6 @@
 //! The live backend: the same scenarios against the real engine and Soloist with the user's own
-//! login, in the `spotagui-playtest` binary (feature `playtest`). **Only the user starts it**
-//! (`tools/playtest.sh --live`); no agent or CI does.
+//! login, in the `spotagui-playtest` binary (feature `playtest`). **The user starts it**
+//! (`tools/playtest.sh --live`), or an agent with their yes for that run; CI never does.
 //!
 //! It opens no window and starts no login. It holds spotagui's single-instance lock for the whole
 //! run. The engine reads and writes copies of `config.yml` and `state.yml` in a private folder
