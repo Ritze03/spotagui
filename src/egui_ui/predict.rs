@@ -384,8 +384,14 @@ impl Layer {
         None => pending.other = None,
       }
       let contradicted = pending.other.as_ref().is_some_and(|(_, since)| {
-        // Once the engine has said the song, another one is not on the way to it.
-        pending.confirmed.is_some() || now.saturating_duration_since(*since) >= PASSING
+        // What follows a song the engine has already said is that song running out.
+        let follows = pending.confirmed.is_some()
+          && pending
+            .queue
+            .as_ref()
+            .and_then(|queue| queue.expected_next())
+            .is_some_and(|next| report.is_some_and(|report| same(&of_track(&next, None), report)));
+        follows || now.saturating_duration_since(*since) >= PASSING
       });
       // Only the engine's error proper (a failed request). Its passing notes go wrong for other
       // reasons too (a like that could not be read), and must not bring the old song back.
