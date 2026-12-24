@@ -1329,16 +1329,30 @@ pub struct LyricsView {
 pub struct Position {
   pub ms: u64,
   pub read_at: Instant,
+  /// The playhead stands at `ms`: a predicted song that has not started yet.
+  pub held: bool,
 }
 
 impl Position {
   pub fn new(ms: u64, read_at: Instant) -> Self {
-    Position { ms, read_at }
+    Position {
+      ms,
+      read_at,
+      held: false,
+    }
+  }
+
+  pub fn held(ms: u64, read_at: Instant) -> Self {
+    Position {
+      ms,
+      read_at,
+      held: true,
+    }
   }
 
   /// Where the playhead is at `now`: it advances while playing and never passes the end.
   pub fn at(&self, now: Instant, playing: bool, duration_ms: u32) -> u64 {
-    let advanced = if playing {
+    let advanced = if playing && !self.held {
       now.saturating_duration_since(self.read_at).as_millis() as u64
     } else {
       0

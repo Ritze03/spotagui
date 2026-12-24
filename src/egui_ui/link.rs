@@ -5,6 +5,7 @@
 use super::cache::{PageKey, Pages};
 use super::model::{item_key, Snapshot};
 use super::onboarding::Questions;
+use super::predict;
 use super::viz::VizSlot;
 use crate::core::action::Action;
 use crate::core::plugin_api::TrackInfo;
@@ -351,7 +352,7 @@ pub enum LocalSwitch {
 
 /// The latest published state, plus the handle that wakes the window when it changes.
 pub struct Shared {
-  snapshot: Mutex<Snapshot>,
+  snapshot: Mutex<(Snapshot, predict::Layer)>,
   ctx: egui::Context,
   closed: AtomicBool,
   /// The visualizer's levels and watch flag: frame-rate data, outside the snapshot.
@@ -378,7 +379,7 @@ struct Edits {
 impl Shared {
   pub fn new(ctx: egui::Context) -> Arc<Self> {
     Arc::new(Shared {
-      snapshot: Mutex::new(Snapshot::default()),
+      snapshot: Mutex::default(),
       ctx,
       closed: AtomicBool::new(false),
       viz: VizSlot::default(),
@@ -448,28 +449,74 @@ impl Shared {
     *self.local.lock().unwrap_or_else(PoisonError::into_inner) = switches;
   }
 
-  /// A cheap copy (a handful of `Arc` clones) for one frame.
+  /// A cheap copy (a handful of `Arc` clones) for one frame: what the window draws, with what a
+  /// click will play laid over it (`predict.rs`).
   pub fn snapshot(&self) -> Snapshot {
-    self.lock().clone()
+    self.lock().0.clone()
+  }
+
+  /// The same as the engine published it, with no prediction: what the engine's side reads.
+  pub fn engine_snapshot(&self) -> Snapshot {
+    let held = self.lock();
+    let mut snapshot = held.0.clone();
+    held.1.engine(&mut snapshot);
+    snapshot
+  }
+
+  /// Shows what `command` will play, before the engine answers.
+  pub fn press(&self, command: &Command) {
+    let now = Instant::now();
+    {
+      let mut held = self.lock();
+      let (snapshot, layer) = &mut *held;
+      let shown = snapshot.clone();
+      layer.press(&shown, command, now);
+      Self::stamped(&mut held, |_| {}, now);
+    }
+    self.ctx.request_repaint();
+  }
+
+  /// When the prediction has something to do with no news from the engine: a song's end, a time
+  /// limit. The engine's loop sleeps to it and calls [`Shared::predict`].
+  pub fn predict_due(&self) -> Option<Instant> {
+    let held = self.lock();
+    held.1.due(&held.0)
+  }
+
+  pub fn predict(&self) {
+    self.update(|_| {});
   }
 
   /// Change the snapshot and wake the window.
   pub fn update(&self, change: impl FnOnce(&mut Snapshot)) {
-    Self::stamped(&mut self.lock(), change);
+    Self::stamped(&mut self.lock(), change, Instant::now());
     self.ctx.request_repaint();
   }
 
   /// Change the snapshot without waking the window (the playhead, which it interpolates).
   pub fn update_quietly(&self, change: impl FnOnce(&mut Snapshot)) {
-    Self::stamped(&mut self.lock(), change);
+    let mut held = self.lock();
+    let before = item_key(&held.0.playback).map(|key| (key.0.to_owned(), key.1.map(str::to_owned)));
+    Self::stamped(&mut held, change, Instant::now());
+    let after = item_key(&held.0.playback).map(|key| (key.0.to_owned(), key.1.map(str::to_owned)));
+    drop(held);
+    // A song's end can be predicted from the playhead alone: that wakes the window.
+    if before != after {
+      self.ctx.request_repaint();
+    }
   }
 
   /// Runs `change`, and stamps `item_changed` when it changed the playing item.
-  fn stamped(snapshot: &mut Snapshot, change: impl FnOnce(&mut Snapshot)) {
+  fn stamped(
+    held: &mut (Snapshot, predict::Layer),
+    change: impl FnOnce(&mut Snapshot),
+    now: Instant,
+  ) {
+    let (snapshot, layer) = held;
     let before = Arc::clone(&snapshot.playback);
-    change(snapshot);
+    layer.around(snapshot, change, now);
     if item_key(&before) != item_key(&snapshot.playback) {
-      snapshot.item_changed = Instant::now();
+      snapshot.item_changed = now;
     }
   }
 
@@ -492,7 +539,7 @@ impl Shared {
     self.closed.load(Ordering::Relaxed)
   }
 
-  fn lock(&self) -> std::sync::MutexGuard<'_, Snapshot> {
+  fn lock(&self) -> std::sync::MutexGuard<'_, (Snapshot, predict::Layer)> {
     self.snapshot.lock().unwrap_or_else(PoisonError::into_inner)
   }
 }

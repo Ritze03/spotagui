@@ -594,7 +594,11 @@ async fn serve_until_quit(
   // Soloist's pushes (track, state, context, options, device) show at once, not at the next tick.
   let soloist_shown = app.lock().await.soloist_shown();
   loop {
+    // A predicted song's end or time limit (`egui_ui/predict.rs`).
+    let predicted = shared.predict_due();
     tokio::select! {
+      () = tokio::time::sleep_until(predicted.unwrap_or_else(Instant::now).into()),
+        if predicted.is_some() => shared.predict(),
       _ = ticks.tick() => {
         let now = Instant::now();
         let mut app = app.lock().await;
@@ -640,7 +644,7 @@ async fn serve_until_quit(
           });
         }
         reads.new_likes(&app, engine_app);
-        reads.grow_playing(&mut app, engine_app, &shared.snapshot(), now);
+        reads.grow_playing(&mut app, engine_app, &shared.engine_snapshot(), now);
         if now.duration_since(history_asked) >= HISTORY_EVERY {
           history_asked = now;
           request_history(&mut app);
@@ -669,7 +673,7 @@ async fn serve_until_quit(
         local.publish(shared);
         // A party guest plays the host's list: its Smart DJ waits until it leaves.
         if !app.party_guest_follows() {
-          dj.tick(&mut app, &shared.snapshot(), now);
+          dj.tick(&mut app, &shared.engine_snapshot(), now);
         }
         dj.publish(shared);
         // A playlist page that is open whole teaches the membership record for free.
@@ -788,7 +792,7 @@ async fn serve_until_quit(
             publisher.publish(&app, Instant::now());
             continue;
           }
-          dj.toggle(&mut app, &shared.snapshot(), on);
+          dj.toggle(&mut app, &shared.engine_snapshot(), on);
           dj.publish(shared);
           publisher.publish(&app, Instant::now());
         }
@@ -802,7 +806,7 @@ async fn serve_until_quit(
           // While the Smart DJ order plays, Next goes down its order, not the playlist's.
           if matches!(*action, Action::NextTrack)
             && !app.party_guest_follows()
-            && dj.intercept_next(&mut app, &shared.snapshot())
+            && dj.intercept_next(&mut app, &shared.engine_snapshot())
           {
             publisher.publish(&app, Instant::now());
             continue;

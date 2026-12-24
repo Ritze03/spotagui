@@ -28,6 +28,7 @@ mod offline;
 mod onboarding;
 pub(crate) mod pages;
 mod pagescroll;
+mod predict;
 mod prefs;
 pub mod publish;
 mod queue_locals;
@@ -482,6 +483,8 @@ impl Window {
         self.link.shared.snapshot().collections.playlist.as_deref(),
         &command,
       );
+      // What the command will play shows before the engine answers.
+      self.link.shared.press(&command);
       match command {
         Command::Colour(colouring) => {
           self

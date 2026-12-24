@@ -648,7 +648,7 @@ impl Publisher {
     // What the window shows now is last session's, still marked stale: the engine may hold
     // nothing until the first play (Soloist and Spotify report no track for a paused, idle
     // device), and "nothing" must not wipe the track Play would resume.
-    let held = self.shared.snapshot();
+    let held = self.shared.engine_snapshot();
     let mut waiting = held.stale.playback && held.playback.item.is_some();
     let playback = engine_playback.map(|view| {
       let shown = if view.item.is_none() && waiting {
@@ -672,7 +672,7 @@ impl Publisher {
     // A pending switch's rows depend on the shuffle, which only moves the playback view.
     let queue = (changes.queue || (changes.playback && app.pending_context_switch().is_some()))
       .then(|| {
-        let held = self.shared.snapshot();
+        let held = self.shared.engine_snapshot();
         let scanned = held
           .collections
           .local
@@ -707,7 +707,7 @@ impl Publisher {
     let liked = ((changes.marks || changes.liked_songs)
       && !self.shared.editing(super::link::LIKED_LIST))
     .then(|| collections::liked_ids(app))
-    .filter(|ids| *ids != *self.shared.snapshot().liked)
+    .filter(|ids| *ids != *self.shared.engine_snapshot().liked)
     .map(Arc::new);
     // The liked marks bump the search revision too; hits that came out the same publish nothing.
     let search = changes
@@ -721,7 +721,7 @@ impl Publisher {
         }
         view
       })
-      .filter(|view| *view != *self.shared.snapshot().search)
+      .filter(|view| *view != *self.shared.engine_snapshot().search)
       .map(Arc::new);
     let devices = changes
       .devices
@@ -732,7 +732,7 @@ impl Publisher {
     let lyrics = changes
       .lyrics
       .then(|| lyrics_view(app))
-      .filter(|view| *view != *self.shared.snapshot().lyrics)
+      .filter(|view| *view != *self.shared.engine_snapshot().lyrics)
       .map(Arc::new);
     let status = changes
       .status
@@ -764,7 +764,7 @@ impl Publisher {
     // that came out the same publishes nothing.
     let party = (changes.party || changes.status || changes.connection)
       .then(|| party_view(app))
-      .filter(|view| *view != *self.shared.snapshot().party)
+      .filter(|view| *view != *self.shared.engine_snapshot().party)
       .map(Arc::new);
     let fresh = fresh && (held.stale.library || held.stale.home);
     let shows = playback.is_some()
@@ -1020,7 +1020,7 @@ impl Publisher {
       return;
     };
     // The remembered track keeps its remembered playhead until the engine reports a track.
-    if self.shared.snapshot().stale.playback {
+    if self.shared.engine_snapshot().stale.playback {
       return;
     }
     let next = Position::new(ms as u64, now);
