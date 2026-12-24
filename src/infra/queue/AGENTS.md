@@ -61,7 +61,14 @@ pushed, and Spotify is never asked to reorder. Rules:
   a row it replaces anyway).
 - **Play now** on the handed head, or on a later row (it becomes the head first), is a skip: the
   player gets the head and then `NextTrack`, so the playlist or list is not replaced. A refused push
-  falls back to a start of the head. Next right after an add takes the same path.
+  falls back to a start of the head. Next right after an add takes the same path. The push goes
+  out at the press, not at the next tick.
+- **Quick presses add up.** A head already skipped to, awaited or started by name counts as passed
+  at the next Next (`queue_next_passes_head`), and the one after it is started by name, because the
+  player holds one song of the queue. Without a further queued song the replaced playlist is
+  started again, since a song given by name leaves the player with no playlist.
+  A head being started by name is not handed over as well: it would play twice.
+  *Why:* "it should be fast in the GUI and handle the rest in the back".
 - Not handed: another Connect device that plays by itself (its queue stays its own, and a left-over
   own queue waits; a sorted list or a party guest is driven by spotagui, so there it is handed), a
   parked backend, decoded owners, a non-Spotify head
@@ -89,6 +96,9 @@ and used to skip the song under Soloist ("Native streaming isn't connected"). `q
 accepts a `file:` item under Soloist while a session runs; the session starts it at the next
 boundary and pops it; they are kept when a new session replaces the old and dropped (with a status message) when a session ends for good under Soloist. `start_queue_head` and the session's starts are the app's own
 (`own_dispatch`), so they do not end the session.
+
+Next from a queued song, or while a start by row is on its way, is the session's to step
+(`mixed_spotify_transport`): the player's own skip knows no local row.
 
 ### What holds a push back
 

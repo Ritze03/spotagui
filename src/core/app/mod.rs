@@ -153,6 +153,7 @@ mod queue;
 mod queue_own;
 pub(crate) use queue_own::HandAnswer;
 mod queue_suspend;
+mod reads;
 mod recap;
 mod route;
 mod scrollable_pages;
@@ -453,6 +454,11 @@ pub struct App {
   /// The window asked for the app-owned queue to be handed to Spotify (`enable_queue_delegation`).
   /// Off for the terminal frontend, which keeps the suspend/resume queue for every item.
   queue_delegation: bool,
+  /// Counts the user's writes to the player (`read_mark`).
+  write_seq: u64,
+  queue_write_seq: u64,
+  /// Starts dispatched and not taken by the pump yet (`start_is_superseded`).
+  starts_waiting: u32,
   /// The context to start once the playing track and the own queue are done (`context_switch.rs`).
   context_switch: Option<PendingSwitch>,
   /// A playlist that mixes Spotify songs with local files, played in order (`mixed_playlist.rs`).
@@ -879,6 +885,12 @@ impl App {
       self.invalidate_radio_restore();
     }
     self.mute_queue_check_for(&action);
+    if reads::is_write(&action) {
+      self.write_seq += 1;
+    }
+    if reads::is_queue_write(&action) {
+      self.queue_write_seq += 1;
+    }
     // After a seek into the song, Previous restarts it again.
     if matches!(action, IoEvent::Seek(position_ms) if position_ms > 0) {
       self.previous_pressed_at = None;
@@ -891,6 +903,7 @@ impl App {
     }
     #[cfg(feature = "soloist")]
     self.pump_took(&action);
+    self.note_start_waits(&action);
     let Some(io_tx) = &self.io_tx else {
       return false;
     };

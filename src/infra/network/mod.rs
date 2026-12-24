@@ -741,6 +741,56 @@ impl Network {
     false
   }
 
+  /// Reads of the player's state, run beside the pump for the window (`App::reads_beside_pump`).
+  /// Each drops its answer when a write crossed it (`App::read_is_stale`).
+  pub(crate) fn is_player_read(io_event: &IoEvent) -> bool {
+    matches!(io_event, IoEvent::GetCurrentPlayback | IoEvent::GetQueue)
+  }
+
+  /// Reads of lists and library state, run beside the pump for the window. Handed over when the
+  /// pump reaches them, so a read never starts before a write dispatched before it has run.
+  pub(crate) fn is_page_read(io_event: &IoEvent) -> bool {
+    matches!(
+      io_event,
+      IoEvent::GetPlaylists
+        | IoEvent::GetUser
+        | IoEvent::GetDevices
+        | IoEvent::GetDevicesSilent
+        | IoEvent::GetPlaylistItems(..)
+        | IoEvent::SearchPlaylistTracks(..)
+        | IoEvent::GetCurrentSavedTracks(_)
+        | IoEvent::GetSearchResults(..)
+        | IoEvent::SearchTracksForPlaylist(_)
+        | IoEvent::GetArtist(..)
+        | IoEvent::GetAlbum(_)
+        | IoEvent::GetAlbumTracks(_)
+        | IoEvent::GetAlbumForTrack(_)
+        | IoEvent::GetRecommendationsForSeed(..)
+        | IoEvent::GetRecommendationsForTrackId(..)
+        | IoEvent::GetCurrentUserSavedAlbums(_)
+        | IoEvent::CurrentUserSavedAlbumsContains(_)
+        | IoEvent::CurrentUserSavedTracksContains(_)
+        | IoEvent::GetCurrentUserSavedShows(_)
+        | IoEvent::CurrentUserSavedShowsContains(_)
+        | IoEvent::GetRecentlyPlayed
+        | IoEvent::GetRecentlyPlayedSilent
+        | IoEvent::GetFollowedArtists(_)
+        | IoEvent::UserArtistFollowCheck(_)
+        | IoEvent::GetShowEpisodes(_)
+        | IoEvent::GetShow(_)
+        | IoEvent::GetCurrentShowEpisodes(..)
+        | IoEvent::GetMadeForYou
+        | IoEvent::GetPartyTracks(_)
+    )
+  }
+
+  /// A lane `Network` that lives on takes what may have changed on the pump's since its last event.
+  pub(crate) fn follow(&mut self, pumps: Network) {
+    self.spotify = pumps.spotify;
+    self.large_search_limit = pumps.large_search_limit;
+    self.small_search_limit = pumps.small_search_limit;
+  }
+
   /// Events that drive whoever owns the sink. One held back by a rate-limit
   /// window is dropped at the flush when the owner changed meanwhile: replayed,
   /// it would reach the player that owned the sink when it was queued. A new

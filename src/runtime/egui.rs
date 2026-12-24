@@ -868,6 +868,8 @@ async fn serve_until_quit(
           );
           app.apply(action);
           if edits_queue {
+            // The hand-over goes out with the edit, not at the next tick.
+            app.flush_user_queue();
             app.refresh_up_next();
           }
           // A new music folder is picked up now, not at the next tick.
@@ -904,6 +906,7 @@ async fn serve_until_quit(
             publisher.watch_details(uri);
           }
           egui_ui::link::run_call(&mut app, call);
+          app.flush_user_queue();
           mixed_read::kick(&mut app, &local.matcher(), &mixed_tx);
           publisher.publish(&app, Instant::now());
         }

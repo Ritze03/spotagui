@@ -861,6 +861,23 @@ async fn symmetric_playback_backend(network: &Network) -> PlaybackBackend {
   }
 }
 
+/// The shuffle that follows a start, beside the pump.
+async fn shuffle_after_start(app: Arc<tokio::sync::Mutex<crate::core::app::App>>, on: bool) {
+  let result = crate::infra::network::requests::spotify_api_request_json_for(
+    Method::PUT,
+    "me/player/shuffle",
+    &[("state", on.to_string())],
+    None,
+  )
+  .await;
+  if let Err(e) = result {
+    log::warn!("start succeeded but shuffle toggle was rejected: {e}");
+    let mut app = app.lock().await;
+    let message = app.strings().status.infra.shuffle_not_applied;
+    app.set_status_message(message, 6);
+  }
+}
+
 /// Resolve the transport backend for `start_playback`.
 ///
 /// Unlike the symmetric operations, native streaming is selected when it is
@@ -1248,6 +1265,7 @@ impl PlaybackNetwork for Network {
         None
       };
 
+    let mark = self.app.lock().await.read_mark();
     // Read the context's name before the typed parse: rspotify's Context has no name.
     let response = self
       .spotify_api_request_json(
@@ -1266,6 +1284,22 @@ impl PlaybackNetwork for Network {
     });
 
     let mut app = self.app.lock().await;
+    let polled = context
+      .as_ref()
+      .ok()
+      .and_then(|c| c.as_ref())
+      .and_then(|c| c.item.as_ref())
+      .and_then(|item| match item {
+        PlayableItem::Track(track) => track.id.as_ref().map(|id| id.uri()),
+        PlayableItem::Episode(episode) => Some(episode.id.uri()),
+        _ => None,
+      });
+    if app.poll_is_stale(mark, polled.as_deref()) {
+      // A press crossed this read: what it saw may be from before it. Ask again.
+      app.is_fetching_current_playback = false;
+      app.poll_playback_soon();
+      return;
+    }
 
     // Cover-art download (network + synchronous image decode) must NOT happen
     // in this handler: art is fetched by the shared track-change detector
@@ -2049,33 +2083,44 @@ impl PlaybackNetwork for Network {
       player_command_with_saved_device_retry(self, Method::PUT, "me/player/play", &query, body)
         .await;
 
+    let beside = self.app.lock().await.reads_beside_pump();
     match result {
       Ok(_) => {
-        let shuffle_applied = match self
-          .spotify_api_request_json(
-            Method::PUT,
-            "me/player/shuffle",
-            &[("state", desired_shuffle_state.to_string())],
-            None,
-          )
-          .await
-        {
-          Ok(_) => true,
-          Err(e) => {
-            log::warn!("start succeeded but shuffle toggle was rejected: {e}");
-            self
-              .show_status_message(
-                self
-                  .strings()
-                  .await
-                  .status
-                  .infra
-                  .shuffle_not_applied
-                  .to_string(),
-                6,
-              )
-              .await;
-            false
+        // The window: the shuffle does not hold the next press back. It is taken as applied; a
+        // rejection says so and the poll shows what Spotify has.
+        let shuffle_applied = if beside {
+          tokio::spawn(shuffle_after_start(
+            Arc::clone(&self.app),
+            desired_shuffle_state,
+          ));
+          true
+        } else {
+          match self
+            .spotify_api_request_json(
+              Method::PUT,
+              "me/player/shuffle",
+              &[("state", desired_shuffle_state.to_string())],
+              None,
+            )
+            .await
+          {
+            Ok(_) => true,
+            Err(e) => {
+              log::warn!("start succeeded but shuffle toggle was rejected: {e}");
+              self
+                .show_status_message(
+                  self
+                    .strings()
+                    .await
+                    .status
+                    .infra
+                    .shuffle_not_applied
+                    .to_string(),
+                  6,
+                )
+                .await;
+              false
+            }
           }
         };
 
@@ -3238,6 +3283,7 @@ impl PlaybackNetwork for Network {
   }
 
   async fn get_queue(&mut self) {
+    let mark = self.app.lock().await.read_mark();
     let raw = self
       .spotify_api_request_json(Method::GET, "me/player/queue", &[], None)
       .await;
@@ -3263,6 +3309,10 @@ impl PlaybackNetwork for Network {
         };
         let mut app = self.app.lock().await;
         app.queue_fetch_finished();
+        if app.queue_read_is_stale(mark) {
+          app.request_up_next();
+          return;
+        }
         let fetched_current = domain_queue
           .currently_playing
           .as_ref()
