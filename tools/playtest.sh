@@ -2,7 +2,7 @@
 # The automatic playback test. See superdoc/architecture/playtest.md.
 #
 #   tools/playtest.sh [SCENARIO...]        simulated: no login, no network, no sound
-#   tools/playtest.sh --live --mixed URI --spotify URI [--volume N]
+#   tools/playtest.sh --live --spotify URI [--mixed URI] [--volume N]
 #                                          YOUR real login and player; only a person starts this
 #
 # CARGO_TARGET_DIR sets the build folder, PLAYTEST_JOBS how many scenarios run at once.
@@ -15,13 +15,22 @@ features=spotagui,self-update
 # Under the build folder, never the repo or /tmp (RAM).
 work=$CARGO_TARGET_DIR/playtest
 
-live= mixed= spotify= volume=0 only=()
+# The live run is a binary of its own, which reads its arguments itself.
+for argument in "$@"; do
+  if [ "$argument" = --live ]; then
+    (cd "$root" && cargo build --release --no-default-features --features playtest --bin spotagui-playtest)
+    # Ctrl+C is the run's: it restores the player, and this shell waits for it.
+    trap : INT HUP TERM
+    status=0
+    SPOTATUI_SKIP_UPDATE=1 "$CARGO_TARGET_DIR/release/spotagui-playtest" "$@" --out "$work/live" ||
+      status=$?
+    exit "$status"
+  fi
+done
+
+only=()
 while [ $# -gt 0 ]; do
   case $1 in
-    --live) live=1 ;;
-    --mixed) mixed=$2; shift ;;
-    --spotify) spotify=$2; shift ;;
-    --volume) volume=$2; shift ;;
     -*) echo "unknown argument $1" >&2; exit 2 ;;
     *) only+=("$1") ;;
   esac
@@ -43,22 +52,6 @@ table() {
   local columns="SCENARIO|PROFILE|STEP|EXPECTED|HAPPENED|WINDOW ms|SOUND ms|RESULT"
   { echo "$columns"; grep -h '^PT|' "$@" | cut -d'|' -f2-; } | column -t -s'|'
 }
-
-if [ -n "$live" ]; then
-  run=$work/live
-  rm -rf "$run" && mkdir -p "$run"
-  # Ctrl+C is the test's: it restores the player, and this shell waits for it.
-  trap : INT
-  status=0
-  SPOTAGUI_PLAYTEST_LIVE=yes-it-is-me SPOTAGUI_PLAYTEST_MIXED=$mixed \
-    SPOTAGUI_PLAYTEST_SPOTIFY=$spotify SPOTAGUI_PLAYTEST_VOLUME=$volume \
-    SPOTAGUI_PLAYTEST_DIR=$run SPOTATUI_SKIP_UPDATE=1 \
-    "$binary" "$test::live::playtest_live" --exact --ignored --nocapture --test-threads=1 |
-    tee "$run/log" || status=$?
-  echo
-  table "$run/log"
-  exit "$status"
-fi
 
 run=$work/sim
 rm -rf "$run" && mkdir -p "$run"

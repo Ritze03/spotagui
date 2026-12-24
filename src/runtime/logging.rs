@@ -126,6 +126,7 @@ feature_list![
   "tui",
   "gui",
   "spotagui",
+  "playtest",
   "spotify-session",
   "streaming",
   "soloist",

@@ -35,9 +35,11 @@ mod local_library;
 mod mixed_read;
 #[path = "playlist_edits.rs"]
 mod playlist_edits;
-#[cfg(test)]
+#[cfg(any(test, feature = "playtest"))]
 #[path = "playtest/mod.rs"]
 mod playtest;
+#[cfg(all(feature = "playtest", not(test)))]
+pub use playtest::run_playtest;
 #[path = "smart_dj.rs"]
 mod smart_dj;
 
@@ -335,7 +337,7 @@ async fn engine(link: EngineLink) -> Result<()> {
     history_collector,
   } = prepare_frontend(boot).await;
   // The live playtest reads the player's state from the engine it started.
-  #[cfg(test)]
+  #[cfg(any(test, feature = "playtest"))]
   playtest::note_app(&app);
   shared.update(|snapshot| snapshot.phase = Arc::new(Phase::Running));
   // The engine's Global Song Counter became off by default; a config written earlier keeps its
@@ -488,7 +490,7 @@ enum Stop {
 /// must not be polled again.
 async fn stop_signal() {
   // The live playtest restores the player first, so Ctrl+C is its own.
-  #[cfg(test)]
+  #[cfg(any(test, feature = "playtest"))]
   if playtest::owns_signals() {
     std::future::pending::<()>().await;
   }

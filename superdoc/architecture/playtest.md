@@ -7,17 +7,22 @@ sounds, and measures two delays. Exit code 0 only when every step passed within 
 ```bash
 tools/playtest.sh                      # simulated: no login, no network, no sound
 tools/playtest.sh queue-edit order     # only these scenarios
-tools/playtest.sh --live --mixed URI --spotify URI [--volume N]   # the user's real login
+tools/playtest.sh --live --spotify URI [--mixed URI] [--volume N]   # the user's real login
 ```
+
+The exit code of a live run is 0 when every step that ran passed; skipped steps do not fail it.
 
 `CARGO_TARGET_DIR` sets the build folder, `PLAYTEST_JOBS` (12) how many runs go at once,
 `SPOTAGUI_PLAYTEST_TRACE=1` prints what reaches the simulation. The logs stay in
-`<build folder>/playtest/`. It is not part of `cargo test`: the tests behind it are `#[ignore]`d and
-refuse to run outside the private home the script makes, because an engine tick writes under `HOME`.
+`<build folder>/playtest/`. The simulated run is not part of `cargo test`: the tests behind it are
+`#[ignore]`d and refuse to run outside the private home the script makes, because an engine tick
+writes under `HOME`. No test starts the live run.
 
 ## What is real and what is modelled
 
-The code is `src/runtime/playtest/`, compiled for tests only. Real: the window's command dispatch
+The code is `src/runtime/playtest/`: the simulated side is compiled for tests only, the live side
+only into the `spotagui-playtest` binary (feature `playtest`, in no default, meta or release list).
+Real: the window's command dispatch
 (`Window::dispatch`, the row and queue click functions), the engine loop, the tick, the IoEvent pump,
 the routers, the Spotify handlers, the publisher, the local player. Modelled (`spotify.rs`):
 
@@ -68,6 +73,10 @@ fails when the window goes back to another song, when a queue row is shown twice
 back, when something sounds that no list explains, or when two songs sound at once. `FAIL*` marks a
 step after one that left a wrong state; it may only follow from it.
 
+Songs are told apart by uri, a local file by its `file://` uri (`mod.rs:Keys`); names are only for
+the report. A uri no list holds (a relinked copy) takes the row with its title, if only one has it.
+"A song ends" seeks to 1.5 s before the song's own length and measures from the end.
+
 ## Adding a scenario
 
 Scenarios are data in `src/runtime/playtest/scenarios.rs`: a name, the profiles and steps. A step is
@@ -79,17 +88,42 @@ sounds: the window's session holds them then.
 
 ## The live run
 
-`--live` runs the same scenarios against the real engine and Soloist with the user's login. **Only
-the user starts it.** It has not been run by the agents that wrote it; treat it as unproven.
+`--live` runs the same scenarios against the real engine and Soloist with the user's login, with no
+window. **Only the user starts it.** It has not been run by the agents that wrote it; treat it as
+unproven. The code is `run.rs` (the run) and `live.rs` (its decisions, unit-tested).
 
-- Needs `--mixed`, a playlist that holds somewhere in a row the songs `SLSLLSS` (S a Spotify song,
-  L a local file found in the music folder), and `--spotify`, a playlist of at least 8 songs. The
-  local files come from the folder spotagui is set to, and one more file than the playlist uses is
-  needed for the queue.
-- Refuses when spotagui runs (the single-instance lock) or when the own queue holds songs, and asks
-  once before it starts.
-- Sets the app's own volume, 0 unless `--volume` says otherwise (it covers Soloist and local files);
-  volume, shuffle and repeat are put back, the queue it made is cleared and playback pauses. The
-  previous playback is not resumed, and the songs count as played. No playlist, like or library entry
-  is written. Ctrl+C stops after the restore.
-- The window's settings and page cache go to a folder under the build folder, not to the user's.
+Why a binary of its own: the run was once a test, but a test build keeps every file in a private
+folder (`core/paths.rs`) and never reaches Spotify (`infra/spotify/session.rs`), so it found no
+login. Both guards stay as they are.
+
+- **Start.** It takes spotagui's single-instance lock first and holds it to the end, so it refuses
+  when spotagui or spotatui runs. It stops without a cached Spotify login ("no login"), a set-up
+  Soloist (engine, program, API key) or `config.yml` and `state.yml`; it never logs in or opens a
+  browser. Then it says what it touches, prints a rough total time and asks for `yes`.
+- **Playlists.** `--spotify` needs at least 8 Spotify songs of 75 s or longer. `--mixed` is any
+  playlist with local files found in the music folder; no playlist is ever created or changed. Per
+  scenario the run takes the stretch of rows that lets the most steps run (`live.rs:pick`): row n of
+  the stretch must be of the kind `LAYOUT` has there. The first step that cannot, and all after it,
+  are listed as `SKIP` with the reason. Without `--mixed` that skips whatever needs a local row,
+  and the context switch, which needs a second playlist. `repeat` needs the stretch at the start of
+  the playlist, since it plays the last and the first row.
+- **Order.** Cheap and harmless scenarios first (`live.rs:ORDER`).
+- **Private copies.** The engine reads and writes copies of `config.yml` and `state.yml` in
+  `<build folder>/playtest/live/private/` (`core/paths.rs:use_sandbox`, only in this build). So the
+  queue file (`last_session.yml`), the play history, the settings, the volume and the playlist sync
+  links of the user are not touched, and the user's queue is not loaded into the run. The copy of
+  `config.yml` switches Discord presence, the song counter, the cloud sync token, MCP, the recap and
+  play-on-start off (`live.rs:sandbox_config`). Both copies are deleted at the end; the folder keeps
+  the run's window pages and, after a crash, the panic log. Why copies and not save-and-restore:
+  nothing has to be written back, so a killed run loses nothing.
+- **Real folders it uses.** The login and Soloist's own folders (session, prefs, cache) are the
+  user's, so the login can be refreshed as in any run, and the loudness cache may gain the files it
+  measured.
+- **Restore.** Volume (0 unless `--volume` says otherwise), shuffle, repeat are put back, the queue
+  it made is cleared and playback pauses, also after Ctrl+C, a closed terminal, `kill`, a failed
+  step or a panic. What stays: Spotify counts the songs as played, and the player is paused on a
+  test song; what played before is not resumed. After `kill -9` nothing is restored (the player's
+  shuffle, repeat, volume and queue are as the run left them) and the copies stay until the next run.
+- **Report.** The table is printed at the end, also after Ctrl+C, and written to
+  `<build folder>/playtest/live/report-<time>.txt`. It holds song titles and delays, no token,
+  account name, playlist name or id.

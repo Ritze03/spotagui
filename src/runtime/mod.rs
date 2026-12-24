@@ -23,6 +23,8 @@ mod startup;
 #[cfg(any(feature = "streaming", test))]
 mod streaming;
 
+#[cfg(all(feature = "playtest", not(test)))]
+pub use egui::run_playtest;
 #[cfg(feature = "spotagui")]
 pub use egui::run_spotagui;
 #[cfg(feature = "gui")]

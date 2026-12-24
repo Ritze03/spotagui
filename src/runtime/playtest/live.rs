@@ -1,17 +1,19 @@
-//! The live backend: the same scenarios against the real app, engine and player with the user's
-//! own login. **Only the user starts it** (`tools/playtest.sh --live`); no agent or CI does.
-//!
-//! What it touches: it plays and queues songs, changes volume, shuffle and repeat and puts them
-//! back, and writes no playlist, like or library entry. The window's settings and page cache go
-//! to a private folder. It refuses when spotagui runs (the engine's single-instance lock) and when
-//! the own queue holds songs, which it would otherwise lose.
+//! What the live run (`run.rs`) shares with the engine, and every decision it makes, as plain
+//! functions: they are tested here, since the run itself may only be started by the user.
+#![cfg_attr(not(all(feature = "playtest", not(test))), allow(dead_code))]
 
-use super::*;
-use std::io::Write;
+use super::scenarios::{Scenario, Song, Want};
+use super::Line;
+use crate::core::app::App;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use tokio::sync::Mutex;
 
-/// Set once by the live run: the engine's `App`, and Ctrl+C is ours.
-static LIVE: AtomicBool = AtomicBool::new(false);
-static ENGINE_APP: OnceLock<Arc<Mutex<App>>> = OnceLock::new();
+/// Set once by the live run: the engine's `App`, and the signals are ours.
+pub(super) static LIVE: AtomicBool = AtomicBool::new(false);
+pub(super) static ENGINE_APP: OnceLock<Arc<Mutex<App>>> = OnceLock::new();
 
 pub fn note_app(app: &Arc<Mutex<App>>) {
   if LIVE.load(Ordering::Relaxed) {
@@ -23,24 +25,17 @@ pub fn owns_signals() -> bool {
   LIVE.load(Ordering::Relaxed)
 }
 
-/// What Soloist reports: the song, whether it runs, its place, shuffle and repeat.
-pub(super) fn heard(
-  app: &App,
-) -> Option<(
-  String,
-  bool,
-  u64,
-  bool,
-  crate::infra::soloist::protocol::Repeat,
-)> {
+/// What Soloist reports: the song's uri and title, whether it runs, its place, shuffle and repeat.
+pub(super) fn heard(app: &App) -> Option<(String, String, bool, u64, bool, Repeat)> {
   let link = app.soloist_link()?;
   let report = link.snapshot();
   let uri = report.item_uri.clone()?;
   // The title of the report's uri, from what the engine knows of it.
   let title = crate::infra::media_metadata::tracking_playback_snapshot(app)
     .filter(|item| item.item_uri.as_deref() == Some(uri.as_str()))
-    .map_or(uri, |item| item.metadata.title);
+    .map_or_else(String::new, |item| item.metadata.title);
   Some((
+    uri,
     title,
     report.status.is_playing(),
     report
@@ -51,17 +46,32 @@ pub(super) fn heard(
   ))
 }
 
-/// The length of the Spotify song that plays.
+use crate::infra::soloist::protocol::Repeat;
+
+/// The length of the song or file that plays.
 pub(super) fn duration_ms(app: &Arc<Mutex<App>>) -> u64 {
   crate::infra::media_metadata::tracking_playback_snapshot(&app.blocking_lock())
-    .map_or(180_000, |item| u64::from(item.metadata.duration_ms))
+    .map(|item| u64::from(item.metadata.duration_ms))
+    .filter(|ms| *ms > 0)
+    .unwrap_or(180_000)
 }
 
+pub(super) const USAGE: &str =
+  "usage: tools/playtest.sh --live --spotify URI [--mixed URI] [--volume N]
+
+  --spotify URI  a playlist of at least 8 Spotify songs
+  --mixed URI    a playlist with local files in it (without it those steps are skipped)
+  --volume N     the app's volume during the run, 0 to 100 (default 0)
+
+It uses your real Spotify login. Close spotagui first.";
+
 #[derive(Debug, PartialEq)]
-struct Args {
-  mixed: String,
-  spotify: String,
-  volume: u8,
+pub(super) struct Args {
+  pub mixed: Option<String>,
+  pub spotify: String,
+  pub volume: u8,
+  /// Where the report and the run's private folders go.
+  pub out: PathBuf,
 }
 
 /// The id of a playlist from its uri, link or id.
@@ -75,307 +85,674 @@ fn playlist_id(text: &str) -> Option<String> {
   (id.len() == 22 && id.chars().all(|c| c.is_ascii_alphanumeric())).then_some(id)
 }
 
-fn read_args(env: impl Fn(&str) -> Option<String>) -> Result<Args, String> {
-  if env("SPOTAGUI_PLAYTEST_LIVE").as_deref() != Some("yes-it-is-me") {
-    return Err("the live playtest needs tools/playtest.sh --live".to_owned());
+/// Reads the arguments (without the program name). Nothing starts without `--live`.
+pub(super) fn parse_args(args: &[String]) -> Result<Args, String> {
+  let (mut live, mut mixed, mut spotify, mut out) = (false, None, None, None);
+  let mut volume = 0;
+  let mut args = args.iter();
+  while let Some(arg) = args.next() {
+    let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
+    let list = |text: &String| {
+      playlist_id(text).ok_or_else(|| format!("{arg} needs a playlist uri or link"))
+    };
+    match arg.as_str() {
+      "--live" => live = true,
+      "--mixed" => mixed = Some(list(value()?)?),
+      "--spotify" => spotify = Some(list(value()?)?),
+      "--volume" => {
+        volume = value()?
+          .parse()
+          .ok()
+          .filter(|v| *v <= 100)
+          .ok_or("--volume needs 0 to 100")?;
+      }
+      "--out" => out = Some(PathBuf::from(value()?)),
+      other => return Err(format!("unknown argument: {other}")),
+    }
   }
-  let list = |name: &str, flag: &str| {
-    env(name)
-      .as_deref()
-      .and_then(playlist_id)
-      .ok_or_else(|| format!("{flag} needs a playlist uri or link"))
-  };
+  if !live {
+    return Err("the live playtest needs --live".to_owned());
+  }
   Ok(Args {
-    mixed: list("SPOTAGUI_PLAYTEST_MIXED", "--mixed")?,
-    spotify: list("SPOTAGUI_PLAYTEST_SPOTIFY", "--spotify")?,
-    volume: match env("SPOTAGUI_PLAYTEST_VOLUME") {
-      Some(text) => text
-        .parse()
-        .ok()
-        .filter(|v| *v <= 100)
-        .ok_or("--volume needs 0 to 100")?,
-      None => 0,
-    },
-  })
-}
-
-/// Where the rows of a playlist first match `LAYOUT`; `locals` says per row whether it is a
-/// local file.
-fn layout_at(locals: &[bool]) -> Option<usize> {
-  let want: Vec<bool> = scenarios::LAYOUT.chars().map(|c| c == 'L').collect();
-  locals.windows(want.len()).position(|rows| rows == want)
-}
-
-/// Puts volume, shuffle and repeat back and pauses, also when the run fails or panics.
-struct Restore<'a> {
-  rig: &'a Rig,
-  volume: u8,
-  shuffle: bool,
-  repeat: u8,
-}
-
-impl Drop for Restore<'_> {
-  fn drop(&mut self) {
-    println!("restoring: pause, empty queue, shuffle, repeat, volume");
-    let rig = self.rig;
-    if rig.look().playing {
-      rig.act(Action::TogglePlayback);
-    }
-    rig.act(Action::ClearQueue);
-    rig.click(Command::Call(Call::CancelContextSwitch));
-    rig.act(Action::SetShuffle(self.shuffle));
-    for _ in 0..3 {
-      if rig.look().repeat == self.repeat {
-        break;
-      }
-      let now = rig.look().repeat;
-      rig.act(Action::CycleRepeat);
-      let _ = wait("repeat", 10, || (rig.look().repeat != now).then_some(()));
-    }
-    rig.act(Action::SetVolume(self.volume));
-    let restored = wait("the restore", 15, || {
-      let look = rig.look();
-      (!look.playing && look.shuffle == self.shuffle && look.repeat == self.repeat).then_some(())
-    });
-    // The pump sends the volume after a short quiet.
-    std::thread::sleep(Duration::from_secs(3));
-    match restored {
-      Ok(()) => println!("restored (volume {}).", self.volume),
-      Err(e) => println!(
-        "NOT fully restored ({e}). It was: volume {}, shuffle {}, repeat {}.",
-        self.volume, self.shuffle, self.repeat
-      ),
-    }
-  }
-}
-
-/// The real engine on its own thread, as `spawn_engine` starts it, with the window's dispatch.
-fn start(home: &Path, args: &Args, stop: Arc<AtomicBool>) -> Result<Rig, String> {
-  let pages = Arc::new(crate::egui_ui::cache::Pages::open(
-    home.join("pages"),
-    1 << 26,
-    Duration::from_secs(1),
-  ));
-  let settings =
-    crate::egui_ui::settings::SettingsHandle::new(home.join("spotagui"), window_settings());
-  let (ui_link, engine_link) = crate::egui_ui::link::pair(
-    eframe::egui::Context::default(),
-    crate::core::i18n::Language::En,
-    Arc::clone(&pages),
-    Arc::clone(&settings),
-  );
-  let shared = Arc::clone(&ui_link.shared);
-  LIVE.store(true, Ordering::Relaxed);
-  let interrupted = Arc::clone(&stop);
-  std::thread::Builder::new()
-    .name("playtest-engine".into())
-    .stack_size(16 * 1024 * 1024)
-    .spawn(move || {
-      let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("runtime");
-      runtime.block_on(async move {
-        tokio::spawn(async move {
-          if tokio::signal::ctrl_c().await.is_ok() {
-            println!("\ninterrupted: stopping after the restore");
-            interrupted.store(true, Ordering::Relaxed);
-          }
-        });
-        if let Err(e) = super::super::engine(engine_link).await {
-          println!("the engine stopped: {e:#}");
-        }
-      });
-    })
-    .map_err(|e| e.to_string())?;
-  let clicker = Clicker::new(ui_link, settings, pages);
-  let waiting = |what: &str, seconds: u64, found: &mut dyn FnMut() -> bool| {
-    wait(what, seconds, || {
-      let view = shared.snapshot();
-      if let crate::egui_ui::Phase::Refused(why) = &*view.phase {
-        return Some(Err(format!("refused: {why}")));
-      }
-      if stop.load(Ordering::Relaxed) {
-        return Some(Err("interrupted".to_owned()));
-      }
-      found().then_some(Ok(()))
-    })?
-  };
-  waiting(
-    "the engine (is a login or a question open in spotagui?)",
-    60,
-    &mut || {
-      *shared.snapshot().phase == crate::egui_ui::Phase::Running && ENGINE_APP.get().is_some()
-    },
-  )?;
-  let app = Arc::clone(ENGINE_APP.get().ok_or("no engine")?);
-  if !app.blocking_lock().native_queue.is_empty() {
-    return Err("your queue holds songs, which the playtest would lose: empty it first".to_owned());
-  }
-  waiting("Soloist to connect", 90, &mut || {
-    app
-      .blocking_lock()
-      .soloist_link()
-      .is_some_and(|link| link.snapshot().logged_in)
-  })?;
-  waiting(
-    "the music folder's scan (set one in spotagui first)",
-    180,
-    &mut || {
-      shared
-        .snapshot()
-        .collections
-        .local
-        .as_ref()
-        .is_some_and(|view| view.len() > 0)
-    },
-  )?;
-  let local = shared
-    .snapshot()
-    .collections
-    .local
-    .clone()
-    .ok_or("no local songs")?;
-  let other = open(&shared, &clicker, &args.spotify)?;
-  if other.len() < 8 {
-    return Err("the --spotify playlist needs at least 8 songs".to_owned());
-  }
-  let main = open(&shared, &clicker, &args.mixed)?;
-  let locals: Vec<bool> = (0..main.len())
-    .map(|row| main.local(row).is_some())
-    .collect();
-  let offset = layout_at(&locals).ok_or_else(|| {
-    format!(
-      "the --mixed playlist needs, somewhere in a row, the songs {} (S Spotify, L a local file \
-       that is found in the music folder)",
-      scenarios::LAYOUT
-    )
-  })?;
-  let used: HashSet<&str> = (0..main.len())
-    .filter_map(|row| main.local(row).and_then(|l| l.file.as_deref()))
-    .collect();
-  let spare_local = (0..local.len())
-    .find(|&row| {
-      local.tracks[row]
-        .uri
-        .as_deref()
-        .is_some_and(|uri| !used.contains(uri))
-    })
-    .ok_or("every local song is in the --mixed playlist: one more is needed for the queue")?;
-  Ok(Rig {
-    shared,
-    clicker,
-    app,
-    player: Player::Live,
-    main,
-    other,
-    local,
-    offset,
-    spare_local,
-    stop,
-  })
-}
-
-#[test]
-#[ignore = "only the user runs it: tools/playtest.sh --live"]
-fn playtest_live() {
-  let args = match read_args(|name| std::env::var(name).ok()) {
-    Ok(args) => args,
-    Err(why) => {
-      println!("{why}");
-      return;
-    }
-  };
-  println!(
-    "The live playtest uses your real Spotify login and takes a few minutes.\n\
-     It plays and queues songs of the two playlists and your music folder, turns shuffle and \
-     repeat on and off and sets the app's volume to {} (the sound of Soloist and of local files); \
-     all three are put back. The songs count as played in your history. It pauses at the end and \
-     does not resume what played before. It changes no playlist, like or library entry.\n\
-     Type yes to start:",
-    args.volume
-  );
-  std::io::stdout().flush().ok();
-  let mut answer = String::new();
-  if std::io::stdin().read_line(&mut answer).is_err() || answer.trim() != "yes" {
-    println!("not started");
-    return;
-  }
-  let home = std::env::var_os("SPOTAGUI_PLAYTEST_DIR")
-    .map(PathBuf::from)
-    .expect("the script names a folder");
-  let stop = Arc::new(AtomicBool::new(false));
-  let rig = match start(&home, &args, Arc::clone(&stop)) {
-    Ok(rig) => rig,
-    Err(why) => panic!("not started: {why}"),
-  };
-  let before = rig.look();
-  let volume = rig.shared.snapshot().playback.volume_percent;
-  let restore = Restore {
-    rig: &rig,
+    mixed,
+    spotify: spotify.ok_or("--spotify is missing")?,
     volume,
-    shuffle: before.shuffle,
-    repeat: before.repeat,
+    out: out.ok_or("--out is missing")?,
+  })
+}
+
+/// Whether the single-instance lock lets the run go on. `locked` is what `instance::acquire` said:
+/// the lock, no way to lock, or why not.
+pub(super) fn lock_refusal<T>(locked: Result<Option<T>, String>) -> Result<T, String> {
+  match locked {
+    Ok(Some(lock)) => Ok(lock),
+    Ok(None) => {
+      Err("cannot take the single-instance lock, so cannot tell whether spotagui runs".into())
+    }
+    Err(why) => Err(why),
+  }
+}
+
+/// What must be there before anything starts.
+pub(super) struct Facts {
+  pub login: bool,
+  /// spotagui's `config.yml`, when there is one.
+  pub config: Option<String>,
+  pub state: bool,
+  /// A Soloist API key, saved or in the environment.
+  pub key: bool,
+  /// The program `behavior.soloist_path` names is a file.
+  pub soloist_found: fn(&str) -> bool,
+}
+
+/// Nothing here may start a login: without one the run stops.
+pub(super) fn preflight(facts: &Facts) -> Result<(), String> {
+  if !facts.login {
+    return Err("no login: there is no cached Spotify login. Log in in spotagui first.".into());
+  }
+  let (Some(config), true) = (&facts.config, facts.state) else {
+    return Err("spotagui is not set up yet (no config.yml or state.yml): start it once".into());
   };
-  rig.act(Action::SetVolume(args.volume));
-  let mut passed = true;
-  for scenario in scenarios::all() {
-    if stop.load(Ordering::Relaxed) {
+  let config: serde_yaml::Value =
+    serde_yaml::from_str(config).map_err(|_| "config.yml is not readable YAML".to_owned())?;
+  let behavior = &config["behavior"];
+  if behavior["playback_engine"].as_str() != Some("soloist") {
+    return Err("the live playtest needs the Soloist engine: choose it in spotagui".into());
+  }
+  if behavior["enable_streaming"].as_bool() == Some(false) {
+    return Err("playback on this computer is off (behavior.enable_streaming)".into());
+  }
+  if !behavior["soloist_path"]
+    .as_str()
+    .is_some_and(|path| (facts.soloist_found)(path.trim()))
+  {
+    return Err("the Soloist program is not set up: do that in spotagui first".into());
+  }
+  if !facts.key {
+    return Err("there is no Soloist API key: set it in spotagui first".into());
+  }
+  Ok(())
+}
+
+/// The run's copy of `config.yml`: nothing that tells the outside about the test songs, and
+/// nothing that starts by itself.
+pub(super) fn sandbox_config(config: &str) -> Result<String, String> {
+  let mut config: serde_yaml::Value = serde_yaml::from_str(config).map_err(|e| e.to_string())?;
+  let behavior = config
+    .get_mut("behavior")
+    .and_then(serde_yaml::Value::as_mapping_mut)
+    .ok_or("config.yml has no behavior section")?;
+  for off in [
+    "enable_discord_rpc",
+    "enable_global_song_count",
+    "enable_monthly_recap_prompt",
+    "mcp_enabled",
+  ] {
+    behavior.insert(off.into(), false.into());
+  }
+  behavior.remove("sync_token");
+  behavior.insert("startup_behavior".into(), "continue".into());
+  serde_yaml::to_string(&config).map_err(|e| e.to_string())
+}
+
+/// What a row of a playlist can be used as.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Kind {
+  Spotify,
+  /// A local file that was found.
+  Local,
+  /// Not playable, or too short for the seeks.
+  Unusable,
+}
+
+/// The seeks of the scenarios go up to 60 s in a Spotify song and 12 s in a file.
+pub(super) fn kind_of(local: bool, found: bool, duration_ms: u64) -> Kind {
+  match (local, found) {
+    (false, _) if duration_ms >= 75_000 => Kind::Spotify,
+    (true, true) if duration_ms >= 20_000 => Kind::Local,
+    _ => Kind::Unusable,
+  }
+}
+
+/// A playlist as the picking sees it: per row the kind and the song's key.
+pub(super) type Rows = Vec<(Kind, String)>;
+
+/// What the run has to work with.
+pub(super) struct Shelf {
+  pub main: Rows,
+  /// The Spotify-only playlist.
+  pub other: Rows,
+  /// `--mixed` was given, so the two playlists are two.
+  pub two: bool,
+  /// Every row of `main` is loaded.
+  pub complete: bool,
+  /// There is a local file to queue.
+  pub spare: bool,
+}
+
+/// The rows of the other playlist to queue (`Song::Extra`): four Spotify songs that are none of
+/// `used`, from the fifth row on when there are enough there.
+pub(super) fn extra_rows(other: &Rows, used: &HashSet<&str>) -> Vec<usize> {
+  let mut seen: HashSet<&str> = used.clone();
+  // The first two rows are where the context switch goes.
+  seen.extend(other.iter().take(2).map(|(_, key)| key.as_str()));
+  (4..other.len())
+    .chain(2..other.len().min(4))
+    .filter(|&row| other[row].0 == Kind::Spotify && seen.insert(&other[row].1))
+    .take(4)
+    .collect()
+}
+
+/// The keys of the rows the layout covers from `offset`.
+pub(super) fn window(shelf: &Shelf, offset: usize) -> HashSet<&str> {
+  shelf
+    .main
+    .iter()
+    .skip(offset)
+    .take(super::scenarios::LAYOUT.len())
+    .map(|(_, key)| key.as_str())
+    .collect()
+}
+
+/// Why `song` cannot be had with the scenario beginning at `offset`.
+fn missing(shelf: &Shelf, offset: usize, song: Song) -> Option<String> {
+  let layout: Vec<Kind> = super::scenarios::LAYOUT
+    .chars()
+    .map(|c| if c == 'L' { Kind::Local } else { Kind::Spotify })
+    .collect();
+  match song {
+    // The rows run on from one to the next, so all of them up to the named one count.
+    Song::Row(n) => (0..=n).find_map(|at| {
+      let row = shelf.main.get(offset + at);
+      let twice = row.is_some_and(|(_, key)| {
+        shelf.main[offset..offset + at]
+          .iter()
+          .any(|(_, k)| k == key)
+      });
+      if row.is_some_and(|(kind, _)| *kind == layout[at]) && !twice {
+        return None;
+      }
+      let want = if layout[at] == Kind::Local {
+        "a local file that is found, 20 s or longer"
+      } else {
+        "a Spotify song, 75 s or longer"
+      };
+      Some(format!(
+        "row {} of the test stretch needs to be {want}, and no song twice in it",
+        at + 1
+      ))
+    }),
+    Song::First => (offset != 0)
+      .then(|| "needs the test stretch at the playlist's start".to_owned())
+      .or_else(|| missing(shelf, offset, Song::Row(0))),
+    Song::Last => {
+      if !shelf.complete {
+        Some("the playlist did not load to its end".to_owned())
+      } else if offset != 0 {
+        Some("needs the test stretch at the playlist's start".to_owned())
+      } else {
+        shelf
+          .main
+          .last()
+          .filter(|(kind, _)| *kind != Kind::Unusable)
+          .map_or_else(
+            || Some("the playlist's last row cannot be used".to_owned()),
+            |_| None,
+          )
+      }
+    }
+    Song::Local => (!shelf.spare).then(|| "no local file to queue in the music folder".to_owned()),
+    Song::Extra(n) => (n >= extra_rows(&shelf.other, &window(shelf, offset)).len())
+      .then(|| "the --spotify playlist has too few other Spotify songs".to_owned()),
+    Song::Other(n) => {
+      if !shelf.two {
+        Some("needs a second playlist: give --mixed".to_owned())
+      } else {
+        shelf
+          .other
+          .get(n)
+          .filter(|(kind, _)| *kind == Kind::Spotify)
+          .map_or_else(
+            || Some("the --spotify playlist's first rows cannot be used".to_owned()),
+            |_| None,
+          )
+      }
+    }
+  }
+}
+
+/// How many steps of `scenario` can run from `offset`, and why the next one cannot.
+pub(super) fn runnable(
+  scenario: &Scenario,
+  shelf: &Shelf,
+  offset: usize,
+) -> (usize, Option<String>) {
+  use super::scenarios::Do;
+  for (at, step) in scenario.steps.iter().enumerate() {
+    let mut songs: Vec<Song> = step
+      .run
+      .iter()
+      .filter_map(|what| match what {
+        Do::Add(song) | Do::PlayNext(song) => Some(*song),
+        _ => None,
+      })
+      .collect();
+    songs.extend(step.expect.queue.iter().flatten());
+    if let Some(Want::Is(song)) = step.expect.now {
+      songs.push(song);
+    }
+    // Shuffle picks from the whole playlist, which has to be known.
+    if matches!(step.expect.now, Some(Want::Fresh)) && !shelf.complete {
+      return (at, Some("the playlist did not load to its end".to_owned()));
+    }
+    if let Some(why) = songs
+      .into_iter()
+      .find_map(|song| missing(shelf, offset, song))
+    {
+      return (at, Some(why));
+    }
+  }
+  (scenario.steps.len(), None)
+}
+
+/// Where in the playlist a scenario runs furthest (the first such place).
+pub(super) fn pick(scenario: &Scenario, shelf: &Shelf) -> (usize, usize, Option<String>) {
+  let mut best = (0, 0, None);
+  for offset in 0..shelf.main.len().max(1) {
+    let (steps, why) = runnable(scenario, shelf, offset);
+    if offset == 0 || steps > best.1 {
+      best = (offset, steps, why);
+    }
+    if best.1 == scenario.steps.len() {
       break;
     }
-    // Each scenario starts from the same state.
-    rig.act(Action::ClearQueue);
-    rig.click(Command::Call(Call::CancelContextSwitch));
-    rig.act(Action::SetShuffle(false));
-    for _ in 0..2 {
-      if rig.look().repeat != 0 {
-        rig.act(Action::CycleRepeat);
-        std::thread::sleep(Duration::from_secs(1));
-      }
-    }
-    std::thread::sleep(Duration::from_secs(2));
-    // A real answer takes about half a second.
-    passed &= run_scenario(&rig, &scenario, "live", 500, 0);
   }
-  drop(restore);
-  assert!(
-    passed && !stop.load(Ordering::Relaxed),
-    "see the steps above"
-  );
+  best
+}
+
+/// Cheap and harmless first: queue edits and pauses before the long chains of song ends.
+const ORDER: [&str; 11] = [
+  "queue-edit",
+  "pause-resume-seek",
+  "next-previous",
+  "previous-restart",
+  "next-after-add",
+  "queue-play-now",
+  "queue-across",
+  "switch-context",
+  "shuffle",
+  "order",
+  "repeat",
+];
+
+pub(super) fn live_order(mut scenarios: Vec<Scenario>) -> Vec<Scenario> {
+  scenarios.sort_by_key(|s| ORDER.iter().position(|name| *name == s.name));
+  scenarios
+}
+
+/// A rough length of the run: the start, each scenario's reset and each step's watching.
+pub(super) fn estimate_minutes(scenarios: &[Scenario]) -> u64 {
+  use super::scenarios::Do;
+  let seconds: u64 = scenarios
+    .iter()
+    .filter(|s| !s.steps.is_empty())
+    .map(|s| {
+      let steps: u64 = s
+        .steps
+        .iter()
+        .map(|step| {
+          if matches!(step.run.first(), Some(Do::End)) {
+            8
+          } else {
+            3
+          }
+        })
+        .sum();
+      4 + steps
+    })
+    .sum();
+  (30 + seconds).div_ceil(60)
+}
+
+/// The player's settings the run changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Modes {
+  pub shuffle: bool,
+  pub repeat: u8,
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Undo {
+  /// While a local file sounds, shuffle and repeat go to the window's session, not to Spotify's
+  /// player: play a Spotify song first.
+  LeaveLocalFile,
+  Pause,
+  ClearQueue,
+  CancelSwitch,
+  Shuffle(bool),
+  Repeat(u8),
+  Volume(u8),
+}
+
+/// What puts the player back, in order.
+pub(super) fn restore_plan(local: bool, playing: bool, before: Modes, volume: u8) -> Vec<Undo> {
+  let mut plan = Vec::new();
+  if local {
+    plan.push(Undo::LeaveLocalFile);
+  }
+  if local || playing {
+    plan.push(Undo::Pause);
+  }
+  plan.extend([
+    Undo::ClearQueue,
+    Undo::CancelSwitch,
+    Undo::Shuffle(before.shuffle),
+    Undo::Repeat(before.repeat),
+    Undo::Volume(volume),
+  ]);
+  plan
+}
+
+const COLUMNS: [&str; 8] = [
+  "SCENARIO",
+  "PROFILE",
+  "STEP",
+  "EXPECTED",
+  "HAPPENED",
+  "WINDOW ms",
+  "SOUND ms",
+  "RESULT",
+];
+
+/// The table and the counts. It is meant to be pasted: any Spotify uri or file path left in a
+/// text is taken out.
+pub(super) fn report(rows: &[Line], notes: &[String]) -> String {
+  let clean = |cell: &str| {
+    cell
+      .split(' ')
+      .map(|word| {
+        if word.contains("spotify:") || word.contains("://") {
+          "(id)"
+        } else {
+          word
+        }
+      })
+      .collect::<Vec<_>>()
+      .join(" ")
+      .replace(['|', '\n'], " ")
+  };
+  let rows: Vec<Vec<String>> = std::iter::once(COLUMNS.map(str::to_owned).to_vec())
+    .chain(
+      rows
+        .iter()
+        .map(|row| row.iter().map(|cell| clean(cell)).collect()),
+    )
+    .collect();
+  let widths: Vec<usize> = (0..COLUMNS.len())
+    .map(|at| {
+      rows
+        .iter()
+        .map(|row| row[at].chars().count())
+        .max()
+        .unwrap_or(0)
+    })
+    .collect();
+  let mut out = String::new();
+  for row in &rows {
+    let cells: Vec<String> = row
+      .iter()
+      .zip(&widths)
+      .map(|(cell, width)| format!("{cell:<width$}"))
+      .collect();
+    out.push_str(cells.join("  ").trim_end());
+    out.push('\n');
+  }
+  let count = |result: &str| {
+    rows
+      .iter()
+      .skip(1)
+      .filter(|r| r[7].starts_with(result))
+      .count()
+  };
+  out.push_str(&format!(
+    "\n{} steps passed, {} failed (FAIL* follows an earlier failure), {} scenarios cut short or skipped\n",
+    count("PASS"),
+    count("FAIL"),
+    count("SKIP"),
+  ));
+  for note in notes {
+    out.push_str(&clean(note));
+    out.push('\n');
+  }
+  out
 }
 
 #[cfg(test)]
 mod tests {
+  use super::super::scenarios;
   use super::*;
 
+  fn args(list: &[&str]) -> Result<Args, String> {
+    parse_args(&list.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
+  }
+
+  const ID: &str = "37i9dQZF1DXcBWIGoYBM5M";
+
   #[test]
-  fn nothing_starts_without_the_flag_and_both_playlists() {
-    let id = "37i9dQZF1DXcBWIGoYBM5M";
-    let env = |live: &'static str, mixed: &'static str| {
-      move |name: &str| match name {
-        "SPOTAGUI_PLAYTEST_LIVE" => Some(live.to_owned()),
-        "SPOTAGUI_PLAYTEST_MIXED" => Some(mixed.to_owned()),
-        "SPOTAGUI_PLAYTEST_SPOTIFY" => Some(format!("spotify:playlist:{id}")),
-        _ => None,
-      }
-    };
+  fn nothing_starts_without_the_flag_and_the_spotify_playlist() {
     let link = "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=x";
-    assert!(read_args(env("", link)).is_err());
-    assert!(read_args(env("yes-it-is-me", "")).is_err());
+    assert!(args(&[]).is_err());
+    assert!(args(&["--spotify", link, "--out", "d"]).is_err());
+    assert!(args(&["--live", "--out", "d"]).is_err());
+    assert!(args(&["--live", "--spotify", "nonsense", "--out", "d"]).is_err());
+    assert!(args(&["--live", "--spotify", link, "--out", "d", "--volume", "101"]).is_err());
+    assert!(args(&["--live", "--spotify", link, "--out", "d", "--bogus"]).is_err());
     assert_eq!(
-      read_args(env("yes-it-is-me", link)),
+      args(&["--live", "--spotify", link, "--out", "d"]),
       Ok(Args {
-        mixed: id.to_owned(),
-        spotify: id.to_owned(),
-        volume: 0
+        mixed: None,
+        spotify: ID.to_owned(),
+        volume: 0,
+        out: "d".into()
       })
+    );
+    let both = args(&["--live", "--mixed", ID, "--spotify", ID, "--out", "d"]).unwrap();
+    assert_eq!(both.mixed.as_deref(), Some(ID));
+  }
+
+  #[test]
+  fn a_running_spotagui_or_no_lock_stops_the_run() {
+    assert_eq!(lock_refusal(Ok(Some(1))), Ok(1));
+    assert!(lock_refusal::<u8>(Ok(None)).is_err());
+    assert_eq!(
+      lock_refusal::<u8>(Err("running".to_owned())),
+      Err("running".to_owned())
     );
   }
 
   #[test]
-  fn the_layout_is_found_inside_a_longer_playlist() {
-    let rows = |text: &str| text.chars().map(|c| c == 'L').collect::<Vec<_>>();
-    assert_eq!(layout_at(&rows("SSLSLLSS")), Some(1));
-    assert_eq!(layout_at(&rows("SSSSSSSS")), None);
+  fn it_stops_without_a_login_or_a_soloist_set_up() {
+    let good = "behavior:\n  playback_engine: soloist\n  soloist_path: /x/soloist\n";
+    let facts = |login, config: Option<&str>, key| Facts {
+      login,
+      config: config.map(str::to_owned),
+      state: true,
+      key,
+      soloist_found: |path| path == "/x/soloist",
+    };
+    assert_eq!(preflight(&facts(true, Some(good), true)), Ok(()));
+    let why = preflight(&facts(false, None, false)).unwrap_err();
+    assert!(why.starts_with("no login"), "{why}");
+    assert!(preflight(&facts(true, None, true)).is_err());
+    assert!(preflight(&facts(true, Some(good), false)).is_err());
+    assert!(preflight(&facts(
+      true,
+      Some("behavior:\n  playback_engine: librespot\n"),
+      true
+    ))
+    .is_err());
+    assert!(preflight(&facts(true, Some(&good.replace("/x/", "/y/")), true)).is_err());
+  }
+
+  #[test]
+  fn the_copy_of_the_config_tells_nothing_outside() {
+    let copy = sandbox_config(
+      "behavior:\n  sync_token: secret\n  enable_discord_rpc: true\n  seek_milliseconds: 5000\n",
+    )
+    .unwrap();
+    let copy: serde_yaml::Value = serde_yaml::from_str(&copy).unwrap();
+    let behavior = &copy["behavior"];
+    assert!(behavior["sync_token"].is_null());
+    assert_eq!(behavior["enable_discord_rpc"].as_bool(), Some(false));
+    assert_eq!(behavior["enable_global_song_count"].as_bool(), Some(false));
+    assert_eq!(behavior["seek_milliseconds"].as_u64(), Some(5000));
+  }
+
+  fn rows(prefix: &str, text: &str) -> Rows {
+    text
+      .chars()
+      .enumerate()
+      .map(|(n, c)| {
+        let kind = match c {
+          'S' => Kind::Spotify,
+          'L' => Kind::Local,
+          _ => Kind::Unusable,
+        };
+        (kind, format!("{prefix}{n}"))
+      })
+      .collect()
+  }
+
+  fn shelf(main: &str, two: bool) -> Shelf {
+    Shelf {
+      main: rows("m", main),
+      other: rows("o", "SSSSSSSS"),
+      two,
+      complete: true,
+      spare: true,
+    }
+  }
+
+  fn scenario(name: &str) -> Scenario {
+    scenarios::all()
+      .into_iter()
+      .find(|s| s.name == name)
+      .unwrap()
+  }
+
+  #[test]
+  fn a_playlist_of_the_layout_runs_every_step() {
+    let shelf = shelf(scenarios::LAYOUT, true);
+    for scenario in scenarios::all() {
+      assert_eq!(
+        runnable(&scenario, &shelf, 0),
+        (scenario.steps.len(), None),
+        "{}",
+        scenario.name
+      );
+    }
+  }
+
+  #[test]
+  fn the_stretch_is_found_where_a_scenario_gets_furthest() {
+    let order = scenario("order");
+    let (offset, steps, why) = pick(&order, &shelf("SSSLSSS", true));
+    // S L S from the third row on: the start and two song ends.
+    assert_eq!((offset, steps), (2, 3));
+    assert!(why.unwrap().contains("row 4"));
+    let (offset, steps, _) = pick(&order, &shelf("SSLSLLSS", true));
+    assert_eq!((offset, steps), (1, order.steps.len()));
+  }
+
+  #[test]
+  fn without_local_rows_the_queue_runs_and_the_rest_is_skipped_with_a_reason() {
+    let shelf = shelf("SSSSSSSSSSSS", false);
+    let queue = scenario("queue-edit");
+    assert_eq!(pick(&queue, &shelf).1, queue.steps.len());
+    let (_, steps, why) = pick(&scenario("next-previous"), &shelf);
+    assert_eq!(steps, 1);
+    assert!(why.unwrap().contains("local file"));
+    let switch = scenario("switch-context");
+    let (_, steps, why) = pick(&switch, &shelf);
+    assert!(steps < switch.steps.len());
+    assert!(why.unwrap().contains("--mixed"));
+  }
+
+  #[test]
+  fn an_unfound_or_repeated_song_is_not_used() {
+    assert_eq!(kind_of(true, false, 200_000), Kind::Unusable);
+    assert_eq!(kind_of(false, false, 30_000), Kind::Unusable);
+    assert_eq!(kind_of(false, false, 200_000), Kind::Spotify);
+    assert_eq!(kind_of(true, true, 200_000), Kind::Local);
+    let mut shelf = shelf("SLS", true);
+    shelf.main[2].1 = "m0".to_owned();
+    assert_eq!(runnable(&scenario("next-previous"), &shelf, 0).0, 2);
+  }
+
+  #[test]
+  fn queued_songs_are_none_of_the_stretch_under_test() {
+    let other = rows("o", "SSSSSSSSSS");
+    assert_eq!(extra_rows(&other, &HashSet::new()), vec![4, 5, 6, 7]);
+    let used = HashSet::from(["o4", "o6"]);
+    assert_eq!(extra_rows(&other, &used), vec![5, 7, 8, 9]);
+    assert_eq!(
+      extra_rows(&rows("o", "SSSSS"), &HashSet::new()),
+      vec![4, 2, 3]
+    );
+  }
+
+  #[test]
+  fn every_scenario_has_its_place_and_the_cheap_ones_come_first() {
+    let ordered = live_order(scenarios::all());
+    assert_eq!(ordered[0].name, "queue-edit");
+    assert!(ordered.iter().all(|s| ORDER.contains(&s.name)));
+    assert!(estimate_minutes(&ordered) >= 3);
+  }
+
+  #[test]
+  fn the_player_goes_back_as_it_was() {
+    let before = Modes {
+      shuffle: true,
+      repeat: 1,
+    };
+    assert_eq!(
+      restore_plan(true, false, before, 40),
+      vec![
+        Undo::LeaveLocalFile,
+        Undo::Pause,
+        Undo::ClearQueue,
+        Undo::CancelSwitch,
+        Undo::Shuffle(true),
+        Undo::Repeat(1),
+        Undo::Volume(40),
+      ]
+    );
+    assert_eq!(restore_plan(false, false, before, 40)[0], Undo::ClearQueue);
+  }
+
+  #[test]
+  fn the_report_is_a_table_with_counts_and_no_ids() {
+    let row = |result: &str| {
+      [
+        "order",
+        "live",
+        "step",
+        "now a|b",
+        "saw spotify:track:abc file:///home/x",
+        "1",
+        "2",
+        result,
+      ]
+      .map(str::to_owned)
+    };
+    let text = report(
+      &[row("PASS"), row("FAIL*"), row("SKIP")],
+      &["done".to_owned()],
+    );
+    assert!(!text.contains("spotify:") && !text.contains("/home"));
+    assert!(text.contains("now a b"));
+    assert!(text.contains("1 steps passed, 1 failed"));
+    assert!(text.contains("1 scenarios cut short"));
+    assert!(text.ends_with("done\n"));
   }
 }

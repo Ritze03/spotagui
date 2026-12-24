@@ -1,31 +1,48 @@
 //! The playtest (`tools/playtest.sh`, `superdoc/architecture/playtest.md`): the scenarios of
 //! `scenarios.rs` driven through the window's own command dispatch into the real engine loop,
 //! pump, routers and publisher, against a simulated Spotify (`spotify.rs`) or, only when the user
-//! starts it, the real one (`live.rs`). Each step is measured twice: until the window's snapshot
-//! shows the result, and until the player reports it.
+//! starts it, the real one (`live.rs`, `run.rs`). Each step is measured twice: until the window's
+//! snapshot shows the result, and until the player reports it.
 //!
-//! Everything here is compiled for tests only.
+//! The simulated side is compiled for tests only. The live side is its own binary
+//! (`spotagui-playtest`, feature `playtest`), since a test build never reaches the user's files or
+//! Spotify. A normal build holds none of this.
+//!
+//! Songs are told apart by uri (a local file by its `file://` uri); names are for the report.
 
 mod live;
+#[cfg(all(feature = "playtest", not(test)))]
+mod run;
 mod scenarios;
+#[cfg(test)]
 mod spotify;
 
 use crate::core::action::{Action, OpenTarget};
 use crate::core::app::App;
+#[cfg(test)]
 use crate::core::user_config::{PlaybackEngine, UserConfig};
 use crate::egui_ui::link::{Call, Command};
 use crate::egui_ui::model::{CollectionView, Repeat, Snapshot};
 use crate::egui_ui::pages::table;
 use crate::egui_ui::playtest_window::{self, Clicker};
 use scenarios::{Do, Expect, Song, Sound, Step, Want};
-use std::collections::{BTreeMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(test)]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 pub use live::{note_app, owns_signals};
+#[cfg(all(feature = "playtest", not(test)))]
+pub use run::run_playtest;
+
+/// One line of the report: scenario, profile, step, expected, happened, window ms, sound ms, result.
+type Line = [String; 8];
 
 /// Every limit of the playtest, in one place.
 mod limits {
@@ -45,16 +62,23 @@ mod limits {
 }
 
 /// The tags of the generated local files.
+#[cfg(test)]
 const ARTIST: &str = "Playtest Band";
+#[cfg(test)]
 const ALBUM: &str = "Playtest Album";
+#[cfg(test)]
 const LOCAL_MS: u64 = 20_000;
 
+#[cfg(test)]
 const MIXED_ID: &str = "000000000000000000mixd";
+#[cfg(test)]
 const OTHER_ID: &str = "000000000000000000othr";
 
 /// Where the player's sound is read.
 enum Player {
+  #[cfg(test)]
   Sim(spotify::Shared),
+  #[cfg_attr(test, allow(dead_code))]
   Live,
 }
 
@@ -93,11 +117,86 @@ struct Rig {
   main: Arc<CollectionView>,
   other: Arc<CollectionView>,
   local: Arc<CollectionView>,
-  /// Where `LAYOUT` begins in the playlist under test, and the local file to queue.
+  /// Where `LAYOUT` begins in the playlist under test, the local file to queue and the rows of
+  /// the other playlist that are queued (`Song::Extra`).
   offset: usize,
   spare_local: usize,
+  extra: Vec<usize>,
+  keys: Keys,
   /// Set by Ctrl+C in a live run.
   stop: Arc<AtomicBool>,
+}
+
+/// The names of the songs by their key, the uri.
+#[derive(Default)]
+struct Keys {
+  /// The rows of the three lists.
+  listed: HashMap<String, String>,
+  /// A local entry's uri (`spotify:local:…`) to its file's.
+  alias: HashMap<String, String>,
+  /// Songs heard or shown that no list holds.
+  learned: RefCell<HashMap<String, String>>,
+}
+
+impl Keys {
+  fn of(views: &[&CollectionView]) -> Keys {
+    let mut keys = Keys::default();
+    for view in views {
+      for (row, track) in view.tracks.iter().enumerate() {
+        if let Some(local) = view.local(row) {
+          if let Some(file) = &local.file {
+            keys.alias.insert(local.uri.clone(), file.clone());
+            if let Some(uri) = &track.uri {
+              keys.alias.insert(uri.clone(), file.clone());
+            }
+            keys.listed.insert(file.clone(), track.name.clone());
+            continue;
+          }
+        }
+        if let Some(uri) = &track.uri {
+          keys.listed.insert(uri.clone(), track.name.clone());
+        }
+      }
+    }
+    keys
+  }
+
+  /// The key of a song the window or a player names. A uri no list holds (Spotify may play a
+  /// relinked copy of a row) takes the row with its title, but only when no other has it.
+  fn key(&self, uri: Option<&str>, title: &str) -> String {
+    let uri = uri.map(|uri| self.alias.get(uri).map_or(uri, String::as_str));
+    if let Some(uri) = uri.filter(|uri| self.listed.contains_key(*uri)) {
+      return uri.to_owned();
+    }
+    let mut same = self.listed.iter().filter(|(_, name)| *name == title);
+    if let (Some((key, _)), None) = (same.next(), same.next()) {
+      return key.clone();
+    }
+    let key = uri.unwrap_or(title).to_owned();
+    if !title.is_empty() {
+      self
+        .learned
+        .borrow_mut()
+        .insert(key.clone(), title.to_owned());
+    }
+    key
+  }
+
+  /// The song's title, never its uri: the report holds no ids.
+  fn name(&self, key: &str) -> String {
+    self
+      .listed
+      .get(key)
+      .cloned()
+      .or_else(|| self.learned.borrow().get(key).cloned())
+      .unwrap_or_else(|| {
+        if key.is_empty() {
+          String::new()
+        } else {
+          "an unlisted song".to_owned()
+        }
+      })
+  }
 }
 
 impl Rig {
@@ -115,18 +214,26 @@ impl Rig {
       Song::Row(n) => (&self.main, self.offset + n),
       Song::First => (&self.main, 0),
       Song::Last => (&self.main, self.main.len() - 1),
-      Song::Extra(n) => (&self.other, 4 + n),
+      Song::Extra(n) => (
+        &self.other,
+        self.extra.get(n).copied().unwrap_or(usize::MAX),
+      ),
       Song::Other(n) => (&self.other, n),
       Song::Local => (&self.local, self.spare_local),
     }
   }
 
-  fn title(&self, song: Song) -> String {
+  /// The key of the song at a place.
+  fn song(&self, song: Song) -> String {
     let (view, row) = self.place(song);
-    view
-      .tracks
-      .get(row)
-      .map_or_else(String::new, |t| t.name.clone())
+    self.at(view, row)
+  }
+
+  fn at(&self, view: &CollectionView, row: usize) -> String {
+    view.tracks.get(row).map_or_else(String::new, |track| {
+      let file = view.local(row).and_then(|local| local.file.as_deref());
+      self.keys.key(file.or(track.uri.as_deref()), &track.name)
+    })
   }
 
   fn look(&self) -> Look {
@@ -135,11 +242,18 @@ impl Rig {
     let playing = item.is_some_and(|item| item.is_playing);
     let duration = item.map_or(0, |item| item.duration_ms);
     Look {
-      now: item.map_or_else(String::new, |item| item.title.clone()),
+      now: item.map_or_else(String::new, |item| {
+        self.keys.key(item.uri.as_deref(), &item.title)
+      }),
       playing,
       position: view.position.at(Instant::now(), playing, duration),
       queue: (0..view.queue.context_start())
-        .filter_map(|at| view.queue.row(at).map(|row| row.title))
+        .filter_map(|at| {
+          view
+            .queue
+            .row(at)
+            .map(|row| self.keys.key(row.uri.as_deref(), &row.title))
+        })
         .collect(),
       shuffle: view.playback.shuffle,
       repeat: match view.playback.repeat {
@@ -150,39 +264,23 @@ impl Rig {
     }
   }
 
-  /// The title of a `file://` song, from the Local files list.
-  fn file_title(&self, uri: &str) -> String {
-    let of = |view: &CollectionView| {
-      view
-        .tracks
-        .iter()
-        .find(|track| track.uri.as_deref() == Some(uri))
-        .map(|track| track.name.clone())
-    };
-    of(&self.local).unwrap_or_else(|| uri.to_owned())
-  }
-
   fn heard(&self) -> Heard {
     use crate::infra::queue::QueueNowPlaying;
     let mut heard = Heard::default();
     let (remote, file, decoded) = {
       let app = self.app.blocking_lock();
       let remote = match &self.player {
+        #[cfg(test)]
         Player::Sim(world) => {
           let (uri, playing, position) = spotify::heard(world);
           let (shuffle, repeat) = spotify::modes(world);
-          Some((
-            uri
-              .rsplit(':')
-              .next()
-              .unwrap_or_default()
-              .trim_start_matches('0')
-              .to_owned(),
-            playing,
-            position,
-            shuffle,
-            repeat,
-          ))
+          let title = uri
+            .rsplit(':')
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches('0')
+            .to_owned();
+          Some((uri, title, playing, position, shuffle, repeat))
         }
         Player::Live => live::heard(&app),
       };
@@ -206,11 +304,12 @@ impl Rig {
       };
       (remote, file, app.active_decoded_source())
     };
-    if let Some((title, playing, position, shuffle, repeat)) = remote {
+    if let Some((uri, title, playing, position, shuffle, repeat)) = remote {
+      let song = self.keys.key(Some(&uri), &title);
       if playing {
-        heard.sounds.push(title.clone());
+        heard.sounds.push(song.clone());
       }
-      heard.now = title;
+      heard.now = song;
       heard.playing = playing;
       heard.position = position;
       heard.shuffle = shuffle;
@@ -221,12 +320,12 @@ impl Rig {
       };
     }
     if let Some((uri, (playing, position, loaded))) = file {
-      let title = self.file_title(&uri);
+      let song = self.keys.key(Some(&uri), "");
       if playing {
-        heard.sounds.push(title.clone());
+        heard.sounds.push(song.clone());
       }
       if playing || (decoded && loaded) {
-        heard.now = title;
+        heard.now = song;
         heard.playing = playing;
         heard.position = position;
         heard.local = true;
@@ -347,14 +446,14 @@ impl Goal {
       && (heard.local || self.repeat.is_none_or(|mode| heard.repeat == mode))
   }
 
-  fn describe(&self) -> String {
+  fn describe(&self, keys: &Keys) -> String {
     let mut parts = Vec::new();
     match &self.now {
-      Some(now) => parts.push(format!("now {now}")),
+      Some(now) => parts.push(format!("now {}", keys.name(now))),
       None => parts.push("a fresh song".to_owned()),
     }
     parts.push(if self.playing { "playing" } else { "paused" }.to_owned());
-    parts.push(format!("queue [{}]", self.queue.join(" ")));
+    parts.push(format!("queue [{}]", names(keys, &self.queue)));
     if let Some((a, b)) = self.position {
       parts.push(format!("at {a}-{b}"));
     }
@@ -366,6 +465,11 @@ impl Goal {
     }
     parts.join(", ")
   }
+}
+
+fn names(keys: &Keys, songs: &[String]) -> String {
+  let names: Vec<String> = songs.iter().map(|song| keys.name(song)).collect();
+  names.join(" ")
 }
 
 /// Whether the counts a queue row went through run one way from `from` to `to`. A row shown
@@ -415,12 +519,13 @@ fn limit_of(sound: Sound, answer_ms: u64) -> u64 {
 }
 
 fn goal_of(rig: &Rig, expect: &Expect, before: &Look, history: &History) -> Goal {
-  let pool: Vec<String> = (0..scenarios::LAYOUT.len())
-    .map(|n| rig.title(Song::Row(n)))
+  // Shuffle picks from the whole playlist.
+  let pool: Vec<String> = (0..rig.main.len())
+    .map(|row| rig.at(&rig.main, row))
     .collect();
   let (now, fresh_from) = match expect.now {
     None => (Some(before.now.clone()), None),
-    Some(Want::Is(song)) => (Some(rig.title(song)), None),
+    Some(Want::Is(song)) => (Some(rig.song(song)), None),
     Some(Want::Back) => (history.songs.iter().rev().nth(1).cloned(), None),
     Some(Want::Fresh) => (None, Some((pool, history.songs.iter().cloned().collect()))),
   };
@@ -429,7 +534,7 @@ fn goal_of(rig: &Rig, expect: &Expect, before: &Look, history: &History) -> Goal
     playing: expect.playing.unwrap_or(before.playing),
     queue: expect.queue.as_ref().map_or_else(
       || before.queue.clone(),
-      |songs| songs.iter().map(|&s| rig.title(s)).collect(),
+      |songs| songs.iter().map(|&s| rig.song(s)).collect(),
     ),
     position: expect.position,
     shuffle: expect.shuffle,
@@ -470,12 +575,12 @@ fn step(rig: &Rig, step: &Step, history: &mut History, answer_ms: u64, lag_ms: u
   // Quick clicks pass through the songs between.
   if step.run.len() > 1 {
     let from = (0..scenarios::LAYOUT.len())
-      .find(|&n| rig.title(Song::Row(n)) == before.now)
+      .find(|&n| rig.song(Song::Row(n)) == before.now)
       .unwrap_or(0);
-    allowed.extend((from..scenarios::LAYOUT.len()).map(|n| rig.title(Song::Row(n))));
+    allowed.extend((from..scenarios::LAYOUT.len()).map(|n| rig.song(Song::Row(n))));
     for what in &step.run {
       if let Do::Add(song) = what {
-        allowed.insert(rig.title(*song));
+        allowed.insert(rig.song(*song));
       }
     }
   }
@@ -487,8 +592,9 @@ fn step(rig: &Rig, step: &Step, history: &mut History, answer_ms: u64, lag_ms: u
     if !heard_before.local {
       let polled = || {
         let app = rig.app.blocking_lock();
-        crate::infra::media_metadata::raw_playback_snapshot(&app)
-          .is_some_and(|item| item.metadata.title == heard_before.now)
+        crate::infra::media_metadata::raw_playback_snapshot(&app).is_some_and(|item| {
+          rig.keys.key(item.item_uri.as_deref(), &item.metadata.title) == heard_before.now
+        })
       };
       let _ = wait("the poll", 8 + 3 * answer_ms / 1_000, || {
         polled().then_some(())
@@ -496,13 +602,13 @@ fn step(rig: &Rig, step: &Step, history: &mut History, answer_ms: u64, lag_ms: u
     }
     // The seek below must not fall on a time the song has passed.
     let heard_before = rig.heard();
-    let length = if goal_is_local(rig, &heard_before.now) {
-      LOCAL_MS
-    } else {
-      match &rig.player {
-        Player::Sim(_) => spotify::SONG_MS,
-        Player::Live => live::duration_ms(&rig.app),
-      }
+    let length = match &rig.player {
+      #[cfg(test)]
+      Player::Sim(_) if goal_is_local(rig, &heard_before.now) => LOCAL_MS,
+      #[cfg(test)]
+      Player::Sim(_) => spotify::SONG_MS,
+      // Real songs and files have their own lengths.
+      Player::Live => live::duration_ms(&rig.app),
     };
     rig.act(Action::SeekTo(length.saturating_sub(1_500) as u32));
     let deadline = Instant::now() + Duration::from_millis(12_000 + 3 * answer_ms);
@@ -555,7 +661,10 @@ fn step(rig: &Rig, step: &Step, history: &mut History, answer_ms: u64, lag_ms: u
     if window_at.is_some() && !goal.now_ok(&look.now) {
       fail(
         &mut failures,
-        format!("window showed the result, then went to {}", look.now),
+        format!(
+          "window showed the result, then went to {}",
+          rig.keys.name(&look.now)
+        ),
       );
     }
     for title in &look.queue {
@@ -580,7 +689,10 @@ fn step(rig: &Rig, step: &Step, history: &mut History, answer_ms: u64, lag_ms: u
     }
     for sound in &heard.sounds {
       if !allowed.contains(sound) {
-        fail(&mut failures, format!("heard {sound}, which nothing lists"));
+        fail(
+          &mut failures,
+          format!("heard {}, which nothing lists", rig.keys.name(sound)),
+        );
       }
     }
     if heard.sounds.len() > 1 {
@@ -588,7 +700,10 @@ fn step(rig: &Rig, step: &Step, history: &mut History, answer_ms: u64, lag_ms: u
       if since.elapsed() > Duration::from_millis(100) {
         fail(
           &mut failures,
-          format!("two songs at once: {}", heard.sounds.join(" and ")),
+          format!(
+            "two songs at once: {}",
+            names(&rig.keys, &heard.sounds).replace(' ', " and ")
+          ),
         );
       }
     } else {
@@ -613,7 +728,7 @@ fn step(rig: &Rig, step: &Step, history: &mut History, answer_ms: u64, lag_ms: u
     let added = step
       .run
       .iter()
-      .filter(|what| matches!(what, Do::Add(song) if rig.title(*song) == *title))
+      .filter(|what| matches!(what, Do::Add(song) if rig.song(*song) == *title))
       .count();
     let fine = if added > 0 && step.run.iter().any(|what| matches!(what, Do::Next)) {
       one_peak(&path, from + added, to)
@@ -625,7 +740,8 @@ fn step(rig: &Rig, step: &Step, history: &mut History, answer_ms: u64, lag_ms: u
       fail(
         &mut failures,
         format!(
-          "queue row {title} was shown {} times in turn",
+          "queue row {} was shown {} times in turn",
+          rig.keys.name(title),
           shown.join(",")
         ),
       );
@@ -647,10 +763,10 @@ fn step(rig: &Rig, step: &Step, history: &mut History, answer_ms: u64, lag_ms: u
   if !goal.window(&look, ended) {
     let shows = format!(
       "window ends on {} ({}) at {} queue [{}] shuffle {} repeat {}",
-      look.now,
+      rig.keys.name(&look.now),
       if look.playing { "playing" } else { "paused" },
       look.position,
-      look.queue.join(" "),
+      names(&rig.keys, &look.queue),
       look.shuffle,
       look.repeat
     );
@@ -659,7 +775,7 @@ fn step(rig: &Rig, step: &Step, history: &mut History, answer_ms: u64, lag_ms: u
   if checks_sound && !goal.sound(&heard, ended) {
     let plays = format!(
       "player ends on {} ({}) at {}",
-      heard.now,
+      rig.keys.name(&heard.now),
       if heard.playing { "playing" } else { "paused" },
       heard.position
     );
@@ -693,24 +809,30 @@ fn step(rig: &Rig, step: &Step, history: &mut History, answer_ms: u64, lag_ms: u
     }
   }
   Outcome {
-    expected: goal.describe(),
+    expected: goal.describe(&rig.keys),
     failures,
     window_ms,
     sound_ms,
   }
 }
 
-fn goal_is_local(rig: &Rig, title: &str) -> bool {
-  rig.local.tracks.iter().any(|track| track.name == title)
+#[cfg(test)]
+fn goal_is_local(rig: &Rig, song: &str) -> bool {
+  rig
+    .local
+    .tracks
+    .iter()
+    .any(|track| track.uri.as_deref() == Some(song))
 }
 
-/// Runs every step and prints a line per step for `tools/playtest.sh`. True when all passed.
+/// Runs every step and hands over a report line per step. True when all passed.
 fn run_scenario(
   rig: &Rig,
   scenario: &scenarios::Scenario,
   name: &str,
   answer_ms: u64,
   lag_ms: u64,
+  emit: &mut dyn FnMut(Line),
 ) -> bool {
   let mut history = History::default();
   let mut passed = true;
@@ -738,14 +860,16 @@ fn run_scenario(
       .failures
       .iter()
       .all(|f| f.starts_with("window over") || f.starts_with("sound over"));
-    println!(
-      "\nPT|{}|{name}|{}|{}|{happened}|{}|{}|{verdict}",
-      scenario.name,
-      s.name,
+    emit([
+      scenario.name.to_owned(),
+      name.to_owned(),
+      s.name.to_owned(),
       outcome.expected,
+      happened,
       ms(outcome.window_ms),
       ms(outcome.sound_ms),
-    );
+      verdict.to_owned(),
+    ]);
   }
   all_ok
 }
@@ -766,6 +890,7 @@ fn wait<T>(what: &str, seconds: u64, mut found: impl FnMut() -> Option<T>) -> Re
 
 /// Opens a playlist the way a click in the sidebar does and waits for the whole page, local rows
 /// matched to their files.
+#[cfg(test)]
 fn open(
   shared: &crate::egui_ui::link::Shared,
   clicker: &Clicker,
@@ -794,6 +919,7 @@ fn window_settings() -> crate::egui_ui::settings::Settings {
   }
 }
 
+#[cfg(test)]
 /// A 20 s tone-free WAV with its tags.
 fn write_wav(path: &Path, title: &str) {
   let rate = 8_000u32;
@@ -828,6 +954,7 @@ fn write_wav(path: &Path, title: &str) {
   std::fs::write(path, out).expect("write a test song");
 }
 
+#[cfg(test)]
 fn simulated_playlists() -> Vec<spotify::Playlist> {
   let row = |title: String, local: bool| spotify::Row {
     local_uri: local.then(|| crate::core::local_entry::build_uri(ARTIST, ALBUM, &title, LOCAL_MS)),
@@ -864,6 +991,7 @@ fn simulated_playlists() -> Vec<spotify::Playlist> {
   ]
 }
 
+#[cfg(test)]
 /// The engine over the simulated Spotify, with its window dispatch.
 fn simulated(home: &Path, profile: spotify::Profile) -> Result<Rig, String> {
   let music = home.join("music");
@@ -998,6 +1126,8 @@ fn simulated(home: &Path, profile: spotify::Profile) -> Result<Rig, String> {
     .find(|&row| local.tracks[row].name == "L3")
     .ok_or("no spare local song")?;
   Ok(Rig {
+    keys: Keys::of(&[&main, &other, &local]),
+    extra: vec![4, 5, 6, 7],
     shared,
     clicker,
     app,
@@ -1011,8 +1141,10 @@ fn simulated(home: &Path, profile: spotify::Profile) -> Result<Rig, String> {
   })
 }
 
+#[cfg(test)]
 static HOME_GUARD: OnceLock<Option<PathBuf>> = OnceLock::new();
 
+#[cfg(test)]
 /// The private home `tools/playtest.sh` made for this process. Without it nothing runs: a tick of
 /// the engine writes under `HOME`.
 fn private_home() -> Option<PathBuf> {
@@ -1025,6 +1157,7 @@ fn private_home() -> Option<PathBuf> {
     .clone()
 }
 
+#[cfg(test)]
 /// Lists `scenario profile` pairs for the script.
 #[test]
 #[ignore = "tools/playtest.sh runs it"]
@@ -1036,6 +1169,7 @@ fn playtest_list() {
   }
 }
 
+#[cfg(test)]
 #[test]
 #[ignore = "tools/playtest.sh runs it"]
 fn playtest_sim() {
@@ -1060,6 +1194,7 @@ fn playtest_sim() {
     profile.name,
     profile.answer_ms,
     profile.lag_ms,
+    &mut |line| println!("\nPT|{}", line.join("|")),
   );
   // The engine thread is left running: the process ends here.
   assert!(passed, "see the steps above");

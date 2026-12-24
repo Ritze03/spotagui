@@ -15,13 +15,43 @@ const XDG_CACHE_HOME_ENV: &str = "XDG_CACHE_HOME";
 const XDG_CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
 const XDG_STATE_HOME_ENV: &str = "XDG_STATE_HOME";
 
+/// The live playtest's own config and state folders (`runtime/playtest/run.rs`), set once
+/// before the engine starts, so that a run writes none of the user's files. Soloist's folders, the
+/// cache (the login) and everything asked for through `user_*_dir` stay the real ones. Only in the
+/// non-test `playtest` build: tests keep their private root whatever is set.
+#[cfg(all(feature = "playtest", not(test)))]
+static SANDBOX: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(all(feature = "playtest", not(test)))]
+pub(crate) fn use_sandbox(root: PathBuf) {
+  let _ = SANDBOX.set(root);
+}
+
+fn sandbox() -> Option<&'static Path> {
+  #[cfg(all(feature = "playtest", not(test)))]
+  return SANDBOX.get().map(PathBuf::as_path);
+  #[cfg(not(all(feature = "playtest", not(test))))]
+  None
+}
+
+/// The config and state folders of the user, also while a sandbox is in use.
+pub(crate) fn user_config_dir() -> Option<PathBuf> {
+  app_dir(XDG_CONFIG_HOME_ENV, &FALLBACK_CONFIG_DIR)
+}
+
+pub(crate) fn user_state_dir() -> Option<PathBuf> {
+  app_dir(XDG_STATE_HOME_ENV, &FALLBACK_STATE_DIR)
+}
+
 /// Resolve spotatui's app config directory.
 ///
 /// Uses `$XDG_CONFIG_HOME/spotatui` when XDG_CONFIG_HOME is set to an absolute
 /// path, otherwise preserves the historical `$HOME/.config/spotatui` fallback.
 /// Unit tests always use a process-private temporary directory instead.
 pub(crate) fn app_config_dir() -> Option<PathBuf> {
-  app_dir(XDG_CONFIG_HOME_ENV, &FALLBACK_CONFIG_DIR)
+  sandbox()
+    .map(|root| root.join("config"))
+    .or_else(user_config_dir)
 }
 
 /// Resolve spotatui's app cache directory.
@@ -40,13 +70,16 @@ pub(crate) fn app_cache_dir() -> Option<PathBuf> {
 /// path, otherwise falls back to `$HOME/.local/state/spotatui`.
 /// Unit tests always use a process-private temporary directory instead.
 pub(crate) fn app_state_dir() -> Option<PathBuf> {
-  app_dir(XDG_STATE_HOME_ENV, &FALLBACK_STATE_DIR)
+  sandbox()
+    .map(|root| root.join("state"))
+    .or_else(user_state_dir)
 }
 
 /// Tests never inherit file locations from the shell. File I/O tests pass
 /// their own temporary paths directly instead.
 pub(crate) fn path_override(env_name: &str) -> Option<OsString> {
-  if cfg!(test) {
+  // A sandboxed run takes no file override either: it could name the user's own file.
+  if cfg!(test) || (sandbox().is_some() && env_name.starts_with("SPOTATUI_")) {
     None
   } else {
     std::env::var_os(env_name)
@@ -172,19 +205,19 @@ pub(crate) fn qobuz_credentials_path() -> Option<PathBuf> {
 /// The Soloist API key: `<config dir>/soloist_credentials.yml`.
 #[cfg(feature = "soloist")]
 pub(crate) fn soloist_credentials_path() -> Option<PathBuf> {
-  app_config_dir().map(|dir| dir.join("soloist_credentials.yml"))
+  user_config_dir().map(|dir| dir.join("soloist_credentials.yml"))
 }
 
 /// Soloist's own data dir (device id, paired session, prefs): `<state dir>/soloist`.
 #[cfg(feature = "soloist")]
 pub(crate) fn soloist_data_dir() -> Option<PathBuf> {
-  app_state_dir().map(|dir| dir.join("soloist"))
+  user_state_dir().map(|dir| dir.join("soloist"))
 }
 
 /// The Soloist builds spotatui downloaded from Spotify: `<state dir>/soloist-bin`.
 #[cfg(feature = "soloist")]
 pub(crate) fn soloist_bin_dir() -> Option<PathBuf> {
-  app_state_dir().map(|dir| dir.join("soloist-bin"))
+  user_state_dir().map(|dir| dir.join("soloist-bin"))
 }
 
 /// Soloist's playback cache: `<cache dir>/soloist`.

@@ -208,6 +208,9 @@ gui = ["dep:httparse"]
 # Spotify's own player where librespot gets no audio keys. `local-files` is the Local files
 # playlist of music in a folder. Linux only.
 spotagui = ["gui", "telemetry", "streaming", "local-files", "mpris", "discord-rpc", "audio-viz", "audio-viz-cpal", "art-decode", "soloist", "dep:eframe", "dep:epaint", "dep:memmap2", "dep:unicode-segmentation"]
+# `spotagui-playtest`, the live run of `tools/playtest.sh --live` on the user's own login. In no
+# other feature and no release list: a normal build holds none of it.
+playtest = ["spotagui"]
 self-update = ["dep:self_update"]
 # The librespot session without playback: browse, library, search and remote
 # control over Spotify's internal API. `streaming` adds native playback on top.
@@ -333,6 +336,13 @@ bench = false
 path = "src/bin/spotagui.rs"
 name = "spotagui"
 required-features = ["spotagui"]
+
+# The live playtest (`tools/playtest.sh --live`), see the `playtest` feature.
+[[bin]]
+bench = false
+path = "src/bin/spotagui-playtest.rs"
+name = "spotagui-playtest"
+required-features = ["playtest"]
 
 # `--release` uses cargo's default release values: fast to build. The small, fully
 # optimized build is `--profile optimized`.
