@@ -1370,7 +1370,7 @@ impl FirstFrame {
 
 /// What the playtest (`runtime/playtest/`) drives: the window's own command dispatch, with no
 /// window on screen.
-#[cfg(test)]
+#[cfg(any(test, feature = "playtest"))]
 pub(crate) mod playtest_window {
   pub(crate) use super::now::{move_commands, play_entry, remove_entry};
   use super::*;

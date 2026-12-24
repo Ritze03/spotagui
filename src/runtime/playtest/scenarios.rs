@@ -94,8 +94,11 @@ pub struct Step {
   pub sound: Sound,
 }
 
+#[derive(Clone)]
 pub struct Scenario {
   pub name: &'static str,
+  /// The simulated answer profiles; the live run has only the real one.
+  #[cfg_attr(not(test), allow(dead_code))]
   pub profiles: &'static [&'static str],
   pub steps: Vec<Step>,
 }

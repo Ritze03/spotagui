@@ -35,7 +35,10 @@ Check a test filter ran: a filter that matches nothing still exits 0, so read th
 `N filtered out` count.
 
 Playback behaviour and delays (mixed playlists, queue, skips, context switch) have their own
-scripted test, `tools/playtest.sh`: see [playtest.md](playtest.md).
+scripted test, `tools/playtest.sh`: see [playtest.md](playtest.md). Its `--live` mode builds the
+`spotagui-playtest` binary (feature `playtest`) and uses the real login: **never start it from an
+agent session**, not even to see it refuse. Lint it with
+`cargo clippy --no-default-features --features playtest --bin spotagui-playtest -- -D warnings`.
 
 ## Safety rules for running the app
 

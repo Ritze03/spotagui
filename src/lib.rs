@@ -22,6 +22,8 @@ mod tui;
 #[cfg(feature = "gui")]
 pub use crate::core::update::{UpdateRequest, UpdateStatus};
 pub use runtime::run_cli;
+#[cfg(all(feature = "playtest", not(test)))]
+pub use runtime::run_playtest;
 #[cfg(feature = "spotagui")]
 pub use runtime::run_spotagui;
 #[cfg(feature = "gui")]
