@@ -22,6 +22,12 @@ use std::time::{Duration, Instant};
 /// How long an unconfirmed prediction stands before the engine's own content shows again. Longer
 /// than a start takes with slow answers (queued song behind a local one: several requests).
 pub const LIMIT: Duration = Duration::from_secs(8);
+/// A report of a song heard a moment ago says nothing this long after the press: the player may
+/// still hold it and call it playing while the start is under way.
+const HELD: Duration = Duration::from_secs(4);
+/// How long another song must be reported before it ends a prediction. The engine passes through
+/// songs on its way (the player's own next, replaced by the queued one at once).
+const PASSING: Duration = Duration::from_millis(500);
 /// How long after the confirmation a late report of an older song is still ignored.
 pub const GRACE: Duration = Duration::from_secs(2);
 /// How long a pressed repeat mode stands against an older report.
@@ -62,6 +68,10 @@ struct Pending {
   error: String,
   since: Instant,
   confirmed: Option<Instant>,
+  /// Another song the engine reports, and since when.
+  other: Option<(NowPlaying, Instant)>,
+  /// The engine has said playing or paused as predicted; from then on its word is shown.
+  agreed: bool,
 }
 
 /// The parts of the snapshot the overlay replaces, as the engine published them.
@@ -112,7 +122,8 @@ pub struct Layer {
   shuffle_asked: Option<(bool, Instant)>,
   /// The engine's last place in the song, to tell a jump from playing on.
   placed: Option<(String, u64, Instant)>,
-  seeked: Option<Instant>,
+  /// The song a seek was last sent for, and when.
+  seeked: Option<(String, Instant)>,
   /// The song whose end was already looked at.
   ended: Option<String>,
   /// The song seen away from its end: only its own place may then say that it ends. A new song is
@@ -352,20 +363,33 @@ impl Layer {
         let run = now.saturating_duration_since(pending.since).as_millis() as u64;
         snapshot.position.read_at > pending.since && snapshot.position.ms <= run + 2_500
       };
-      // A paused song heard before is one the player still holds, not news.
+      let held = now.saturating_duration_since(pending.since) < HELD;
       let other = report.is_some_and(|report| {
         !target
           && !pending.passed.iter().any(|passed| same(passed, report))
-          && (report.is_playing || !self.heard.iter().any(|held| same(held, report)))
+          && !(held && self.heard.iter().any(|heard| same(heard, report)))
       });
+      match report.filter(|_| other) {
+        Some(report) => {
+          if !pending.other.as_ref().is_some_and(|(held, _)| same(held, report)) {
+            pending.other = Some((report.clone(), now));
+          }
+        }
+        None => pending.other = None,
+      }
+      let contradicted = pending
+        .other
+        .as_ref()
+        .is_some_and(|(_, since)| now.saturating_duration_since(*since) >= PASSING);
       // Only the engine's error proper (a failed request). Its passing notes go wrong for other
       // reasons too (a like that could not be read), and must not bring the old song back.
       let error = &snapshot.status.api_error;
-      if over || other || (!error.is_empty() && *error != pending.error) {
+      if over || contradicted || (!error.is_empty() && *error != pending.error) {
         self.pending = None;
       } else if target && restarted {
         pending.confirmed.get_or_insert(now);
         pending.position_ms = snapshot.position.ms;
+        pending.agreed |= report.is_some_and(|report| report.is_playing == pending.playing);
       }
     }
     if let Some(report) = report {
@@ -405,9 +429,9 @@ impl Layer {
       let jumped = self.placed.as_ref().is_some_and(|(song, ms, at)| {
         let played = position.read_at.saturating_duration_since(*at).as_millis() as u64;
         *song == key(item) && position.ms > ms + played + END_NEAR_MS
-      }) && self
-        .seeked
-        .is_none_or(|at| now.saturating_duration_since(at) > LIMIT);
+      }) && self.seeked.as_ref().is_none_or(|(song, at)| {
+        *song != key(item) || now.saturating_duration_since(*at) > LIMIT
+      });
       self.placed = Some((key(item), position.ms, position.read_at));
       if position.ms + END_NEAR_MS < u64::from(item.duration_ms) {
         self.running = Some(key(item));
@@ -540,7 +564,10 @@ impl Layer {
               predicted.clone()
             }
           };
-          item.is_playing = pending.playing;
+          // A start may pause the player for a moment first (`queue_hush`): not news.
+          if !(arrived && pending.agreed) {
+            item.is_playing = pending.playing;
+          }
           if !arrived {
             playback.liked = item
               .uri
@@ -591,6 +618,15 @@ impl Layer {
 
   /// A new prediction on top of what the window shows (`shown`).
   fn begin(&mut self, shown: &Snapshot, start: Start, playing: bool, now: Instant) {
+    // A press whose outcome is unknown, on top of a predicted song: the guess stands.
+    if start.item.is_none() {
+      if let Some(pending) = &mut self.pending {
+        if pending.confirmed.is_none() && pending.item.is_some() {
+          pending.since = now;
+          return;
+        }
+      }
+    }
     let before = self.pending.take();
     let mut passed = Vec::new();
     let mut gone = Vec::new();
@@ -630,6 +666,8 @@ impl Layer {
       error: shown.status.api_error.clone(),
       since: now,
       confirmed: None,
+      agreed: false,
+      other: None,
     });
   }
 
@@ -640,6 +678,12 @@ impl Layer {
       Command::Call(call) => self.press_call(shown, call, now),
       _ => {}
     }
+  }
+
+  /// [`follows`], asked before the first press: a prediction laid over a playing song file has
+  /// no engine of its own and would read as another device.
+  fn elsewhere(&self, shown: &Snapshot) -> bool {
+    self.pending.is_none() && follows(shown)
   }
 
   fn playing(&self, shown: &Snapshot) -> bool {
@@ -720,7 +764,7 @@ impl Layer {
         self.order.clear();
         self.trail.clear();
       }
-      _ if follows(shown) => {}
+      _ if self.elsewhere(shown) => {}
       Action::AddToQueue(uri) => {
         if let Some(track) = super::now::playing::known(shown, uri) {
           self.add(shown, track, false, now);
@@ -734,7 +778,7 @@ impl Layer {
         }
       }
       Action::SeekTo(ms) => {
-        self.seeked = Some(now);
+        self.seeked = shown.playback.item.as_ref().map(|item| (key(item), now));
         if let Some(pending) = self.pending.as_mut() {
           pending.position_ms = u64::from(*ms);
           pending.restart = false;
@@ -756,7 +800,16 @@ impl Layer {
           .is_some_and(|item| item.is_live)
         {
           let start = self.next(shown, now);
-          self.added.clear();
+          // An add it took is spent; the others stay for the next press.
+          if let Some(uri) = start.gone.first().map(|(uri, _)| uri) {
+            if let Some(at) = self
+              .added
+              .iter()
+              .position(|a| a.0.uri.as_ref() == Some(uri))
+            {
+              self.added.remove(at);
+            }
+          }
           self.restarted = None;
           self.begin(shown, start, true, now);
         }
@@ -830,7 +883,7 @@ impl Layer {
   }
 
   fn press_call(&mut self, shown: &Snapshot, call: &Call, now: Instant) {
-    if follows(shown) {
+    if self.elsewhere(shown) {
       return;
     }
     match call {
@@ -955,7 +1008,15 @@ impl Layer {
       return start;
     }
     let listed = queue.len();
-    if let Some(track) = queue.expected_next() {
+    // Under repeat one the queue does not say what a Next goes to: the started list does.
+    let by_order = shown.playback.repeat == Repeat::Track
+      && !self.shuffled(shown, now)
+      && shown
+        .playback
+        .item
+        .as_ref()
+        .is_some_and(|item| self.order.iter().any(|held| same(held, item)));
+    if let Some(track) = queue.expected_next().filter(|_| !by_order) {
       let item = Some(of_track(&track, None));
       let mut start = Start::song(item);
       if queue.is_coming(0) {
@@ -982,7 +1043,7 @@ impl Layer {
       .playback
       .item
       .as_ref()
-      .filter(|_| listed == 0 && !self.shuffled(shown, now))
+      .filter(|_| (listed == 0 || by_order) && !self.shuffled(shown, now))
       .and_then(|item| self.order.iter().position(|held| same(held, item)));
     let at = at.map(|at| {
       if at + 1 == self.order.len() && shown.playback.repeat == Repeat::Context {
