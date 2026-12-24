@@ -66,6 +66,8 @@ struct Pending {
   gone: Vec<(String, usize)>,
   /// The engine's error at the press: a new one ends the prediction.
   error: String,
+  /// The songs heard before the press: the player may still hold one.
+  heard: Vec<NowPlaying>,
   since: Instant,
   confirmed: Option<Instant>,
   /// Another song the engine reports, and since when.
@@ -367,20 +369,24 @@ impl Layer {
       let other = report.is_some_and(|report| {
         !target
           && !pending.passed.iter().any(|passed| same(passed, report))
-          && !(held && self.heard.iter().any(|heard| same(heard, report)))
+          && !(held && pending.heard.iter().any(|heard| same(heard, report)))
       });
       match report.filter(|_| other) {
         Some(report) => {
-          if !pending.other.as_ref().is_some_and(|(held, _)| same(held, report)) {
+          if !pending
+            .other
+            .as_ref()
+            .is_some_and(|(held, _)| same(held, report))
+          {
             pending.other = Some((report.clone(), now));
           }
         }
         None => pending.other = None,
       }
-      let contradicted = pending
-        .other
-        .as_ref()
-        .is_some_and(|(_, since)| now.saturating_duration_since(*since) >= PASSING);
+      let contradicted = pending.other.as_ref().is_some_and(|(_, since)| {
+        // Once the engine has said the song, another one is not on the way to it.
+        pending.confirmed.is_some() || now.saturating_duration_since(*since) >= PASSING
+      });
       // Only the engine's error proper (a failed request). Its passing notes go wrong for other
       // reasons too (a like that could not be read), and must not bring the old song back.
       let error = &snapshot.status.api_error;
@@ -429,9 +435,10 @@ impl Layer {
       let jumped = self.placed.as_ref().is_some_and(|(song, ms, at)| {
         let played = position.read_at.saturating_duration_since(*at).as_millis() as u64;
         *song == key(item) && position.ms > ms + played + END_NEAR_MS
-      }) && self.seeked.as_ref().is_none_or(|(song, at)| {
-        *song != key(item) || now.saturating_duration_since(*at) > LIMIT
-      });
+      }) && self
+        .seeked
+        .as_ref()
+        .is_none_or(|(song, at)| *song != key(item) || now.saturating_duration_since(*at) > LIMIT);
       self.placed = Some((key(item), position.ms, position.read_at));
       if position.ms + END_NEAR_MS < u64::from(item.duration_ms) {
         self.running = Some(key(item));
@@ -664,6 +671,7 @@ impl Layer {
       queue: start.queue.map(Arc::new).or(queue),
       gone,
       error: shown.status.api_error.clone(),
+      heard: self.heard.clone(),
       since: now,
       confirmed: None,
       agreed: false,
@@ -1175,4 +1183,141 @@ fn queue_shown(pending: &Pending, truth: &Arc<QueueView>) -> Arc<QueueView> {
     queue.coming_shuffled = predicted.coming_shuffled;
   }
   Arc::new(queue)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn song(name: &str) -> TrackInfo {
+    TrackInfo {
+      uri: Some(format!("spotify:track:{name}")),
+      name: name.to_owned(),
+      duration_ms: 180_000,
+      ..super::super::demo::track(name, "a", 1)
+    }
+  }
+
+  /// The engine reports `name` at `ms`, playing.
+  fn report(layer: &mut Layer, view: &mut Snapshot, name: &str, ms: u64, now: Instant) {
+    let mut item = of_track(&song(name), None);
+    item.is_playing = true;
+    layer.around(
+      view,
+      |snapshot| {
+        Arc::make_mut(&mut snapshot.playback).item = Some(item);
+        snapshot.position = Position::new(ms, now);
+      },
+      now,
+    );
+  }
+
+  /// The song `A` plays at 1 s; `B`, `C` and `D` are in the own queue.
+  fn playing() -> (Layer, Snapshot, Instant) {
+    let (mut layer, mut view, now) = (Layer::default(), Snapshot::default(), Instant::now());
+    Arc::make_mut(&mut view.queue).native = vec![song("B"), song("C"), song("D")];
+    report(&mut layer, &mut view, "A", 1_000, now);
+    (layer, view, now)
+  }
+
+  fn press(layer: &mut Layer, view: &mut Snapshot, action: Action, now: Instant) {
+    layer.press(view, &Command::Act(Box::new(action)), now);
+    layer.around(view, |_| {}, now);
+  }
+
+  fn title(view: &Snapshot) -> &str {
+    &view.playback.item.as_ref().unwrap().title
+  }
+
+  const MS: Duration = Duration::from_millis(1);
+
+  #[test]
+  fn a_next_shows_at_once_and_an_old_report_does_not_undo_it() {
+    let (mut layer, mut view, now) = playing();
+    press(&mut layer, &mut view, Action::NextTrack, now);
+    assert_eq!(
+      (title(&view), view.position.at(now, true, 180_000)),
+      ("B", 0)
+    );
+    assert_eq!(view.queue.native.len(), 2);
+    report(&mut layer, &mut view, "A", 2_000, now + 1000 * MS);
+    assert_eq!(title(&view), "B");
+  }
+
+  #[test]
+  fn a_confirmed_prediction_ignores_a_late_old_report_and_then_ends() {
+    let (mut layer, mut view, now) = playing();
+    press(&mut layer, &mut view, Action::NextTrack, now);
+    report(&mut layer, &mut view, "B", 0, now + 100 * MS);
+    report(&mut layer, &mut view, "A", 2_000, now + 200 * MS);
+    assert_eq!(title(&view), "B");
+    report(&mut layer, &mut view, "B", 3_000, now + 100 * MS + GRACE);
+    assert!(layer.pending.is_none());
+    assert_eq!(title(&view), "B");
+  }
+
+  #[test]
+  fn another_song_from_the_engine_ends_a_prediction_once_it_stays() {
+    let (mut layer, mut view, now) = playing();
+    press(&mut layer, &mut view, Action::NextTrack, now);
+    report(&mut layer, &mut view, "X", 0, now + 100 * MS);
+    assert_eq!(title(&view), "B");
+    report(&mut layer, &mut view, "X", 600, now + 100 * MS + PASSING);
+    assert_eq!(title(&view), "X");
+  }
+
+  #[test]
+  fn a_prediction_the_engine_never_confirms_runs_out() {
+    let (mut layer, mut view, now) = playing();
+    press(&mut layer, &mut view, Action::NextTrack, now);
+    assert_eq!(layer.due(&view), Some(now + LIMIT));
+    layer.around(&mut view, |_| {}, now + LIMIT);
+    assert_eq!(title(&view), "A");
+    assert_eq!(view.queue.native.len(), 3);
+  }
+
+  #[test]
+  fn a_new_engine_error_ends_a_prediction() {
+    let (mut layer, mut view, now) = playing();
+    press(&mut layer, &mut view, Action::NextTrack, now);
+    let refused = |view: &mut Snapshot| Arc::make_mut(&mut view.status).api_error = "no".into();
+    layer.around(&mut view, refused, now + 100 * MS);
+    assert_eq!(title(&view), "A");
+  }
+
+  #[test]
+  fn three_quick_nexts_show_the_third_song() {
+    let (mut layer, mut view, now) = playing();
+    for press_at in 0..3 {
+      press(
+        &mut layer,
+        &mut view,
+        Action::NextTrack,
+        now + press_at * MS,
+      );
+    }
+    assert_eq!(title(&view), "D");
+    report(&mut layer, &mut view, "B", 0, now + 100 * MS);
+    assert_eq!(title(&view), "D");
+  }
+
+  #[test]
+  fn a_pause_during_a_start_applies_to_the_new_song() {
+    let (mut layer, mut view, now) = playing();
+    press(&mut layer, &mut view, Action::NextTrack, now);
+    press(&mut layer, &mut view, Action::TogglePlayback, now + MS);
+    assert_eq!(title(&view), "B");
+    assert!(!view.playback.item.as_ref().unwrap().is_playing);
+  }
+
+  #[test]
+  fn a_previous_late_in_a_song_shows_it_from_the_start() {
+    let (mut layer, mut view, now) = playing();
+    report(&mut layer, &mut view, "A", 10_000, now);
+    press(&mut layer, &mut view, Action::PreviousTrack, now);
+    assert_eq!(
+      (title(&view), view.position.at(now, true, 180_000)),
+      ("A", 0)
+    );
+  }
 }
