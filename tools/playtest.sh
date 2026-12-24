@@ -3,7 +3,7 @@
 #
 #   tools/playtest.sh [SCENARIO...]        simulated: no login, no network, no sound
 #   tools/playtest.sh --live --spotify URI [--mixed URI] [--volume N]
-#                                          YOUR real login and player; only a person starts this
+#                                          YOUR real login and player; agents: only with the user's yes
 #
 # CARGO_TARGET_DIR sets the build folder, PLAYTEST_JOBS how many scenarios run at once.
 set -euo pipefail

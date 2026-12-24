@@ -17,6 +17,9 @@ Reference docs — plain links, read the one relevant to your task on demand:
   the code.**
 - Engine seam rules — [superdoc/architecture/engine-seam-rules.md](superdoc/architecture/engine-seam-rules.md)
 - Building, testing and running safely — [superdoc/architecture/building-and-testing.md](superdoc/architecture/building-and-testing.md)
+- **Changed playback, the queue, skips or the now-playing display? Run `tools/playtest.sh`** — how an
+  agent runs it (muted, in a headless sway if available; `--live` only after the user's yes):
+  [superdoc/architecture/playtest.md](superdoc/architecture/playtest.md#running-it-from-an-agent-session)
 - Per-feature behaviour — [pages](superdoc/features/pages/README.md) (home, library, collection,
   artist, track table, ...) and [shell](superdoc/features/shell/README.md)
 - [superdoc/README.md](superdoc/README.md) — the docs table of contents. Engine topics live in
