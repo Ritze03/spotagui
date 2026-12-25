@@ -188,27 +188,41 @@ pub fn crumb(ui: &mut Ui, palette: &Palette, folder: &FolderPage, picks: &mut Ve
   });
 }
 
-/// The subfolders as tiles, the Library's own grid and tile.
+/// Every song below the folder `path`, as its own page lists them, without opening it (the play
+/// button of its tile). Its own cache: the open folder's page stays made.
+pub fn below_of(path: &str, snapshot: &Snapshot) -> Option<Arc<CollectionView>> {
+  let page = Page::LocalFolder(path.to_owned());
+  page_for(&page, &key_of(path), snapshot, &mut None).map(|folder| Arc::clone(&folder.below))
+}
+
+/// The subfolders as tiles, the Library's own grid and tile. Returns the path of the folder whose
+/// play button was pressed.
 pub fn tiles(
   ui: &mut Ui,
   palette: &Palette,
   covers: &Covers,
   folder: &FolderPage,
   picks: &mut Vec<Pick>,
-) {
+) -> Option<String> {
   if folder.tiles.is_empty() {
-    return;
+    return None;
   }
+  let mut play = None;
   let grid = Grid::new(ui.available_width(), Tile::Grid);
   ui.add_space(4.0);
   for row in 0..grid.rows(folder.tiles.len()) {
     grid.row(ui, row, folder.tiles.len(), |ui, index| {
       let card = &folder.tiles[index];
-      if super::card::tile(ui, palette, covers, card, grid.width, Tile::Grid, false).open {
+      let out = super::card::tile(ui, palette, covers, card, grid.width, Tile::Grid, false);
+      if out.play {
+        play = folder_of(&card.uri).map(str::to_owned);
+      }
+      if out.open {
         picks.push(Pick::Open(card.clone()));
       }
     });
   }
+  play
 }
 
 /// The page a folder card (`local:folder:<path>`) opens.
@@ -219,6 +233,7 @@ pub fn page_of(card: &Card) -> Option<Page> {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::egui_ui::link::Command;
   use crate::egui_ui::model::LocalStatus;
   use crate::egui_ui::pages::collection::{play_all, State};
   use crate::egui_ui::pages::table::{self, Sort};
@@ -528,5 +543,175 @@ mod tests {
     // does not panic.
     assert!(!texts_of(&snapshot, &Page::LocalFolder(INES.to_owned()), true).is_empty());
     assert!(!texts_of(&snapshot, &Page::LocalFiles, true).is_empty());
+  }
+
+  /// A window over one page: frames are drawn with the pointer where the test puts it.
+  struct Window {
+    ctx: egui::Context,
+    state: State,
+    page: Page,
+    picks: Vec<Pick>,
+    commands: Vec<Command>,
+    /// Where each text of the last frame was painted.
+    texts: Vec<(String, egui::Pos2)>,
+  }
+
+  impl Window {
+    fn new(page: Page) -> Window {
+      let ctx = egui::Context::default();
+      crate::egui_ui::style::install(&ctx);
+      Window {
+        ctx,
+        state: State::default(),
+        page,
+        picks: Vec::new(),
+        commands: Vec::new(),
+        texts: Vec::new(),
+      }
+    }
+
+    fn frame(&mut self, snapshot: &Snapshot, events: Vec<egui::Event>) {
+      let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 900.0))),
+        events,
+        ..Default::default()
+      };
+      let ctx = self.ctx.clone();
+      let mut output = ctx.run_ui(input, |ui| {
+        crate::egui_ui::pages::collection::show(
+          ui,
+          &self.page,
+          snapshot,
+          (&mut self.state, true),
+          &Covers::off(),
+          &Palette::NEUTRAL,
+          &mut self.picks,
+          &mut self.commands,
+        );
+      });
+      self.texts = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+          egui::epaint::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
+          _ => None,
+        })
+        .collect();
+      output.textures_delta.clear();
+    }
+
+    fn at(&self, wanted: &str) -> egui::Pos2 {
+      let found = self.texts.iter().find(|(text, _)| text == wanted);
+      found
+        .unwrap_or_else(|| panic!("{wanted:?} in {:?}", self.texts))
+        .1
+    }
+
+    /// Hovers `pos` until what fades in there is in, then clicks.
+    fn click(&mut self, snapshot: &Snapshot, pos: egui::Pos2) {
+      for _ in 0..20 {
+        self.frame(snapshot, vec![egui::Event::PointerMoved(pos)]);
+      }
+      let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+      };
+      self.frame(snapshot, vec![button(true)]);
+      self.frame(snapshot, vec![button(false)]);
+    }
+
+    /// The first two tiles give the tile's left edge and width; returns the centre of the first
+    /// one's play button and a point of its cover beside it.
+    fn first_tile(&mut self, snapshot: &Snapshot) -> (egui::Pos2, egui::Pos2) {
+      self.frame(snapshot, Vec::new());
+      self.frame(snapshot, Vec::new());
+      let tiles = &page_for_test(snapshot, &self.page).tiles;
+      let (first, second) = (self.at(&tiles[0].name), self.at(&tiles[1].name));
+      assert_eq!(first.y, second.y, "one row");
+      let width = second.x - first.x - Tile::Grid.gap_x();
+      let bottom = first.y - 9.0;
+      (
+        pos2(first.x + width - 30.0, bottom - 30.0),
+        pos2(first.x + 30.0, bottom - width + 30.0),
+      )
+    }
+  }
+
+  fn page_for_test(snapshot: &Snapshot, page: &Page) -> Arc<FolderPage> {
+    page_for(page, "", snapshot, &mut None).unwrap()
+  }
+
+  #[test]
+  fn the_play_button_of_a_folder_tile_plays_it_as_its_page_does_without_opening_it() {
+    let snapshot = published();
+    let mut top = Window::new(Page::LocalFiles);
+    let (button, beside) = top.first_tile(&snapshot);
+    let tile = page_for_test(&snapshot, &top.page).tiles[0].clone();
+    let folder = page_of(&tile).unwrap();
+
+    top.click(&snapshot, button);
+    assert!(top.picks.is_empty(), "the folder is not opened");
+    let pressed = std::mem::take(&mut top.commands);
+
+    // The Play button of the folder's own page.
+    let mut own = Window::new(folder.clone());
+    own.frame(&snapshot, Vec::new());
+    own.frame(&snapshot, Vec::new());
+    own.click(&snapshot, own.at("Play") + vec2(4.0, 4.0));
+    assert!(!pressed.is_empty());
+    assert_eq!(pressed, own.commands);
+    let below = page_for_test(&snapshot, &folder).below.clone();
+    assert_eq!(pressed, play_all(&below, false));
+
+    // The window shows the first song at once, though the folder's page was never opened.
+    let now = std::time::Instant::now();
+    let mut layer = crate::egui_ui::predict::Layer::default();
+    for command in &pressed {
+      layer.press(&snapshot, command, now);
+    }
+    let mut shown = snapshot.clone();
+    layer.around(&mut shown, |_| {}, now);
+    let item = shown
+      .playback
+      .item
+      .as_ref()
+      .and_then(|item| item.uri.clone());
+    assert_eq!(item, uris(&below).first().cloned());
+
+    top.click(&snapshot, beside);
+    assert!(top.commands.is_empty(), "{:?}", top.commands);
+    assert!(matches!(top.picks.as_slice(), [Pick::Open(card)] if *card == tile));
+  }
+
+  #[test]
+  fn a_sorted_folder_plays_every_song_below_it_from_its_tile_and_its_page() {
+    let snapshot = published();
+    let sort = Sort {
+      column: table::Column::Title,
+      ascending: true,
+    };
+    let mut top = Window::new(Page::LocalFiles);
+    top.state.remembered.insert("local".to_owned(), sort);
+    let (button, _) = top.first_tile(&snapshot);
+    let folder = page_of(&page_for_test(&snapshot, &top.page).tiles[0]).unwrap();
+    let below = page_for_test(&snapshot, &folder).below.clone();
+    top.click(&snapshot, button);
+
+    let mut own = Window::new(folder);
+    own.state.remembered.insert("local".to_owned(), sort);
+    own.frame(&snapshot, Vec::new());
+    own.frame(&snapshot, Vec::new());
+    own.click(&snapshot, own.at("Play") + vec2(4.0, 4.0));
+    assert_eq!(top.commands, own.commands);
+    let crate::egui_ui::link::Command::Act(action) = &own.commands[0] else {
+      panic!("{:?}", own.commands);
+    };
+    let crate::core::action::Action::PlayUris { uris: played, .. } = &**action else {
+      panic!("{action:?}");
+    };
+    assert_eq!(played.len(), below.tracks.len());
+    assert_ne!(*played, uris(&below), "in the sorted order");
   }
 }

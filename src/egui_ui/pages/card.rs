@@ -209,7 +209,10 @@ pub fn tile(
     dnd::over(ui, &response, resting, radius, palette, takes_tracks),
     dnd::Over::Drop(_)
   );
-  if card.kind != CardKind::Folder && button_t > 0.01 {
+  // A Spotify folder has nothing to play; a folder of the music folder has its songs.
+  let plays =
+    card.kind != CardKind::Folder || crate::egui_ui::local_tree::folder_of(&card.uri).is_some();
+  if plays && button_t > 0.01 {
     let (right, bottom) = if round {
       (width * 0.15, width * 0.15)
     } else {

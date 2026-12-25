@@ -544,6 +544,18 @@ fn play_shown_seeded(
   commands
 }
 
+/// The Play (or Shuffle) button of a folder of the "Folders" view, and the play button on its
+/// tile: every song below the folder in the page's sort, not just the rows its table lists.
+fn play_folder(
+  view: &CollectionView,
+  info: &crate::egui_ui::model::InfoView,
+  sort: Sort,
+  shuffle: bool,
+) -> Vec<Command> {
+  let all = table::order(view, sort, "", &table::added_dates(view, info));
+  play_shown(view, &all, sort, false, shuffle)
+}
+
 /// What the empty Local files page says, by how the scan stands.
 pub fn local_empty_text(status: &crate::egui_ui::model::LocalStatus) -> String {
   match status.state {
@@ -761,7 +773,10 @@ pub fn show(
     }
     let filtering = !state.filter.trim().is_empty();
     if let Some(folder) = folder.as_ref().filter(|_| !filtering) {
-      local_folders::tiles(ui, palette, covers, folder, picks);
+      let played = local_folders::tiles(ui, palette, covers, folder, picks);
+      if let Some(below) = played.and_then(|path| local_folders::below_of(&path, snapshot)) {
+        commands.extend(play_folder(&below, &snapshot.info, state.sort, false));
+      }
     }
     let shown = state.shown.rows(
       view,
@@ -771,7 +786,11 @@ pub fn show(
       folder.as_ref().map(|folder| folder.direct.as_slice()),
     );
     if let Some(shuffle) = state.play_pressed.take() {
-      let start = play_shown(view, shown, state.sort, filtering, shuffle);
+      let start = if folder.is_some() && !filtering {
+        play_folder(view, &snapshot.info, state.sort, shuffle)
+      } else {
+        play_shown(view, shown, state.sort, filtering, shuffle)
+      };
       let rest = table::rest(view, state.sort, &state.filter, &start);
       commands.extend(start.into_iter().chain(rest));
     }
